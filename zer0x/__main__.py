@@ -1,0 +1,474 @@
+"""python -m zer0x export run.db -o run.json [--include-secret-values]
+
+Secret values are masked by default in every report/export. `run.db` itself
+still holds the full values and must never be shared or committed; neither
+must `config.yaml` (see .gitignore).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .export import export_run_json
+from .state import StateStore
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="zer0x", description="Zer0xSecHunter run tools")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    export = sub.add_parser("export", help="write the clean end-of-run JSON")
+    export.add_argument("db", help="path to run.db")
+    export.add_argument("-o", "--out", help="output path (default: next to the db)")
+    export.add_argument(
+        "--mask-secrets",
+        action="store_true",
+        dest="mask_secrets",
+        default=True,
+        help="mask secret values (the default; kept for compatibility)",
+    )
+    export.add_argument(
+        "--include-secret-values",
+        action="store_false",
+        dest="mask_secrets",
+        help="print secret values in full — operator's own copy only; the file is then mode 0600",
+    )
+
+    summary = sub.add_parser("summary", help="print host counts for a run")
+    summary.add_argument("db")
+
+    scan = sub.add_parser("scan-js", help="scan a local JS file or bundle for secrets")
+    scan.add_argument("file")
+    scan.add_argument("--host", default="", help="host to record on each hit")
+    scan.add_argument("--mask", action="store_true", dest="mask", default=True,
+                      help="print masked values (the default)")
+    scan.add_argument("--show-values", action="store_false", dest="mask",
+                      help="print secret values in full — operator's terminal only")
+
+    plan = sub.add_parser("crawl-plan", help="print the crawl decision for every host in a run")
+    plan.add_argument("db")
+
+    check = sub.add_parser("config-check", help="verify wordlist paths before a run")
+    check.add_argument("--config", help="path to config.json; omit to check the defaults")
+    check.add_argument("--kiterunner", action="store_true", help="also require the kiterunner wordlist")
+    check.add_argument("--api-config", default="config.yaml", help="path to the api key config (default: config.yaml)")
+
+    doctor = sub.add_parser("doctor", help="check the key, the model, the tools and what this key has spent")
+    doctor.add_argument("--api-config", default="config.yaml", help="path to the api key config")
+    doctor.add_argument("--config", default="config.json", help="path to the scan config")
+    doctor.add_argument("--offline", action="store_true", help="skip the network probe of the model")
+
+    run = sub.add_parser("run", help="run the whole pipeline against one target")
+    run.add_argument("--apex", required=True, help="root domain or host in scope")
+    run.add_argument("--scope-only", action="store_true",
+                     help="scan only this one domain: no subdomain enumeration, katana -fs fqdn, no external API hosts")
+    run.add_argument("--scan-config", default="config.json",
+                     help="scan config with wordlists/kiterunner (default: config.json when it exists)")
+    run.add_argument("--program", required=True, help="the program the authorization comes from")
+    run.add_argument("--scope-text", required=True, help="the scope sentence, in the program's words")
+    run.add_argument("--authorized-by", default="", help="who issued the permission")
+    run.add_argument("--issued", required=True, help="authorization date, YYYY-MM-DD")
+    run.add_argument("--expires", default="", help="expiry date, YYYY-MM-DD")
+    run.add_argument("--domain", action="append", default=[], help="additional allowed suffix; repeatable")
+    run.add_argument("--out", default="zer0x-run", help="working directory for the run")
+    run.add_argument("--config", default="config.yaml", help="api key + model, the only place they live")
+    run.add_argument("--no-ai", action="store_true", help="run without a model; the report says so")
+    run.add_argument("--offline", action="store_true", dest="no_ai",
+                     help="same as --no-ai: the whole pipeline runs deterministically, zero model calls")
+    run.add_argument("--no-ai-cache", action="store_true",
+                     help="do not reuse cached model decisions; ask the model fresh for every item")
+    run.add_argument("--ai-single-shot", action="store_true",
+                     help="defer every model decision to one end-of-run conversation "
+                          "(chunked only if the merged prompt would not fit); "
+                          "no model calls during the stages")
+    run.add_argument("--max-hosts", type=int, default=200)
+    run.add_argument("--yes", action="store_true", help="answer the human checkpoints in advance")
+    run.add_argument("--frugal", action="store_true",
+                     help="bigger model batches and no prose pass: fewer calls for the same evidence")
+    run.add_argument("--explain", action="store_true",
+                     help="opt-in only: spend model calls on plain-language explanations "
+                          "of findings (off by default; default runs spend zero calls on prose)")
+    run.add_argument("--feed", default="",
+                     help="path to a fuller advisory export (OSV JSON) used instead of the "
+                          "bundled advisory snapshot for CVE matching")
+    run.add_argument("--expect-hosts", type=int, default=50,
+                     help="how many hosts to expect, for the pre-run call estimate (default 50)")
+    run.add_argument("--estimate-only", action="store_true",
+                     help="print the expected model calls and stop before touching the target")
+
+    inventory = sub.add_parser("inventory", help="show the file/endpoint/parameter inventory of a run")
+    inventory.add_argument("db", help="path to run.db")
+    inventory.add_argument("--json", action="store_true", help="print the inventory as JSON")
+
+    selftest = sub.add_parser("self-test", help="run the whole pipeline against a local fixture")
+    selftest.add_argument("--out", default="zer0x-selftest")
+    selftest.add_argument("--quiet", action="store_true")
+    selftest.add_argument("--ai-single-shot", action="store_true",
+                          help="run the fixture in single-shot AI mode")
+
+    reask = sub.add_parser(
+        "reask",
+        help="ask the model again for the decisions a finished run had to make by rule",
+    )
+    reask.add_argument("db", help="the run.db of the finished run")
+    reask.add_argument("-c", "--config", help="config.yaml holding the key and model")
+    reask.add_argument("-o", "--out", help="directory for the rewritten report")
+    reask.add_argument("--no-ai-cache", action="store_true",
+                       help="do not reuse cached model decisions for the re-asked items")
+
+    resume = sub.add_parser(
+        "resume",
+        help="same as reask: resume a run whose AI limit ran out, asking only its pending decisions",
+    )
+    resume.add_argument("db", help="the run.db of the finished run")
+    resume.add_argument("-c", "--config", help="config.yaml holding the key and model")
+    resume.add_argument("-o", "--out", help="directory for the rewritten report")
+    resume.add_argument("--no-ai-cache", action="store_true",
+                        help="do not reuse cached model decisions for the re-asked items")
+
+    report = sub.add_parser("report", help="rebuild the report from a finished run.db")
+    report.add_argument("db")
+    report.add_argument("-o", "--out", help="directory for the report files")
+    report.add_argument(
+        "--include-secret-values",
+        action="store_true",
+        help="print secret values in full — operator's own copy only",
+    )
+
+    journal = sub.add_parser(
+        "error-journal",
+        help="summarise recorded failures from a saved run.db, without re-running anything",
+    )
+    journal.add_argument("db", help="path to a saved run.db")
+    journal.add_argument("--limit", type=int, default=100, help="newest records to show (1 to 1000)")
+    journal.add_argument("--json", action="store_true", help="write a structured report to stdout")
+
+    init = sub.add_parser("config-init", help="write a config template to fill in")
+    init.add_argument("-o", "--out", default="config.json")
+    init.add_argument("--api-out", default="config.yaml", help="path for the api key template")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "self-test":
+        from .selftest import run_self_test
+
+        result = run_self_test(args.out, ai_single_shot=args.ai_single_shot)
+        if not args.quiet:
+            for note in result.notes:
+                print(note)
+        print(f"report: {result.report_path}")
+        print(f"payload: {result.payload_path}")
+        totals = json.loads(result.payload_path.read_text(encoding="utf-8"))["totals"]
+        for key in ("hosts", "answering", "endpoints", "findings", "secrets", "cve_candidates", "pages", "js_assets"):
+            print(f"{key}: {totals[key]}")
+        return 0
+
+    if args.command == "doctor":
+        from .doctor import render, run_doctor
+
+        report = run_doctor(api_config=args.api_config, config=args.config, probe=not args.offline)
+        for line in render(report):
+            print(line)
+        return 0 if report["ok"] else 1
+
+    if args.command == "run":
+        from datetime import date
+
+        from .apikey import ApiKeyError, load_api_config
+        from .interfaces import ManualCheckpoint
+        from .runner import AutoCheckpoint, GeminiClient, OfflineAiClient, RunConfig, run_pipeline
+        from .state import Authorization, Budgets, ScanProfile, TargetScope
+
+        ai = None
+        if not args.no_ai:
+            try:
+                ai = GeminiClient(load_api_config(args.config))
+            except ApiKeyError as exc:
+                print(f"no model: {exc}", file=sys.stderr)
+                ai = OfflineAiClient()
+        else:
+            ai = OfflineAiClient()
+        authorization = Authorization(
+            program=args.program,
+            authorized_by=args.authorized_by,
+            scope_text=args.scope_text,
+            issued_on=date.fromisoformat(args.issued),
+            expires_on=date.fromisoformat(args.expires) if args.expires else None,
+        )
+        from .estimate import estimate_calls, render as render_estimate
+
+        apex = args.apex
+        scope_only = bool(args.scope_only)
+
+        # config.json (wordlists + Kiterunner) was never loaded by `run`
+        # before: Kiterunner settings could never reach a run. Load it when
+        # it exists; without it Kiterunner stays off, as its default says.
+        tool_config = None
+        budgets = Budgets()
+        scan_config_path = Path(args.scan_config)
+        if scan_config_path.is_file():
+            from .config import ToolConfig
+
+            try:
+                tool_config = ToolConfig.load(scan_config_path)
+            except Exception as exc:
+                print(f"zer0x: cannot read {scan_config_path}: {exc}", file=sys.stderr)
+                return 1
+            if tool_config.kiterunner.enabled:
+                budgets.max_kiterunner_requests = tool_config.kiterunner.max_requests
+                print(f"kiterunner: enabled, cap {budgets.max_kiterunner_requests} requests, "
+                      f"wordlist {tool_config.wordlists.path_for('kiterunner') or '(not set)'}")
+
+        profile = ScanProfile(frugal=args.frugal, ai_single_shot=args.ai_single_shot,
+                              explain_enabled=args.explain)
+        if scope_only:
+            profile.crawl_field_scope = "fqdn"
+        config = RunConfig(
+            apex=apex,
+            authorization=authorization,
+            workdir=Path(args.out),
+            profile=profile,
+            budgets=budgets,
+            scope=TargetScope(apex=apex, allowed_domains=[apex, *args.domain], max_hosts=args.max_hosts,
+                              scope_only=scope_only),
+            ai_cache=not args.no_ai_cache,
+            ai_single_shot=args.ai_single_shot,
+            tool_config=tool_config,
+            advisory_feed=args.feed or "",
+        )
+        # Before the run touches the target: what it will cost in model calls.
+        # With --no-ai there is no model to cost: the estimate would be a lie,
+        # so the run says it is offline instead.
+        if args.no_ai:
+            print("AI: off (--no-ai / --offline) — the whole pipeline runs deterministically, "
+                  "0 model calls; decisions the offline client cannot answer are recorded "
+                  "as pending, ask them later with `zer0x reask <out>/run.db`.")
+        else:
+            estimate = estimate_calls(max(1, args.expect_hosts), js_assets=args.expect_hosts,
+                                      frugal=args.frugal, explain=args.explain)
+            for line in render_estimate(estimate):
+                print(line)
+        if args.ai_single_shot:
+            print("AI: single-shot — every decision above is deferred to one "
+                  "end-of-run conversation (chunked only if the merged prompt "
+                  "would not fit in one call); no model calls during the stages.")
+        if args.estimate_only:
+            return 0
+        checkpoint = AutoCheckpoint() if args.yes else ManualCheckpoint()
+        state, ctx = run_pipeline(config, ai=ai, checkpoint=checkpoint)
+        print(f"run {state.run_id} finished in {config.workdir}")
+        #: The limit message is the whole point of the resume workflow: no
+        #: traceback, no silence — the run finished, these decisions are
+        #: pending, and here is the exact command that finishes them.
+        limit_pending = [row for row in state.skipped_decisions
+                         if row.reason.startswith("ai_limit_exhausted")]
+        if limit_pending:
+            print(
+                f"AI limit exhausted (429/quota): the run finished deterministically; "
+                f"{len(limit_pending)} decision(s) still pending AI. "
+                f"When the quota is back, run: zer0x reask {config.workdir}/run.db"
+            )
+        elif args.no_ai and state.skipped_decisions:
+            print(
+                f"AI was off: {len(state.skipped_decisions)} decision(s) are pending AI "
+                f"(see the report). To ask them later: zer0x reask {config.workdir}/run.db"
+            )
+        return 0
+
+    if args.command in ("reask", "resume"):
+        from .apikey import ApiKeyError, load_api_config
+        from .reask import reask
+        from .runner import GeminiClient
+
+        try:
+            ai = GeminiClient(load_api_config(args.config))
+        except ApiKeyError as exc:
+            print(f"no model: {exc}", file=sys.stderr)
+            return 2
+        result = reask(args.db, ai=ai, out_dir=args.out, ai_cache=not args.no_ai_cache)
+        print(result.summary())
+        if result.report_path is not None:
+            print(f"report: {result.report_path}")
+        return 0 if not result.skipped_reason else 1
+
+    if args.command == "report":
+        from .report import write_report
+
+        with StateStore(args.db, read_only=True) as store:
+            state = store.load()
+        out = args.out or str(Path(args.db).parent)
+        md_path, json_path = write_report(state, out, mask_secrets=not args.include_secret_values)
+        print(md_path)
+        print(json_path)
+        return 0
+
+    if args.command == "error-journal":
+        from .error_journal import read_journal
+
+        try:
+            data = read_journal(Path(args.db), limit=args.limit)
+        except FileNotFoundError as exc:
+            print(f"error journal: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001 — a bad saved db is a user-facing error, not a crash
+            detail = str(exc) if isinstance(exc, ValueError) else "could not read saved event records"
+            print(f"error journal: {detail}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"Saved events: {data['total_recorded']} · Showing: {data['shown']}")
+            for key, count in data["counts"].items():
+                print(f"{key}: {count}")
+            for row in data["records"]:
+                print(f"#{row['event']}  {row['utc'] or 'time unknown'}  {row['label']}"
+                      + (f"  ({row['stage']})" if row["stage"] else ""))
+            if not data["records"]:
+                print("No matching failure or checkpoint events were recorded. "
+                      "This is not a clean bill of health.")
+        return 0
+
+    if args.command == "config-init":
+        from .config import ToolConfig
+
+        Path(args.out).write_text(json.dumps(ToolConfig().template(), indent=2) + "\n", encoding="utf-8")
+        from .apikey import api_config_template
+
+        Path(args.api_out).write_text(api_config_template(), encoding="utf-8")
+        print(args.out)
+        print(args.api_out)
+        return 0
+
+    if args.command == "config-check":
+        from .config import ToolConfig
+
+        config = ToolConfig.load(args.config) if args.config else ToolConfig()
+        lists = config.wordlists
+        print(f"seclists root: {lists.seclists_root}")
+        candidates = lists.kiterunner_candidates()
+        print(f"kiterunner dir: {lists.kiterunner_dir} ({len(candidates)} .txt files)")
+        for path in candidates:
+            print(f"  {path.name}")
+        for name, path in lists.configured().items():
+            print(f"set {name}: {path}")
+        unset = [n for n in lists.unset() if n != "kiterunner"]
+        if unset:
+            print("not set: " + ", ".join(unset))
+            for name in unset:
+                hint = lists.suggested(name)
+                if hint:
+                    print(f"  {name} usually: {hint}")
+        from .apikey import ApiKeyError, load_api_config
+
+        try:
+            api = load_api_config(args.api_config)
+            print("api: " + ", ".join(f"{k}={v}" for k, v in api.describe().items()))
+        except ApiKeyError as exc:
+            print(f"MISSING api config: {exc}")
+            problems = ["api config"] + config.check(require_kiterunner=args.kiterunner)
+            for problem in problems:
+                print(f"MISSING {problem}")
+            return 1
+        problems = config.check(require_kiterunner=args.kiterunner)
+        for problem in problems:
+            print(f"MISSING {problem}")
+        if not problems:
+            print("all configured wordlists exist")
+        return 1 if problems else 0
+
+    if args.command == "scan-js":
+
+        from .export import mask_secret
+        from .secrets import scan_text
+
+        text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        hits = scan_text(text, host=args.host, file=args.file)
+        for hit in hits:
+            value = mask_secret(hit.value) if args.mask else hit.value
+            print(f"{hit.line}\t{hit.pattern}\t{hit.confidence.value}\t{value}")
+        print(f"{len(hits)} hits")
+        return 0
+
+    if args.command == "inventory":
+        from .inventory import inventory_summary, split_parameters
+
+        with StateStore(args.db, read_only=True) as store:
+            state = store.load()
+        summary = inventory_summary(state)
+        params = split_parameters(list(state.parameters))
+        if args.json:
+            print(json.dumps({
+                "run_id": state.run_id,
+                "apex": state.scope.apex,
+                "scope_only": state.scope.scope_only,
+                "summary": summary,
+                "files": [f.model_dump(mode="json") for f in sorted(state.files.values(), key=lambda f: f.url)],
+                "parameters_site": [p.model_dump(mode="json") for p in params["site"]],
+                "parameters_api": [p.model_dump(mode="json") for p in params["api"]],
+                "endpoints": [e.key for e in sorted(state.endpoints.values(), key=lambda e: (e.host, e.key))],
+                "js_weaknesses": [w.model_dump(mode="json") for w in state.js_weaknesses],
+            }, ensure_ascii=False, indent=2))
+            return 0
+        print(f"run {state.run_id} · apex {state.scope.apex}"
+              + (" · scope-only" if state.scope.scope_only else ""))
+        print(f"files: {summary['files']} {summary['files_by_kind']}")
+        print(f"endpoints: {summary['endpoints']}")
+        print(f"parameters: {summary['parameters']} "
+              f"({summary['parameters_site']} site, {summary['parameters_api']} api)")
+        print(f"js weaknesses: {summary['js_weaknesses']} {summary['js_weaknesses_by_kind']}")
+        for crawl_file in sorted(state.files.values(), key=lambda f: f.url):
+            print(f"  file [{crawl_file.kind}] {crawl_file.url}")
+        for param in params["site"]:
+            print(f"  param site [{param.source}] {param.name} ({param.url or param.endpoint_key})")
+        for param in params["api"]:
+            print(f"  param api  [{param.source}] {param.name} ({param.endpoint_key or param.url})")
+        for weakness in state.js_weaknesses:
+            print(f"  js-weakness [{weakness.severity}] {weakness.kind} {weakness.file}:{weakness.line}")
+        return 0
+
+    with StateStore(args.db, read_only=True) as store:
+        state = store.load()
+        if args.command == "crawl-plan":
+            from .crawl import plan_run
+
+            for plan in plan_run(list(state.hosts.values()), state.profile, state.budgets):
+                print(f"{plan.host:40s} {plan.mode:8s} {plan.phase.value:6s} cap={plan.page_cap:<4d} {plan.reason}")
+            return 0
+        if args.command == "summary":
+            for key, value in state.host_counts().items():
+                print(f"{key:20s} {value}")
+            return 0
+        out = args.out or str(store.path.with_name(f"run-{state.run_id}.json"))
+        path = export_run_json(state, out, mask_secrets=args.mask_secrets)
+        print(path)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The command line never answers a person with a traceback.
+
+    A stop at a human checkpoint, an expired authorization, a missing file and a
+    broken run database are all expected conditions of a real run. Each one gets
+    a one-line message and a distinct exit code: 3 for a checkpoint, 1 for a
+    condition the operator has to fix, 2 for a bad command line (argparse).
+    """
+    import sqlite3
+
+    from .apikey import ApiKeyError
+    from .interfaces import AwaitingReview
+
+    try:
+        return _main(argv)
+    except AwaitingReview as exc:
+        print(f"zer0x: stopped at a checkpoint: {exc}", file=sys.stderr)
+        return 3
+    except (ApiKeyError, PermissionError, ValueError, LookupError, FileNotFoundError, sqlite3.DatabaseError) as exc:
+        print(f"zer0x: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

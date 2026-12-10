@@ -1,0 +1,316 @@
+"""Reading tool output, and the built-in path for when a tool is not installed.
+
+Two halves:
+
+  * **parsers.** subfinder, dnsx, httpx and naabu all emit JSONL; nmap emits XML.
+    Every parser here reads the machine format, never the pretty text, because
+    text output changes between versions and JSON does not.
+  * **the built-in path.** On a box with none of the ProjectDiscovery binaries,
+    the same questions are answered with the standard library: `getaddrinfo` for
+    resolution, five random labels for the wildcard baseline, a socket connect
+    for an open port, and one governed GET for liveness. It is less capable than
+    the real tools (no service banners, no JS rendering) and the report says so,
+    but the pipeline produces a real report instead of an empty one.
+
+The distinction is recorded per stage in `RunState.tool_paths`, so a report
+never blurs "httpx said 200" with "the built-in probe said 200".
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import socket
+import string
+from pathlib import Path
+from xml.etree import ElementTree
+
+from .state import HttpFingerprint, PortFinding, ToolPath
+
+TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+META_GENERATOR_RE = re.compile(
+    r"""<meta[^>]+name=["']generator["'][^>]+content=["']([^"']{1,80})["']""", re.I
+)
+#: Header or body strings that identify a product, with the version when present.
+PRODUCT_RES = (
+    re.compile(r"\b(nginx)/(\d+\.\d+(?:\.\d+)?)", re.I),
+    re.compile(r"\b(openresty)/(\d+\.\d+(?:\.\d+)?)", re.I),
+    re.compile(r"\b(Apache)/(\d+\.\d+(?:\.\d+)?)", re.I),
+    re.compile(r"\b(IIS)/(\d+\.\d+)", re.I),
+    re.compile(r"\b(PHP)/(\d+\.\d+(?:\.\d+)?)", re.I),
+    re.compile(r"\b(OpenSSL)/(\d+\.\d+\.\d+[a-z]?)", re.I),
+)
+
+#: Ports the built-in scanner tries when no tool is installed. The tool path uses
+#: naabu's top-100 list instead; this is a short list of what actually matters.
+BUILTIN_PORTS = (80, 443, 8080, 8443, 8000, 3000, 5000, 9000, 22, 21, 25, 3306, 5432, 6379, 27017)
+
+
+# --------------------------------------------------------------------------- #
+# Parsers
+# --------------------------------------------------------------------------- #
+
+
+def _jsonl(path: str | Path) -> list[dict]:
+    file = Path(path)
+    if not file.exists():
+        return []
+    out: list[dict] = []
+    for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            out.append(payload)
+    return out
+
+
+def parse_subfinder_jsonl(path: str | Path) -> list[tuple[str, str]]:
+    """subfinder -json: one object per name, with the source that produced it."""
+    names: list[tuple[str, str]] = []
+    for row in _jsonl(path):
+        host = str(row.get("host") or "").strip().lower().rstrip(".")
+        if not host:
+            continue
+        names.append((host, str(row.get("source") or "subfinder")))
+    return names
+
+
+def parse_dnsx_jsonl(path: str | Path) -> dict[str, dict]:
+    """dnsx -json -a -cname: name -> {a: [...], cname: [...], wildcard: bool}."""
+    found: dict[str, dict] = {}
+    for row in _jsonl(path):
+        host = str(row.get("host") or "").strip().lower().rstrip(".")
+        if not host:
+            continue
+        a = [str(x) for x in (row.get("a") or []) if x]
+        cname = [str(x).rstrip(".") for x in (row.get("cname") or []) if x]
+        found[host] = {
+            "a": a,
+            "cname": cname,
+            "wildcard": bool(row.get("wildcard") or row.get("wildcard_certificate")),
+        }
+    return found
+
+
+def parse_httpx_jsonl(path: str | Path) -> dict[str, HttpFingerprint]:
+    """httpx -json: the whole fingerprint from one request."""
+    out: dict[str, HttpFingerprint] = {}
+    for row in _jsonl(path):
+        url = str(row.get("url") or row.get("input") or "")
+        host = str(row.get("host") or "").strip().lower()
+        if not host:
+            host = (url.split("//")[-1].split("/")[0] if "//" in url else url).split(":")[0]
+        port = str(row.get("port") or "").strip()
+        tech = row.get("tech") or []
+        if isinstance(tech, str):
+            tech = [tech]
+        hashes = row.get("hash") if isinstance(row.get("hash"), dict) else {}
+        body_hash = str(row.get("body_sha256") or hashes.get("body_sha256") or hashes.get("body_md5") or "")
+        fingerprint = HttpFingerprint(
+            url=url,
+            status_code=int(row.get("status_code") or 0),
+            title=str(row.get("title") or "")[:200],
+            server=str(row.get("webserver") or row.get("server") or "")[:120],
+            tech=[str(t)[:40] for t in tech][:20],
+            content_type=str(row.get("content_type") or "")[:80],
+            body_sha256=body_hash[:64],
+            favicon_mmh3=str(row.get("favicon") or "")[:32],
+            cdn=str(row.get("cdn_name") or row.get("cdn") or "")[:40],
+        )
+        # The state keys hosts as `host:port`, so the fingerprint has to answer to
+        # that key. httpx reports `input` as the target it was given and `host` as
+        # the bare name, so keying on `host` alone loses every host that answers on
+        # a port other than 80/443 - and those hosts then read as `filtered`, which
+        # is a false negative a client would never forgive.
+        keys = [str(row.get("input") or "").strip().lower()]
+        if port:
+            keys.append(f"{host}:{port}")
+        keys.append(host)
+        for key in keys:
+            if key:
+                out.setdefault(key, fingerprint)
+    return out
+
+
+def parse_naabu_jsonl(path: str | Path) -> dict[str, list[int]]:
+    """naabu -json: one object per open port."""
+    out: dict[str, list[int]] = {}
+    for row in _jsonl(path):
+        host = str(row.get("host") or row.get("ip") or "").strip().lower()
+        try:
+            port = int(row.get("port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not host or not port:
+            continue
+        out.setdefault(host, []).append(port)
+    return {host: sorted(set(ports)) for host, ports in out.items()}
+
+
+def parse_nmap_xml(path: str | Path) -> dict[str, list[PortFinding]]:
+    """nmap -oX: state, service, product and version per open port.
+
+    `--script vuln` output is deliberately not parsed: the vuln profile is a flag
+    the operator turns on, and its NSE output is not a finding this tool writes.
+    """
+    file = Path(path)
+    if not file.exists():
+        return {}
+    try:
+        tree = ElementTree.parse(file)
+    except ElementTree.ParseError:
+        return {}
+    out: dict[str, list[PortFinding]] = {}
+    for host_el in tree.findall("host"):
+        addresses = [a.get("addr", "") for a in host_el.findall("address") if a.get("addrtype") == "ipv4"]
+        names = [
+            n.get("name", "").lower()
+            for n in host_el.findall("./hostnames/hostname")
+            if n.get("name")
+        ]
+        key = names[0] if names else (addresses[0] if addresses else "")
+        if not key:
+            continue
+        ports: list[PortFinding] = []
+        for port_el in host_el.findall("./ports/port"):
+            state_el = port_el.find("state")
+            if state_el is None or state_el.get("state") != "open":
+                continue
+            service = port_el.find("service")
+            try:
+                number = int(port_el.get("portid", "0"))
+            except ValueError:
+                continue
+            ports.append(
+                PortFinding(
+                    port=number,
+                    protocol=port_el.get("protocol", "tcp"),
+                    service=(service.get("name", "") if service is not None else ""),
+                    product=(service.get("product", "") if service is not None else ""),
+                    version=(service.get("version", "") if service is not None else ""),
+                    cpe=list(service.findall("cpe")) and [
+                        c.text for c in service.findall("cpe") if c.text
+                    ] or [],
+                )
+            )
+        out[key] = ports
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# The built-in path
+# --------------------------------------------------------------------------- #
+
+
+def resolve_name(host: str, *, timeout_s: float = 3.0) -> tuple[list[str], list[str]]:
+    """A/AAAA addresses for one name, standard library only."""
+    previous = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout_s)
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, socket.herror, OSError):
+        return [], []
+    finally:
+        socket.setdefaulttimeout(previous)
+    ips = sorted({info[4][0] for info in infos})
+    return ips, []
+
+
+def wildcard_baseline(apex: str, *, probes: int = 5, seed: int = 0) -> set[str]:
+    """Five random labels under the apex. Anything that resolves is the wildcard.
+
+    This is the rule his document makes mandatory before any "live" claim: if
+    `*.target.com` answers for a name that cannot exist, every guessed subdomain
+    would look alive, and the whole host list would be fiction.
+    """
+    rng = random.Random(seed or None)
+    ips: set[str] = set()
+    alphabet = string.ascii_lowercase + string.digits
+    for _ in range(max(1, probes)):
+        label = "".join(rng.choice(alphabet) for _ in range(12))
+        found, _cnames = resolve_name(f"{label}.{apex}")
+        ips.update(found)
+    return ips
+
+
+def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def tcp_scan(host: str, ports: tuple[int, ...] = BUILTIN_PORTS, *, timeout_s: float = 2.0) -> list[int]:
+    """A connect scan. Slower and louder than naabu, and honest about both."""
+    open_ports: list[int] = []
+    for port in ports:
+        if tcp_open(host, port, timeout_s=timeout_s):
+            open_ports.append(port)
+    return open_ports
+
+
+def title_of(html: str) -> str:
+    match = TITLE_RE.search(html or "")
+    if not match:
+        return ""
+    return " ".join(match.group(1).split())[:200]
+
+
+def tech_from(headers: dict[str, str], body: str = "") -> list[str]:
+    """Product names from the server header and the page's own generator tag."""
+    found: list[str] = []
+    haystack = " ".join(
+        [
+            str(headers.get("server", "")),
+            str(headers.get("x-powered-by", "")),
+            str(headers.get("x-generator", "")),
+        ]
+    )
+    for regex in PRODUCT_RES:
+        for match in regex.finditer(haystack):
+            token = f"{match.group(1)}/{match.group(2)}"
+            if token not in found:
+                found.append(token)
+    for match in META_GENERATOR_RE.finditer(body or ""):
+        token = match.group(1).strip()[:60]
+        if token and token not in found:
+            found.append(token)
+    return found
+
+
+def fingerprint_from_response(
+    url: str, status: int, headers: dict[str, str], content_type: str, body: str
+) -> HttpFingerprint:
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    return HttpFingerprint(
+        url=url,
+        status_code=status,
+        title=title_of(body),
+        server=lowered.get("server", "")[:120],
+        tech=tech_from(lowered, body),
+        content_type=content_type,
+        cdn=lowered.get("cf-ray", "") and "cloudflare" or "",
+    )
+
+
+def product_versions(server_header: str, tech: list[str]) -> list[tuple[str, str]]:
+    """(product, version) pairs a header actually states. The strongest source."""
+    pairs: list[tuple[str, str]] = []
+    for text in [server_header, *tech]:
+        for regex in PRODUCT_RES:
+            for match in regex.finditer(text or ""):
+                pair = (match.group(1).lower(), match.group(2))
+                if pair not in pairs:
+                    pairs.append(pair)
+    return pairs
+
+
+def tool_path(used: bool, *, tool: str = "") -> ToolPath:
+    return ToolPath.EXTERNAL if used else ToolPath.BUILTIN

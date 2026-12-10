@@ -1,0 +1,54 @@
+import json
+from datetime import date
+
+from zer0x.export import build_export, export_run_json, mask_secret
+from zer0x.state import (
+    Authorization, Host, RunState, Secret, SecretKind, TargetScope,
+)
+
+
+def make_state():
+    state = RunState(
+        authorization=Authorization(program="p", scope_text="*.example.com", issued_on=date(2026, 12, 1)),
+        scope=TargetScope(apex="example.com"),
+    )
+    state.hosts["api.example.com"] = Host(host="api.example.com")
+    state.secrets.append(
+        Secret(host="api.example.com", file="app.js", line=12,
+               kind=SecretKind.CLOUD_KEY, value="AKIAIOSFODNN7EXAMPLE")
+    )
+    return state
+
+
+def test_secrets_are_masked_by_default(tmp_path):
+    state = make_state()
+    path = export_run_json(state, tmp_path / "run.json")
+    payload = json.loads(path.read_text())
+    assert payload["secrets"][0]["value"] == "AKIA…MPLE"
+    assert payload["summary"]["secrets_masked"] is True
+
+
+def test_full_values_are_opt_in_only(tmp_path):
+    state = make_state()
+    path = export_run_json(state, tmp_path / "run.json", mask_secrets=False)
+    payload = json.loads(path.read_text())
+    assert payload["secrets"][0]["value"] == "AKIAIOSFODNN7EXAMPLE"
+    assert payload["summary"]["secrets_masked"] is False
+
+
+def test_export_is_clean_json(tmp_path):
+    state = make_state()
+    path = export_run_json(state, tmp_path / "run.json")
+    payload = json.loads(path.read_text())
+    assert payload["schema"] == "zer0x-run/1"
+    for key in ("target", "authorization", "summary", "hosts", "endpoints", "findings", "secrets", "stages"):
+        assert key in payload
+    assert payload["hosts"][0]["host"] == "api.example.com"
+    assert payload["summary"]["by_state"] == {"discovered": 1}
+    # no pydantic internals leak into the file the operator reads
+    assert "model_config" not in path.read_text()
+
+
+def test_mask_secret_short_values():
+    assert mask_secret("abc") == "abc…"
+    assert mask_secret("") == ""

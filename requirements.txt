@@ -1,0 +1,12 @@
+# Zer0xSecHunter — runtime + test dependencies.
+# Install with:  python -m venv .venv && .venv/bin/pip install -r requirements.txt
+# PyYAML is REQUIRED (zer0x/apikey.py imports yaml; without it every command
+# that loads config.yaml, and the whole test suite, fails at import time).
+# tiktoken is REQUIRED for real token counting: without it the counter falls
+# back to the heuristic ceil(chars/4) and the report says so. Note it is a
+# proxy for Gemini's own tokenizer (Google does not publish one), so counted
+# tokens are close to the provider bill, never exact.
+pydantic>=2.9,<3
+PyYAML>=6.0
+tiktoken>=0.7
+pytest>=8

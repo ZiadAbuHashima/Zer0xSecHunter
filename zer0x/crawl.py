@@ -1,0 +1,308 @@
+"""Crawl planning and URL classification.
+
+Two decisions live here, and both are rules rather than judgement calls:
+
+  * which hosts get crawled, and with which tool mode. A host that answered is
+    crawlable; a host behind a challenge is crawlable only through the browser
+    path and only while the run's browser budget lasts; a dead name is not
+    crawlable at all.
+  * which bucket a crawled URL belongs to: a page, a script, an API-looking
+    path, another in-scope hostname, or something the scope gate refuses.
+
+The buckets matter because the next two stages read different ones: the JS
+stage takes `js`, the API stage takes `api` plus what it finds inside `js`, and
+`other_hosts` feeds the crawl queue so a hostname discovered on a page is not
+lost just because it was not in the subdomain list.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit, urlunsplit
+
+from .state import (
+    AssetState,
+    Budgets,
+    ChallengeResolution,
+    CrawlPage,
+    CrawlPhase,
+    Host,
+    JsAsset,
+    ScanProfile,
+)
+from .inventory import is_file_url
+from .toolargs import katana_args, katana_headless_args
+
+#: Crawlable states. HTTP_ERROR is in: a 403 page still links to things, and the
+#: challenge detector has already had its say about WAF interstitials.
+CRAWLABLE_STATES = frozenset({AssetState.ALIVE, AssetState.HTTP_ERROR, AssetState.CHALLENGED})
+
+JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".map")
+API_HINT = re.compile(
+    r"/(?:api|apis|rest|graphql|gql|rpc|service|services|odata|v\d+(?:\.\d+)?)(?:/|$|\?)",
+    re.I,
+)
+
+#: Mode names, kept as strings so they can be logged and compared without an enum import.
+MODE_HTTP = "http"
+MODE_HEADLESS = "headless"
+MODE_SKIP = "skip"
+
+
+@dataclass(frozen=True)
+class CrawlPlan:
+    host: str
+    mode: str
+    phase: CrawlPhase
+    page_cap: int
+    args: tuple[str, ...] = ()
+    reason: str = ""
+
+    @property
+    def skip(self) -> bool:
+        return self.mode == MODE_SKIP
+
+
+def worth_deep(host: Host, *, extra_hosts: int = 0) -> bool:
+    """Deep crawl is for hosts that showed something worth reading.
+
+    Signals: versioned services on non-standard ports, detected technology, an
+    API-looking response, or a host that turned out to carry several names.
+    Everything else gets the shallow cap and stays cheap.
+    """
+    if any(p.port not in (80, 443) for p in host.ports):
+        return True
+    if host.http and (host.http.tech or "json" in (host.http.content_type or "")):
+        return True
+    return extra_hosts >= 3
+
+
+def plan_host(
+    host: Host,
+    profile: ScanProfile,
+    budgets: Budgets | None = None,
+    *,
+    deep: bool = False,
+    headless_used: int = 0,
+    headless_attempts: int = 0,
+    scope_only: bool = False,
+    extra_headers: dict[str, str] | None = None,
+) -> CrawlPlan:
+    """One host in, one decision out. No request is made here."""
+    if host.state not in CRAWLABLE_STATES:
+        return CrawlPlan(host.host, MODE_SKIP, CrawlPhase.SHALLOW, 0, (), f"state {host.state.value}")
+
+    limits = budgets or Budgets()
+    phase = CrawlPhase.DEEP if deep else CrawlPhase.SHALLOW
+    page_cap = limits.deep_pages_per_host if deep else limits.shallow_pages_per_host
+    # --scope-only: katana -fs fqdn — the exact host, not the root domain.
+    field_scope = "fqdn" if scope_only else profile.crawl_field_scope
+
+    if host.state is AssetState.CHALLENGED:
+        record = host.challenge
+        if record is None:
+            return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "challenged without a challenge record")
+        if record.resolution is ChallengeResolution.HEADLESS:
+            return CrawlPlan(
+                host.host, MODE_HTTP, phase, profile.headless_page_cap,
+                tuple(katana_args(depth=2, rate=1, field_scope=field_scope,
+                                  known_files=profile.known_files, js_crawl=profile.js_crawl,
+                                  concurrency=1, extra_headers=extra_headers)),
+                "browser pass already cleared the interstitial",
+            )
+        if record.resolution is ChallengeResolution.COOKIE:
+            return CrawlPlan(
+                host.host, MODE_HTTP, phase, profile.headless_page_cap,
+                tuple(katana_args(depth=2, rate=1, field_scope=field_scope,
+                                  known_files=profile.known_files, js_crawl=profile.js_crawl,
+                                  concurrency=1, extra_headers=extra_headers)),
+                "operator cookie in use",
+            )
+        if record.resolution is ChallengeResolution.CLIENT_ALLOWLIST:
+            return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "waiting on a client-side allowlist")
+        if headless_used >= profile.max_headless_attempts:
+            return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "headless budget for the run is spent")
+        if headless_attempts >= profile.headless_attempts_per_host:
+            return CrawlPlan(
+                host.host, MODE_SKIP, phase, 0, (),
+                f"this host already had {headless_attempts} browser attempt(s)",
+            )
+        # One headless attempt, max, per host; the run-wide cap above stops
+        # the fifth challenged host. A host the browser pass does not clear
+        # stays CHALLENGED and is recorded — never retried in silence.
+        return CrawlPlan(
+            host.host, MODE_HEADLESS, phase, profile.headless_page_cap,
+            tuple(katana_headless_args(page_cap=profile.headless_page_cap, rate=1,
+                                       extra_headers=extra_headers)),
+            "one browser attempt on a challenged host",
+        )
+
+    return CrawlPlan(
+        host.host, MODE_HTTP, phase, page_cap,
+        tuple(katana_args(depth=3, rate=max(1, int(limits.rps_per_host)),
+                          field_scope=field_scope,
+                          known_files=profile.known_files, js_crawl=profile.js_crawl,
+                          concurrency=2, extra_headers=extra_headers)),
+        f"{phase.value} crawl of an answering host",
+    )
+
+
+def plan_run(
+    hosts: list[Host],
+    profile: ScanProfile,
+    budgets: Budgets | None = None,
+    *,
+    host_aliases: dict[str, int] | None = None,
+    scope_only: bool = False,
+    order: list[str] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> list[CrawlPlan]:
+    """Plan the whole run in one pass so the browser budget is spent in order.
+
+    The browser cap is per run, not per host, so the planning has to be
+    sequential: the fifth challenged host is refused even if the first four
+    failed to clear.
+
+    `order` is the risk-prioritised host order (`risk.risk_order`): when
+    given, hosts are planned highest-risk first, so a limited crawl budget
+    is spent on the most valuable hosts first. Without it, hosts are
+    planned alphabetically (the old behaviour). Either way the order is
+    deterministic: the same state always plans the same sequence.
+    """
+    aliases = host_aliases or {}
+    plans: list[CrawlPlan] = []
+    headless_used = 0
+    per_host: dict[str, int] = {}
+    if order:
+        rank = {name: index for index, name in enumerate(order)}
+        ordered = sorted(hosts, key=lambda h: (rank.get(h.host, len(rank)), h.host))
+    else:
+        ordered = sorted(hosts, key=lambda h: h.host)
+    for host in ordered:
+        plan = plan_host(
+            host,
+            profile,
+            budgets,
+            deep=(
+                host.deep_crawl
+                if host.deep_crawl is not None
+                else worth_deep(host, extra_hosts=aliases.get(host.host, 0))
+            ),
+            headless_used=headless_used,
+            headless_attempts=per_host.get(host.host, 0),
+            scope_only=scope_only,
+            extra_headers=extra_headers,
+        )
+        if plan.mode == MODE_HEADLESS:
+            headless_used += 1
+            per_host[host.host] = per_host.get(host.host, 0) + 1
+        plans.append(plan)
+    return plans
+
+
+@dataclass
+class CrawlSplit:
+    """Crawled URLs, separated by what reads them next."""
+
+    pages: list[str] = field(default_factory=list)
+    js: list[str] = field(default_factory=list)
+    api: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    other_hosts: list[str] = field(default_factory=list)
+    out_of_scope: list[str] = field(default_factory=list)
+    duplicates: int = 0
+
+    @property
+    def total(self) -> int:
+        return len(self.pages) + len(self.js) + len(self.api) + len(self.files) + len(self.other_hosts)
+
+
+def is_js_url(url: str) -> bool:
+    path = urlsplit(url).path.lower()
+    return path.endswith(JS_SUFFIXES)
+
+
+def looks_like_api(url: str) -> bool:
+    parts = urlsplit(url)
+    return bool(API_HINT.search(parts.path)) or bool(API_HINT.search(parts.query or ""))
+
+
+def _key(url: str) -> str:
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
+
+
+def split_urls(urls: list[str], *, host: str, gate=None, max_per_bucket: int = 0) -> CrawlSplit:
+    """Bucket one host's crawl output.
+
+    Scope is checked before anything else: a URL the gate refuses never reaches a
+    bucket, so a crawler that wandered off-domain cannot smuggle a host into the
+    next stage.
+    """
+    split = CrawlSplit()
+    seen: set[str] = set()
+    host = host.lower().rstrip(".")
+    for raw in urls:
+        url = (raw or "").strip()
+        if not url or "://" not in url:
+            continue
+        key = _key(url)
+        if key in seen:
+            split.duplicates += 1
+            continue
+        seen.add(key)
+
+        parts = urlsplit(url)
+        netloc = (parts.hostname or "").lower().rstrip(".")
+
+        if gate is not None and not gate.check(url).allowed:
+            split.out_of_scope.append(url)
+            continue
+
+        if netloc != host and not netloc.endswith("." + host):
+            if netloc and gate is not None and gate.check(url).allowed:
+                split.other_hosts.append(url)
+            else:
+                split.out_of_scope.append(url)
+            continue
+
+        if is_js_url(url):
+            split.js.append(url)
+            split.files.append(url)
+        elif is_file_url(url):
+            split.files.append(url)
+        elif looks_like_api(url):
+            split.api.append(url)
+        else:
+            split.pages.append(url)
+
+    if max_per_bucket > 0:
+        split.pages = split.pages[:max_per_bucket]
+        split.js = split.js[:max_per_bucket]
+        split.api = split.api[:max_per_bucket]
+        split.files = split.files[:max_per_bucket]
+    return split
+
+
+def page_record(url: str, *, host: str, phase: CrawlPhase, status_code: int = 0,
+                content_type: str = "", depth: int = 0, source: str = "katana",
+                discovered_from: str = "") -> CrawlPage:
+    return CrawlPage(
+        url=url,
+        host=host,
+        status_code=status_code,
+        content_type=content_type,
+        depth=depth,
+        phase=phase,
+        source=source,
+        is_js=is_js_url(url),
+        discovered_from=discovered_from,
+    )
+
+
+def js_record(url: str, *, host: str) -> JsAsset:
+    return JsAsset(url=url, host=host)

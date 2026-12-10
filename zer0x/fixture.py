@@ -1,0 +1,284 @@
+"""The self-test fixture: a site that is wrong on purpose, and a model stub.
+
+Two servers, both on loopback:
+
+  * **the site.** One page, one bundle, one third-party library, a JSON API, a
+    spec document, an admin path that answers 401, and a bundle that carries a
+    connection string, a key-shaped assignment and a bearer token. Every secret
+    in it is invented for the test.
+  * **the model stub.** It speaks the same REST shape as the real client
+    (`:generateContent`, a JSON array back), so the whole path is exercised:
+    request built, budget charged, answer parsed, answer applied inside the
+    closed action set. It is not a model and the report never claims it is one;
+    the model name in the report is the stub's own configured name.
+
+Nothing here touches a third party. `TargetScope(fixture_mode=True)` refuses any
+non-loopback apex, so this path cannot be pointed at a real target by accident.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+#: Invented for the fixture. Shaped like real credentials so the rules fire, and
+#: useless anywhere: the host `db.fixture.invalid` does not resolve.
+FIXTURE_SECRETS = {
+    "connection": "postgres://fixture_user:fixture_pass_9f2@db.fixture.invalid:5432/orders",
+    "api_key": "a8f5f167f44f4964e6c998dee827110c",
+    "bearer": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl",
+}
+
+INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Zer0x Fixture App</title>
+  <meta name="generator" content="FixtureCMS 2.1">
+  <link rel="stylesheet" href="/static/site.css">
+  <script src="/static/jquery-3.4.1.min.js"></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <h1>Orders console</h1>
+  <form action="/login" method="post">
+    <input name="username"><input name="password" type="password">
+  </form>
+  <a href="/api/v1/users">Users</a>
+  <a href="/admin">Admin</a>
+  <a href="/docs">Docs</a>
+</body>
+</html>
+"""
+
+APP_JS = """(function () {
+  var API_BASE = "https://fixture.invalid/api/v1";
+  var DB = "%(connection)s";
+  var config = { apiKey: "%(api_key)s", timeout: 30000, retries: 2 };
+  var manifest = {"react":"18.2.0","axios":"0.21.1","lodash":"4.17.11","jq-lib":"3.4.0"};
+  function load() {
+    fetch(API_BASE + "/admin/export", { headers: { Authorization: "Bearer %(bearer)s" } });
+  }
+  load();
+})();
+""" % FIXTURE_SECRETS
+
+JQUERY_JS = """/*! jQuery v3.4.1 | (c) JS Foundation and other contributors | jquery.org/license */
+!function(a,b){"use strict";var c=[],d=document,e=Object.getPrototypeOf,f=c.slice,g=c.concat;
+var jqVersion="3.4.1";b.jQuery=b.$=a}(window,function(a,b){return {}});
+"""
+
+OPENAPI_JSON = {
+    "openapi": "3.0.1",
+    "info": {"title": "Fixture API", "version": "1.0.0"},
+    "paths": {
+        "/api/v1/users": {"get": {"summary": "list users"}},
+        "/api/v1/orders": {"get": {"summary": "list orders"}},
+        "/api/v1/admin/export": {"get": {"summary": "export everything"}},
+    },
+}
+
+ROBOTS_TXT = "User-agent: *\nDisallow: /admin\nSitemap: /sitemap.xml\n"
+
+SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>/</loc></url>
+  <url><loc>/api/v1/users</loc></url>
+  <url><loc>/api/v1/orders</loc></url>
+  <url><loc>/docs</loc></url>
+</urlset>
+"""
+
+
+def write_site(directory: str | Path) -> Path:
+    root = Path(directory)
+    (root / "static").mkdir(parents=True, exist_ok=True)
+    (root / "api" / "v1").mkdir(parents=True, exist_ok=True)
+    (root / "index.html").write_text(INDEX_HTML, encoding="utf-8")
+    (root / "static" / "app.js").write_text(APP_JS, encoding="utf-8")
+    (root / "static" / "jquery-3.4.1.min.js").write_text(JQUERY_JS, encoding="utf-8")
+    (root / "static" / "site.css").write_text("body{font-family:sans-serif}\n", encoding="utf-8")
+    (root / "openapi.json").write_text(json.dumps(OPENAPI_JSON, indent=1), encoding="utf-8")
+    (root / "robots.txt").write_text(ROBOTS_TXT, encoding="utf-8")
+    (root / "sitemap.xml").write_text(SITEMAP_XML, encoding="utf-8")
+    (root / "api" / "v1" / "users").write_text(
+        json.dumps({"users": [{"id": 1, "name": "fixture"}]}), encoding="utf-8"
+    )
+    (root / "api" / "v1" / "orders").write_text(json.dumps({"orders": []}), encoding="utf-8")
+    return root
+
+
+class _SiteHandler(BaseHTTPRequestHandler):
+    """A static file server with two paths that answer like a real app."""
+
+    root = "."
+
+    def log_message(self, *_args) -> None:  # keep the self-test output readable
+        return
+
+    def do_GET(self) -> None:  # noqa: N802 (http.server naming)
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/admin"):
+            self._send(401, "text/html", "<html><title>Sign in</title><body>auth required</body></html>")
+            return
+        if path == "/login":
+            self._send(405, "text/plain", "method not allowed")
+            return
+        relative = path.lstrip("/") or "index.html"
+        candidate = (Path(self.root) / relative).resolve()
+        if Path(self.root).resolve() not in candidate.parents and candidate != Path(self.root).resolve():
+            self._send(403, "text/plain", "no")
+            return
+        if candidate.is_dir():
+            candidate = candidate / "index.html"
+        if not candidate.exists():
+            self._send(404, "text/plain", "not found")
+            return
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+        }.get(candidate.suffix, "application/octet-stream")
+        self._send(200, ctype, candidate.read_text(encoding="utf-8", errors="replace"))
+
+    def _send(self, status: int, content_type: str, body: str) -> None:
+        payload = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Server", "FixtureServer/1.4.2")
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def _stub_answers(kind: str, count: int, summaries: list[str] | None = None) -> list[dict]:
+    _summaries = summaries or [""] * count
+    if kind == "explain":
+        return [
+            {
+                "action": "explain",
+                "text": (
+                    "ده بند اتأكد من دليلين مستقلين. اتقرا من غير أي محاولة استغلال، "
+                    "واللي مطلوب إنك تراجعه قبل ما تعتمد عليه."
+                ),
+            }
+            for _ in range(count)
+        ]
+    if kind == "secret_triage":
+        # A stub that kept everything would hide the triage step: the answers are
+        # read off each packet's own summary, so a candidate whose hint says
+        # nothing about what it is gets dropped, exactly as a model would.
+        return [
+            {"action": "drop_result" if "candidate unknown" in packet_summary else "keep_result"}
+            for packet_summary in _summaries
+        ]
+    if kind == "result_reality":
+        return [{"action": "keep_result"} for _ in range(count)]
+    if kind == "host_kind":
+        return [{"action": "tag_host", "kind": "login_page"} for _ in range(count)]
+    if kind == "deep_crawl":
+        return [{"action": "crawl_shallow"} for _ in range(count)]
+    if kind == "version_inference":
+        return [{} for _ in range(count)]
+    if kind == "advisory_lead":
+        # One proposal the table will confirm (under the name it uses for the
+        # component), one it has never heard of, one it will reject outright.
+        answers = []
+        summaries = summaries or [""] * count
+        for summary in summaries:
+            if "jq-lib" in summary:
+                answers.append(
+                    {
+                        "action": "propose_advisory",
+                        "advisories": [
+                            {"id": "CVE-2020-11022", "component": "jquery"},
+                            {"id": "CVE-2019-99999", "component": "jq-lib"},
+                            {"id": "CVE-2021-41773", "component": "apache"},
+                        ],
+                    }
+                )
+            else:
+                answers.append({"action": "propose_advisory", "advisories": []})
+        return answers
+    if kind == "correlate":
+        return [{"action": "group_hosts"} for _ in range(count)]
+    return [{} for _ in range(count)]
+
+
+class _ModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_args) -> None:
+        return
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            self._send(400, {"error": "bad json"})
+            return
+        prompt = ""
+        try:
+            prompt = payload["contents"][0]["parts"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            pass
+        kind = ""
+        for line in prompt.splitlines():
+            if line.startswith("Decision: "):
+                kind = line.split("Decision: ", 1)[1].strip()
+                break
+        count = prompt.count('"index":') or 1
+        summaries: list[str] = []
+        item_kinds: list[str] = []
+        try:
+            items = json.loads(prompt.split("Items:", 1)[1])
+            summaries = [str((item.get("packet") or {}).get("summary") or "") for item in items]
+            item_kinds = [str(item.get("kind") or kind) for item in items]
+        except (IndexError, ValueError, AttributeError):
+            summaries = [""] * count
+        if item_kinds:
+            # A merged call labels every item with its own kind; answer each item
+            # against that kind, the way a real model is asked to.
+            answers = [
+                _stub_answers(item_kinds[i], 1, [summaries[i]])[0]
+                for i in range(len(item_kinds))
+            ]
+        else:
+            answers = _stub_answers(kind, count, summaries)
+        #: A `text/x.enum` call is answered the way the provider answers
+        #: one: a bare verdict token, not a JSON array.
+        generation_config = payload.get("generationConfig") or {}
+        if generation_config.get("responseMimeType") == "text/x.enum" and answers:
+            text = str(answers[0].get("action") or "")
+        else:
+            text = json.dumps(answers, ensure_ascii=False)
+        self._send(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def serve(handler, *, directory: str | Path | None = None) -> tuple[ThreadingHTTPServer, int]:
+    if directory is not None:
+        handler = type("BoundSiteHandler", (handler,), {"root": str(directory)})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, server.server_address[1]
+
+
+def start_site(directory: str | Path) -> tuple[ThreadingHTTPServer, int]:
+    return serve(_SiteHandler, directory=directory)
+
+
+def start_model_stub() -> tuple[ThreadingHTTPServer, int]:
+    return serve(_ModelHandler)

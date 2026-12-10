@@ -1,0 +1,2126 @@
+{
+ "format": "zer0x-advisories/1",
+ "source": "osv.dev (npm ecosystem) + hand-checked server advisories",
+ "fetched_at": "2026-12-10",
+ "note": "Version ranges are the advisory database's own affected ranges. A match is a candidate, not a tested vulnerability.",
+ "entries": [
+  {
+   "id": "GHSA-jf85-cpcp-j695",
+   "cve": "CVE-2019-10744",
+   "component": "lodash",
+   "severity": "critical",
+   "summary": "Prototype Pollution in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-jf85-cpcp-j695",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.17.12",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-2464-fhr4-w9xw",
+   "cve": "",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js: Unauthenticated Remote Code Execution in Image Optimization API when SVG files are used",
+   "url": "https://osv.dev/vulnerability/GHSA-2464-fhr4-w9xw",
+   "ranges": [
+    {
+     "introduced": "10.0.0",
+     "fixed": "15.5.28",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.4.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-2xp9-vwfh-vxw4",
+   "cve": "",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js: Unauthenticated Remote Code Execution in Image Optimization API when AVIF files are used",
+   "url": "https://osv.dev/vulnerability/GHSA-2xp9-vwfh-vxw4",
+   "ranges": [
+    {
+     "introduced": "10.0.0",
+     "fixed": "15.5.24",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.3.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-673q-mjm6-r5xr",
+   "cve": "",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js: Unauthenticated Remote Code Execution in `use cache` functions returning typed arrays",
+   "url": "https://osv.dev/vulnerability/GHSA-673q-mjm6-r5xr",
+   "ranges": [
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.4.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-9qr9-h5gf-34mp",
+   "cve": "",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js is vulnerable to RCE in React flight protocol",
+   "url": "https://osv.dev/vulnerability/GHSA-9qr9-h5gf-34mp",
+   "ranges": [
+    {
+     "introduced": "14.3.0-canary.77",
+     "fixed": "15.0.5",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.1.0-canary.0",
+     "fixed": "15.1.9",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.2.0-canary.0",
+     "fixed": "15.2.6",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.3.0-canary.0",
+     "fixed": "15.3.6",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.4.0-canary.0",
+     "fixed": "15.4.8",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.5.0-canary.0",
+     "fixed": "15.5.7",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0-canary.0",
+     "fixed": "16.0.7",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-f82v-jwr5-mffw",
+   "cve": "CVE-2025-29927",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Authorization Bypass in Next.js Middleware",
+   "url": "https://osv.dev/vulnerability/GHSA-f82v-jwr5-mffw",
+   "ranges": [
+    {
+     "introduced": "13.0.0",
+     "fixed": "13.5.9",
+     "last_affected": null
+    },
+    {
+     "introduced": "14.0.0",
+     "fixed": "14.2.25",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.0.0",
+     "fixed": "15.2.3",
+     "last_affected": null
+    },
+    {
+     "introduced": "12.0.0",
+     "fixed": "12.3.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-p293-qw3h-jr36",
+   "cve": "CVE-2026-75604",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js: Unauthenticated Remote Code Execution on windows-hosted servers",
+   "url": "https://osv.dev/vulnerability/GHSA-p293-qw3h-jr36",
+   "ranges": [
+    {
+     "introduced": "13.4.0",
+     "fixed": "15.5.24",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.3.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-vcvr-r3jv-pc5j",
+   "cve": "",
+   "component": "next",
+   "severity": "critical",
+   "summary": "Next.js: Remote Code Execution in next/og ImageResponse",
+   "url": "https://osv.dev/vulnerability/GHSA-vcvr-r3jv-pc5j",
+   "ranges": [
+    {
+     "introduced": "16.2.0",
+     "fixed": "16.3.6",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-4w4v-5hc9-xrr2",
+   "cve": "CVE-2024-21490",
+   "component": "angular",
+   "severity": "high",
+   "summary": "angular vulnerable to super-linear runtime due to backtracking",
+   "url": "https://osv.dev/vulnerability/GHSA-4w4v-5hc9-xrr2",
+   "ranges": [
+    {
+     "introduced": "1.3.0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-7x27-g8rg-x87w",
+   "cve": "CVE-2026-11998",
+   "component": "angular",
+   "severity": "high",
+   "summary": "Angular's deprecated package has a Cross-Site Scripting issue",
+   "url": "https://osv.dev/vulnerability/GHSA-7x27-g8rg-x87w",
+   "ranges": [
+    {
+     "introduced": "1.2.0-rc.3",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-89mq-4x47-5v83",
+   "cve": "CVE-2019-10768",
+   "component": "angular",
+   "severity": "high",
+   "summary": "angular Prototype Pollution vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-89mq-4x47-5v83",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.7.9",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-35jp-ww65-95wh",
+   "cve": "CVE-2026-44494",
+   "component": "axios",
+   "severity": "high",
+   "summary": "axios Vulnerable to Full Man-in-the-Middle via Prototype Pollution Gadget in `config.proxy`",
+   "url": "https://osv.dev/vulnerability/GHSA-35jp-ww65-95wh",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3g43-6gmg-66jw",
+   "cve": "CVE-2026-44495",
+   "component": "axios",
+   "severity": "high",
+   "summary": "axios Vulnerable to Credential Theft and Response Hijacking via Prototype Pollution Gadget in Config Merge",
+   "url": "https://osv.dev/vulnerability/GHSA-3g43-6gmg-66jw",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "0.19.0",
+     "fixed": "0.31.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3pq3-5fj3-cg6v",
+   "cve": "CVE-2026-101898",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: HTTP/2 adapter bypasses configured DNS lookup and proxy controls",
+   "url": "https://osv.dev/vulnerability/GHSA-3pq3-5fj3-cg6v",
+   "ranges": [
+    {
+     "introduced": "1.13.0",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-42xw-2xvc-qx8m",
+   "cve": "CVE-2019-10742",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Denial of Service in axios",
+   "url": "https://osv.dev/vulnerability/GHSA-42xw-2xvc-qx8m",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "0.18.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-43fc-jf86-j433",
+   "cve": "CVE-2026-25639",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios is Vulnerable to Denial of Service via __proto__ Key in mergeConfig",
+   "url": "https://osv.dev/vulnerability/GHSA-43fc-jf86-j433",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.13.5",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.30.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-4hjh-wcwx-xvwj",
+   "cve": "CVE-2025-58754",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios is vulnerable to DoS attack through lack of data size check",
+   "url": "https://osv.dev/vulnerability/GHSA-4hjh-wcwx-xvwj",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.12.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0.28.0",
+     "fixed": "0.30.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-542g-h47m-68v8",
+   "cve": "CVE-2026-101901",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Denial of Service via Unhandled 'error' Event in HTTP/2 ClientHttp2Session Initialization",
+   "url": "https://osv.dev/vulnerability/GHSA-542g-h47m-68v8",
+   "ranges": [
+    {
+     "introduced": "1.13.0",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-6chq-wfr3-2hj9",
+   "cve": "CVE-2026-42035",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Header Injection via Prototype Pollution",
+   "url": "https://osv.dev/vulnerability/GHSA-6chq-wfr3-2hj9",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.1",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.31.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-777c-7fjr-54vf",
+   "cve": "CVE-2026-44488",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Allocation of Resources Without Limits or Throttling in Axios",
+   "url": "https://osv.dev/vulnerability/GHSA-777c-7fjr-54vf",
+   "ranges": [
+    {
+     "introduced": "1.7.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-8hc4-vh64-cxmj",
+   "cve": "CVE-2024-39338",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Server-Side Request Forgery in axios",
+   "url": "https://osv.dev/vulnerability/GHSA-8hc4-vh64-cxmj",
+   "ranges": [
+    {
+     "introduced": "1.3.2",
+     "fixed": "1.7.4",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-c29m-xwm3-cm6r",
+   "cve": "CVE-2026-101903",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: ReDoS in fromDataURI data: URL parser freezes the Node event loop (DoS)",
+   "url": "https://osv.dev/vulnerability/GHSA-c29m-xwm3-cm6r",
+   "ranges": [
+    {
+     "introduced": "1.16.1",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-cph5-m8f7-6c5x",
+   "cve": "CVE-2021-3749",
+   "component": "axios",
+   "severity": "high",
+   "summary": "axios Inefficient Regular Expression Complexity vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-cph5-m8f7-6c5x",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "0.21.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-gcfj-64vw-6mp9",
+   "cve": "CVE-2026-67320",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios Node HTTP adapter can use an inherited proxy after interceptor config cloning",
+   "url": "https://osv.dev/vulnerability/GHSA-gcfj-64vw-6mp9",
+   "ranges": [
+    {
+     "introduced": "0.31.1",
+     "fixed": "0.33.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "1.15.2",
+     "fixed": "1.18.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-hfxv-24rg-xrqf",
+   "cve": "CVE-2026-44496",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Regular Expression Denial of Service (ReDoS) via Cookie Name Injection",
+   "url": "https://osv.dev/vulnerability/GHSA-hfxv-24rg-xrqf",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.32.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-j5f8-grm9-p9fc",
+   "cve": "CVE-2026-44486",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Proxy-Authorization header leaks to redirect target when proxy is re-evaluated to direct connection",
+   "url": "https://osv.dev/vulnerability/GHSA-j5f8-grm9-p9fc",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.32.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-jr5f-v2jv-69x6",
+   "cve": "CVE-2025-27152",
+   "component": "axios",
+   "severity": "high",
+   "summary": "axios Requests Vulnerable To Possible SSRF and Credential Leakage via Absolute URL",
+   "url": "https://osv.dev/vulnerability/GHSA-jr5f-v2jv-69x6",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.8.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.30.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-m8m8-qj5v-23w3",
+   "cve": "CVE-2026-101905",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Node HTTP adapter prototype-pollution gadget allows request socket hijack via inherited createConnection",
+   "url": "https://osv.dev/vulnerability/GHSA-m8m8-qj5v-23w3",
+   "ranges": [
+    {
+     "introduced": "1.15.2",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-mghh-pgcx-3jjj",
+   "cve": "CVE-2026-101906",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: ReDoS (O(N²)) in shouldBypassProxy host normalization, reachable via untrusted redirect Location",
+   "url": "https://osv.dev/vulnerability/GHSA-mghh-pgcx-3jjj",
+   "ranges": [
+    {
+     "introduced": "1.15.0",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-p92q-9vqr-4j8v",
+   "cve": "CVE-2026-44487",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Proxy-Authorization Credential Leak to Origin Server Across HTTP-to-HTTPS Redirect in Axios Node.js HTTP Adapter",
+   "url": "https://osv.dev/vulnerability/GHSA-p92q-9vqr-4j8v",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.32.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-pf86-5x62-jrwf",
+   "cve": "CVE-2026-42033",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Prototype Pollution Gadgets - Response Tampering, Data Exfiltration, and Request Hijacking",
+   "url": "https://osv.dev/vulnerability/GHSA-pf86-5x62-jrwf",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.1",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.31.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-pjwm-pj3p-43mv",
+   "cve": "CVE-2026-44492",
+   "component": "axios",
+   "severity": "high",
+   "summary": "axios's shouldBypassProxy does not recognize IPv4-mapped IPv6 addresses, allowing NO_PROXY bypass (incomplete fix for CVE-2025-62718)",
+   "url": "https://osv.dev/vulnerability/GHSA-pjwm-pj3p-43mv",
+   "ranges": [
+    {
+     "introduced": "1.15.0",
+     "fixed": "1.16.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.32.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-pmwg-cvhr-8vh7",
+   "cve": "CVE-2026-42043",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Incomplete Fix for CVE-2025-62718 — NO_PROXY Protection Bypassed via RFC 1122 Loopback Subnet (127.0.0.0/8) in Axios 1.15.0",
+   "url": "https://osv.dev/vulnerability/GHSA-pmwg-cvhr-8vh7",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.1",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.31.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-q8qp-cvcw-x6jj",
+   "cve": "CVE-2026-42264",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios has prototype pollution read-side gadgets in HTTP adapter that allow credential injection and request hijacking",
+   "url": "https://osv.dev/vulnerability/GHSA-q8qp-cvcw-x6jj",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-r4gj-5m52-g5wh",
+   "cve": "CVE-2026-101907",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: maxRedirects: 0 is not enforced by the fetch adapter, allowing redirect-based SSRF",
+   "url": "https://osv.dev/vulnerability/GHSA-r4gj-5m52-g5wh",
+   "ranges": [
+    {
+     "introduced": "1.17.0",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-x97p-jq2g-jp4f",
+   "cve": "CVE-2026-101909",
+   "component": "axios",
+   "severity": "high",
+   "summary": "Axios: Prototype Pollution Gadget in axios toFormData Options",
+   "url": "https://osv.dev/vulnerability/GHSA-x97p-jq2g-jp4f",
+   "ranges": [
+    {
+     "introduced": "0.28.0",
+     "fixed": "0.34.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "1.15.1",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-mhpp-875w-9cpv",
+   "cve": "CVE-2016-10707",
+   "component": "jquery",
+   "severity": "high",
+   "summary": "Denial of Service in jquery",
+   "url": "https://osv.dev/vulnerability/GHSA-mhpp-875w-9cpv",
+   "ranges": [
+    {
+     "introduced": "3.0.0-rc.1",
+     "fixed": "3.0.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-35jh-r3h4-6jhm",
+   "cve": "CVE-2021-23337",
+   "component": "lodash",
+   "severity": "high",
+   "summary": "Command Injection in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-35jh-r3h4-6jhm",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.17.21",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-4xc9-xhrj-v574",
+   "cve": "CVE-2018-16487",
+   "component": "lodash",
+   "severity": "high",
+   "summary": "Prototype Pollution in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-4xc9-xhrj-v574",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.17.11",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-p6mc-m468-83gw",
+   "cve": "CVE-2020-8203",
+   "component": "lodash",
+   "severity": "high",
+   "summary": "Prototype Pollution in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-p6mc-m468-83gw",
+   "ranges": [
+    {
+     "introduced": "3.7.0",
+     "fixed": "4.17.19",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-r5fr-rjxr-66jc",
+   "cve": "CVE-2026-4800",
+   "component": "lodash",
+   "severity": "high",
+   "summary": "lodash vulnerable to Code Injection via `_.template` imports key names",
+   "url": "https://osv.dev/vulnerability/GHSA-r5fr-rjxr-66jc",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.18.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-446m-mv8f-q348",
+   "cve": "CVE-2017-18214",
+   "component": "moment",
+   "severity": "high",
+   "summary": "Regular Expression Denial of Service in moment",
+   "url": "https://osv.dev/vulnerability/GHSA-446m-mv8f-q348",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "2.19.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-8hfj-j24r-96c4",
+   "cve": "CVE-2022-24785",
+   "component": "moment",
+   "severity": "high",
+   "summary": "Path Traversal: 'dir/../../filename' in moment.locale",
+   "url": "https://osv.dev/vulnerability/GHSA-8hfj-j24r-96c4",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "2.29.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-wc69-rhjr-hc9g",
+   "cve": "CVE-2022-31129",
+   "component": "moment",
+   "severity": "high",
+   "summary": "Moment.js vulnerable to Inefficient Regular Expression Complexity",
+   "url": "https://osv.dev/vulnerability/GHSA-wc69-rhjr-hc9g",
+   "ranges": [
+    {
+     "introduced": "2.18.0",
+     "fixed": "2.29.4",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-25mp-g6fv-mqxx",
+   "cve": "CVE-2021-43803",
+   "component": "next",
+   "severity": "high",
+   "summary": "Unexpected server crash in Next.js.",
+   "url": "https://osv.dev/vulnerability/GHSA-25mp-g6fv-mqxx",
+   "ranges": [
+    {
+     "introduced": "12.0.0",
+     "fixed": "12.0.5",
+     "last_affected": null
+    },
+    {
+     "introduced": "0.9.9",
+     "fixed": "11.1.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-267c-6grr-h53f",
+   "cve": "CVE-2026-44575",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js has a Middleware / Proxy bypass in App Router applications via segment-prefetch routes",
+   "url": "https://osv.dev/vulnerability/GHSA-267c-6grr-h53f",
+   "ranges": [
+    {
+     "introduced": "15.2.0",
+     "fixed": "15.5.16",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-26hh-7cqf-hhc6",
+   "cve": "CVE-2026-45109",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js has a Middleware / Proxy bypass in App Router applications via segment-prefetch routes - Incomplete Fix Follow-Up",
+   "url": "https://osv.dev/vulnerability/GHSA-26hh-7cqf-hhc6",
+   "ranges": [
+    {
+     "introduced": "15.2.0",
+     "fixed": "15.5.18",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.6",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-36qx-fr4f-26g5",
+   "cve": "CVE-2026-44573",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js has a Middleware / Proxy bypass in Pages Router applications using i18n",
+   "url": "https://osv.dev/vulnerability/GHSA-36qx-fr4f-26g5",
+   "ranges": [
+    {
+     "introduced": "12.2.0",
+     "fixed": "15.5.16",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3f5c-4qxj-vmpf",
+   "cve": "CVE-2017-16877",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Directory Traversal Vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-3f5c-4qxj-vmpf",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "2.4.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-492v-c6pp-mqqv",
+   "cve": "CVE-2026-44574",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js has a Middleware / Proxy bypass through dynamic route parameter injection",
+   "url": "https://osv.dev/vulnerability/GHSA-492v-c6pp-mqqv",
+   "ranges": [
+    {
+     "introduced": "15.4.0",
+     "fixed": "15.5.16",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-5j59-xgg2-r9c4",
+   "cve": "",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next has a Denial of Service with Server Components - Incomplete Fix Follow-Up",
+   "url": "https://osv.dev/vulnerability/GHSA-5j59-xgg2-r9c4",
+   "ranges": [
+    {
+     "introduced": "13.3.1-canary.0",
+     "fixed": "14.2.35",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.0.6",
+     "fixed": "15.0.7",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.1.10",
+     "fixed": "15.1.11",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.2.7",
+     "fixed": "15.2.8",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.3.7",
+     "fixed": "15.3.8",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.4.9",
+     "fixed": "15.4.10",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.5.8",
+     "fixed": "15.5.9",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.6.0-canary.59",
+     "fixed": "15.6.0-canary.60",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.9",
+     "fixed": "16.0.10",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.1.0-canary.17",
+     "fixed": "16.1.0-canary.19",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-5vj8-3v2h-h38v",
+   "cve": "",
+   "component": "next",
+   "severity": "high",
+   "summary": "Remote Code Execution in next",
+   "url": "https://osv.dev/vulnerability/GHSA-5vj8-3v2h-h38v",
+   "ranges": [
+    {
+     "introduced": "0.9.9",
+     "fixed": "5.1.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-67rr-84xm-4c7r",
+   "cve": "CVE-2025-49826",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.JS vulnerability can lead to DoS via cache poisoning",
+   "url": "https://osv.dev/vulnerability/GHSA-67rr-84xm-4c7r",
+   "ranges": [
+    {
+     "introduced": "15.0.4-canary.51",
+     "fixed": "15.1.8",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-6gpp-xcg3-4w24",
+   "cve": "CVE-2026-64642",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js: Middleware / Proxy bypass in App Router applications using Turbopack and single locale",
+   "url": "https://osv.dev/vulnerability/GHSA-6gpp-xcg3-4w24",
+   "ranges": [
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.11",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-77r5-gw3j-2mpf",
+   "cve": "CVE-2024-34350",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Vulnerable to HTTP Request Smuggling",
+   "url": "https://osv.dev/vulnerability/GHSA-77r5-gw3j-2mpf",
+   "ranges": [
+    {
+     "introduced": "13.4.0",
+     "fixed": "13.5.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-7gfc-8cq8-jh5f",
+   "cve": "CVE-2024-51479",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js authorization bypass vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-7gfc-8cq8-jh5f",
+   "ranges": [
+    {
+     "introduced": "9.5.5",
+     "fixed": "14.2.15",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-89xv-2m56-2m9x",
+   "cve": "CVE-2026-64649",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js: Server-Side Request Forgery in Server Actions on custom servers",
+   "url": "https://osv.dev/vulnerability/GHSA-89xv-2m56-2m9x",
+   "ranges": [
+    {
+     "introduced": "14.1.1",
+     "fixed": "15.5.21",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.11",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-8h8q-6873-q5fj",
+   "cve": "",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Vulnerable to Denial of Service with Server Components",
+   "url": "https://osv.dev/vulnerability/GHSA-8h8q-6873-q5fj",
+   "ranges": [
+    {
+     "introduced": "13.0.0",
+     "fixed": "15.5.16",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-9gr3-7897-pp7m",
+   "cve": "CVE-2021-39178",
+   "component": "next",
+   "severity": "high",
+   "summary": "XSS in Image Optimization API for Next.js",
+   "url": "https://osv.dev/vulnerability/GHSA-9gr3-7897-pp7m",
+   "ranges": [
+    {
+     "introduced": "10.0.0",
+     "fixed": "11.1.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-c4j6-fc7j-m34r",
+   "cve": "CVE-2026-44578",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js vulnerable to server-side request forgery in applications using WebSocket upgrades",
+   "url": "https://osv.dev/vulnerability/GHSA-c4j6-fc7j-m34r",
+   "ranges": [
+    {
+     "introduced": "13.4.13",
+     "fixed": "15.5.16",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-cjq9-62q9-8jv4",
+   "cve": "CVE-2026-94483",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js has Server-Side Request Forgery in Image Optimization",
+   "url": "https://osv.dev/vulnerability/GHSA-cjq9-62q9-8jv4",
+   "ranges": [
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.3.8",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-fq54-2j52-jc42",
+   "cve": "CVE-2024-39693",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Denial of Service (DoS) condition",
+   "url": "https://osv.dev/vulnerability/GHSA-fq54-2j52-jc42",
+   "ranges": [
+    {
+     "introduced": "13.3.1",
+     "fixed": "13.5.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-fr5h-rqp8-mj6g",
+   "cve": "CVE-2024-34351",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Server-Side Request Forgery in Server Actions",
+   "url": "https://osv.dev/vulnerability/GHSA-fr5h-rqp8-mj6g",
+   "ranges": [
+    {
+     "introduced": "13.4.0",
+     "fixed": "14.1.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-gp8f-8m3g-qvj9",
+   "cve": "CVE-2024-46982",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js Cache Poisoning",
+   "url": "https://osv.dev/vulnerability/GHSA-gp8f-8m3g-qvj9",
+   "ranges": [
+    {
+     "introduced": "13.5.1",
+     "fixed": "13.5.7",
+     "last_affected": null
+    },
+    {
+     "introduced": "14.0.0",
+     "fixed": "14.2.10",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-h25m-26qc-wcjf",
+   "cve": "",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js HTTP request deserialization can lead to DoS when using insecure React Server Components",
+   "url": "https://osv.dev/vulnerability/GHSA-h25m-26qc-wcjf",
+   "ranges": [
+    {
+     "introduced": "13.0.0",
+     "fixed": "15.0.8",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.1.1-canary.0",
+     "fixed": "15.1.12",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.2.0-canary.0",
+     "fixed": "15.2.9",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.3.0-canary.0",
+     "fixed": "15.3.9",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.4.0-canary.0",
+     "fixed": "15.4.11",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.5.1-canary.0",
+     "fixed": "15.5.10",
+     "last_affected": null
+    },
+    {
+     "introduced": "15.6.0-canary.0",
+     "fixed": "15.6.0-canary.61",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0-beta.0",
+     "fixed": "16.0.11",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.1.0-canary.0",
+     "fixed": "16.1.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-m34x-wgrh-g897",
+   "cve": "CVE-2018-6184",
+   "component": "next",
+   "severity": "high",
+   "summary": "Directory traversal vulnerability in Next.js",
+   "url": "https://osv.dev/vulnerability/GHSA-m34x-wgrh-g897",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "4.2.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-m99w-x7hq-7vfj",
+   "cve": "CVE-2026-64641",
+   "component": "next",
+   "severity": "high",
+   "summary": "Next.js: Denial of Service in App Router using Server Actions",
+   "url": "https://osv.dev/vulnerability/GHSA-m99w-x7hq-7vfj",
+   "ranges": [
+    {
+     "introduced": "13.0.0",
+     "fixed": "15.5.21",
+     "last_affected": null
+    },
+    {
+     "introduced": "16.0.0",
+     "fixed": "16.2.11",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-hg79-j56m-fxgv",
+   "cve": "",
+   "component": "react",
+   "severity": "high",
+   "summary": "Cross-Site Scripting in react",
+   "url": "https://osv.dev/vulnerability/GHSA-hg79-j56m-fxgv",
+   "ranges": [
+    {
+     "introduced": "0.0.1",
+     "fixed": "0.14.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-28hp-fgcr-2r4h",
+   "cve": "",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "Cross-Site Scripting via JSONP",
+   "url": "https://osv.dev/vulnerability/GHSA-28hp-fgcr-2r4h",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.6.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-2qqx-w9hr-q5gx",
+   "cve": "CVE-2023-26117",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "angular vulnerable to regular expression denial of service via the $resource service",
+   "url": "https://osv.dev/vulnerability/GHSA-2qqx-w9hr-q5gx",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-2vrf-hf26-jrp5",
+   "cve": "CVE-2023-26116",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "angular vulnerable to regular expression denial of service via the angular.copy() utility",
+   "url": "https://osv.dev/vulnerability/GHSA-2vrf-hf26-jrp5",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-5cp4-xmrw-59wf",
+   "cve": "",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "XSS via JQLite DOM manipulation functions in AngularJS",
+   "url": "https://osv.dev/vulnerability/GHSA-5cp4-xmrw-59wf",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.8.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-mhp6-pxh8-r675",
+   "cve": "CVE-2020-7676",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "Angular vulnerable to Cross-site Scripting",
+   "url": "https://osv.dev/vulnerability/GHSA-mhp6-pxh8-r675",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.8.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-prc3-vjfx-vhm9",
+   "cve": "CVE-2022-25869",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "Angular (deprecated package) Cross-site Scripting",
+   "url": "https://osv.dev/vulnerability/GHSA-prc3-vjfx-vhm9",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-qwqh-hm9m-p5hr",
+   "cve": "CVE-2023-26118",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "angular vulnerable to regular expression denial of service via the <input type=\"url\"> element",
+   "url": "https://osv.dev/vulnerability/GHSA-qwqh-hm9m-p5hr",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-r5fx-8r73-v86c",
+   "cve": "CVE-2019-14863",
+   "component": "angular",
+   "severity": "medium",
+   "summary": "AngularJS Cross-site Scripting due to failure to sanitize `xlink.href` attributes",
+   "url": "https://osv.dev/vulnerability/GHSA-r5fx-8r73-v86c",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.5.0-beta.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3p68-rc4w-qgx5",
+   "cve": "CVE-2025-62718",
+   "component": "axios",
+   "severity": "medium",
+   "summary": "Axios has a NO_PROXY Hostname Normalization Bypass that Leads to SSRF",
+   "url": "https://osv.dev/vulnerability/GHSA-3p68-rc4w-qgx5",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "0",
+     "fixed": "0.31.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3w6x-2g7m-8v23",
+   "cve": "CVE-2026-42044",
+   "component": "axios",
+   "severity": "medium",
+   "summary": "Axios: Invisible JSON Response Tampering via Prototype Pollution Gadget in `parseReviver`",
+   "url": "https://osv.dev/vulnerability/GHSA-3w6x-2g7m-8v23",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-42h9-826w-cgv3",
+   "cve": "CVE-2026-67313",
+   "component": "axios",
+   "severity": "medium",
+   "summary": "Axios: Excessive recursion in formDataToJSON can cause denial of service",
+   "url": "https://osv.dev/vulnerability/GHSA-42h9-826w-cgv3",
+   "ranges": [
+    {
+     "introduced": "0.28.0",
+     "fixed": "0.33.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.18.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-445q-vr5w-6q77",
+   "cve": "CVE-2026-42037",
+   "component": "axios",
+   "severity": "medium",
+   "summary": "Axios: CRLF Injection in multipart/form-data body via unsanitized blob.type in formDataToStream",
+   "url": "https://osv.dev/vulnerability/GHSA-445q-vr5w-6q77",
+   "ranges": [
+    {
+     "introduced": "1.0.0",
+     "fixed": "1.15.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-44g4-m2mj-wpvx",
+   "cve": "CVE-2026-101899",
+   "component": "axios",
+   "severity": "medium",
+   "summary": "Axios: CIDR-form NO_PROXY entries are ignored, causing proxy exclusion bypass for internal IP ranges",
+   "url": "https://osv.dev/vulnerability/GHSA-44g4-m2mj-wpvx",
+   "ranges": [
+    {
+     "introduced": "1.15.0",
+     "fixed": "1.20.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3mgp-fx93-9xv5",
+   "cve": "CVE-2018-20676",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "XSS vulnerability that affects bootstrap",
+   "url": "https://osv.dev/vulnerability/GHSA-3mgp-fx93-9xv5",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "3.4.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-3wqf-4x89-9g79",
+   "cve": "CVE-2018-14040",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap vulnerable to Cross-Site Scripting (XSS)",
+   "url": "https://osv.dev/vulnerability/GHSA-3wqf-4x89-9g79",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.1.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "2.3.0",
+     "fixed": "3.4.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-4p24-vmcr-4gqj",
+   "cve": "CVE-2016-10735",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap Cross-site Scripting vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-4p24-vmcr-4gqj",
+   "ranges": [
+    {
+     "introduced": "2.0.4",
+     "fixed": "3.4.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "4.0.0-beta",
+     "fixed": "4.0.0-beta.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-7mvr-5x2g-wfc8",
+   "cve": "CVE-2018-14042",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap Cross-site Scripting vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-7mvr-5x2g-wfc8",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.1.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "2.3.0",
+     "fixed": "3.4.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-9v3m-8fp8-mj99",
+   "cve": "CVE-2019-8331",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap Vulnerable to Cross-Site Scripting",
+   "url": "https://osv.dev/vulnerability/GHSA-9v3m-8fp8-mj99",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.3.1",
+     "last_affected": null
+    },
+    {
+     "introduced": "3.0.0",
+     "fixed": "3.4.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-hhp5-vh47-5858",
+   "cve": "CVE-2026-141416",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap: Datepicker data API turns a sanitizer-preserved `data-bs-vcp-options` attribute into executable calendar HTML",
+   "url": "https://osv.dev/vulnerability/GHSA-hhp5-vh47-5858",
+   "ranges": [
+    {
+     "introduced": "6.0.0-alpha.1",
+     "fixed": "6.0.0-alpha.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-ph58-4vrj-w6hr",
+   "cve": "CVE-2018-20677",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "bootstrap Cross-site Scripting vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-ph58-4vrj-w6hr",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "3.4.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-pj28-6c95-2682",
+   "cve": "CVE-2026-141468",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap: The Toggler plugin turns sanitizer-approved `data-*` attributes into an executable inline event handler",
+   "url": "https://osv.dev/vulnerability/GHSA-pj28-6c95-2682",
+   "ranges": [
+    {
+     "introduced": "6.0.0-alpha.1",
+     "fixed": "6.0.0-alpha.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-pj7m-g53m-7638",
+   "cve": "CVE-2018-14041",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap Cross-site Scripting vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-pj7m-g53m-7638",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.1.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-vxmc-5x29-h64v",
+   "cve": "CVE-2024-6485",
+   "component": "bootstrap",
+   "severity": "medium",
+   "summary": "Bootstrap Cross-Site Scripting (XSS) vulnerability for data-* attributes",
+   "url": "https://osv.dev/vulnerability/GHSA-vxmc-5x29-h64v",
+   "ranges": [
+    {
+     "introduced": "1.4.0",
+     "fixed": null,
+     "last_affected": "3.4.1"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-cm5g-3pgc-8rg4",
+   "cve": "CVE-2024-10491",
+   "component": "express",
+   "severity": "medium",
+   "summary": "Express ressource injection",
+   "url": "https://osv.dev/vulnerability/GHSA-cm5g-3pgc-8rg4",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.0.0-rc1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-gpvr-g6gh-9mc2",
+   "cve": "CVE-2014-6393",
+   "component": "express",
+   "severity": "medium",
+   "summary": "No Charset in Content-Type Header in express",
+   "url": "https://osv.dev/vulnerability/GHSA-gpvr-g6gh-9mc2",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "3.11.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.5.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-rv95-896h-c2vc",
+   "cve": "CVE-2024-29041",
+   "component": "express",
+   "severity": "medium",
+   "summary": "Express.js Open Redirect in malformed URLs",
+   "url": "https://osv.dev/vulnerability/GHSA-rv95-896h-c2vc",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.19.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "5.0.0-alpha.1",
+     "fixed": "5.0.0-beta.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-2pqj-h3vj-pqgw",
+   "cve": "CVE-2012-6708",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "Cross-Site Scripting in jquery",
+   "url": "https://osv.dev/vulnerability/GHSA-2pqj-h3vj-pqgw",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.9.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-579v-mp3v-rrw5",
+   "cve": "CVE-2011-4969",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "jQuery vulnerable to Cross-Site Scripting (XSS)",
+   "url": "https://osv.dev/vulnerability/GHSA-579v-mp3v-rrw5",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.6.3",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-6c3j-c64m-qhgq",
+   "cve": "CVE-2019-11358",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "XSS in jQuery as used in Drupal, Backdrop CMS, and other products",
+   "url": "https://osv.dev/vulnerability/GHSA-6c3j-c64m-qhgq",
+   "ranges": [
+    {
+     "introduced": "1.1.4",
+     "fixed": "3.4.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-gxr4-xjj5-5px2",
+   "cve": "CVE-2020-11022",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "Potential XSS vulnerability in jQuery",
+   "url": "https://osv.dev/vulnerability/GHSA-gxr4-xjj5-5px2",
+   "ranges": [
+    {
+     "introduced": "1.12.0",
+     "fixed": "3.5.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-jpcq-cgw6-v4j6",
+   "cve": "CVE-2020-11023",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "Potential XSS vulnerability in jQuery",
+   "url": "https://osv.dev/vulnerability/GHSA-jpcq-cgw6-v4j6",
+   "ranges": [
+    {
+     "introduced": "1.0.3",
+     "fixed": "3.5.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-q4m3-2j7h-f7xw",
+   "cve": "CVE-2020-7656",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "Cross-Site Scripting in jquery",
+   "url": "https://osv.dev/vulnerability/GHSA-q4m3-2j7h-f7xw",
+   "ranges": [
+    {
+     "introduced": "1.2.1",
+     "fixed": "1.9.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-rmxg-73gg-4p98",
+   "cve": "CVE-2015-9251",
+   "component": "jquery",
+   "severity": "medium",
+   "summary": "Cross-Site Scripting (XSS) in jquery",
+   "url": "https://osv.dev/vulnerability/GHSA-rmxg-73gg-4p98",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "1.12.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "1.12.3",
+     "fixed": "3.0.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-29mw-wpgm-hmr9",
+   "cve": "CVE-2020-28500",
+   "component": "lodash",
+   "severity": "medium",
+   "summary": "Regular Expression Denial of Service (ReDoS) in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-29mw-wpgm-hmr9",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.17.21",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-f23m-r3pf-42rh",
+   "cve": "CVE-2026-2950",
+   "component": "lodash",
+   "severity": "medium",
+   "summary": "lodash vulnerable to prototype pollution via array-path bypass in `_.unset`, `_.omit`, and `_.pullAt",
+   "url": "https://osv.dev/vulnerability/GHSA-f23m-r3pf-42rh",
+   "ranges": [
+    {
+     "introduced": "4.17.23",
+     "fixed": "4.18.1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-fvqr-27wr-82fm",
+   "cve": "CVE-2018-3721",
+   "component": "lodash",
+   "severity": "medium",
+   "summary": "Prototype Pollution in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-fvqr-27wr-82fm",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.17.5",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-x5rq-j2xg-h7qm",
+   "cve": "CVE-2019-1010266",
+   "component": "lodash",
+   "severity": "medium",
+   "summary": "Regular Expression Denial of Service (ReDoS) in lodash",
+   "url": "https://osv.dev/vulnerability/GHSA-x5rq-j2xg-h7qm",
+   "ranges": [
+    {
+     "introduced": "4.7.0",
+     "fixed": "4.17.11",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-xxjr-mmjv-4gpg",
+   "cve": "CVE-2025-13465",
+   "component": "lodash",
+   "severity": "medium",
+   "summary": "Lodash has Prototype Pollution Vulnerability in `_.unset`, `_.omit`, and `_.pullAt` functions",
+   "url": "https://osv.dev/vulnerability/GHSA-xxjr-mmjv-4gpg",
+   "ranges": [
+    {
+     "introduced": "4.0.0",
+     "fixed": "4.17.23",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-4p3w-j4w9-5jqw",
+   "cve": "CVE-2026-17495",
+   "component": "moment",
+   "severity": "medium",
+   "summary": "moment vulnerable to Path Traversal via crafted non-string locale name",
+   "url": "https://osv.dev/vulnerability/GHSA-4p3w-j4w9-5jqw",
+   "ranges": [
+    {
+     "introduced": "2.29.2",
+     "fixed": "2.31.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-87vv-r9j6-g5qv",
+   "cve": "CVE-2016-4055",
+   "component": "moment",
+   "severity": "medium",
+   "summary": "Regular Expression Denial of Service in moment",
+   "url": "https://osv.dev/vulnerability/GHSA-87vv-r9j6-g5qv",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "2.11.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-g53w-52xc-2j85",
+   "cve": "CVE-2013-7035",
+   "component": "react",
+   "severity": "medium",
+   "summary": "Cross-Site Scripting in react",
+   "url": "https://osv.dev/vulnerability/GHSA-g53w-52xc-2j85",
+   "ranges": [
+    {
+     "introduced": "0.4.0",
+     "fixed": "0.4.2",
+     "last_affected": null
+    },
+    {
+     "introduced": "0.5.0",
+     "fixed": "0.5.2",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-j58c-ww9w-pwp5",
+   "cve": "CVE-2025-0716",
+   "component": "angular",
+   "severity": "low",
+   "summary": "AngularJS improperly sanitizes SVG elements",
+   "url": "https://osv.dev/vulnerability/GHSA-j58c-ww9w-pwp5",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-m9gf-397r-hwpg",
+   "cve": "CVE-2024-8372",
+   "component": "angular",
+   "severity": "low",
+   "summary": "AngularJS allows attackers to bypass common image source restrictions",
+   "url": "https://osv.dev/vulnerability/GHSA-m9gf-397r-hwpg",
+   "ranges": [
+    {
+     "introduced": "1.3.0-rc.4",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-mqm9-c95h-x2p6",
+   "cve": "CVE-2024-8373",
+   "component": "angular",
+   "severity": "low",
+   "summary": "AngularJS allows attackers to bypass common image source restrictions",
+   "url": "https://osv.dev/vulnerability/GHSA-mqm9-c95h-x2p6",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": null,
+     "last_affected": "1.8.3"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-jj78-5fmv-mv28",
+   "cve": "CVE-2024-9266",
+   "component": "express",
+   "severity": "low",
+   "summary": "Express Open Redirect vulnerability",
+   "url": "https://osv.dev/vulnerability/GHSA-jj78-5fmv-mv28",
+   "ranges": [
+    {
+     "introduced": "3.4.5",
+     "fixed": "4.0.0-rc1",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-qw6h-vgh9-j6wx",
+   "cve": "CVE-2024-43796",
+   "component": "express",
+   "severity": "low",
+   "summary": "express vulnerable to XSS via response.redirect()",
+   "url": "https://osv.dev/vulnerability/GHSA-qw6h-vgh9-j6wx",
+   "ranges": [
+    {
+     "introduced": "0",
+     "fixed": "4.20.0",
+     "last_affected": null
+    },
+    {
+     "introduced": "5.0.0-alpha.1",
+     "fixed": "5.0.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "GHSA-5j4c-8p2g-v4jx",
+   "cve": "CVE-2024-9506",
+   "component": "vue",
+   "severity": "low",
+   "summary": "ReDoS vulnerability in vue package that is exploitable through inefficient regex evaluation in the parseHTML function",
+   "url": "https://osv.dev/vulnerability/GHSA-5j4c-8p2g-v4jx",
+   "ranges": [
+    {
+     "introduced": "2.0.0-alpha.1",
+     "fixed": "3.0.0-alpha.0",
+     "last_affected": null
+    }
+   ]
+  },
+  {
+   "id": "CVE-2021-23017",
+   "cve": "CVE-2021-23017",
+   "component": "nginx",
+   "severity": "high",
+   "summary": "1-byte memory overwrite in the DNS resolver (fixed in 1.20.1 stable and 1.21.0 mainline), may crash a worker",
+   "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-23017",
+   "ranges": [
+    {
+     "introduced": "0.6.18",
+     "fixed": "1.20.1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2021-41773",
+   "cve": "CVE-2021-41773",
+   "component": "apache",
+   "severity": "critical",
+   "summary": "path traversal in httpd 2.4.49 and 2.4.50 when a directory is mapped outside the document root",
+   "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-41773",
+   "ranges": [
+    {
+     "introduced": "2.4.49",
+     "fixed": "2.4.51"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2021-42013",
+   "cve": "CVE-2021-42013",
+   "component": "apache",
+   "severity": "critical",
+   "summary": "path traversal and remote code execution through mod_cgi in httpd 2.4.50",
+   "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-42013",
+   "ranges": [
+    {
+     "introduced": "2.4.50",
+     "fixed": "2.4.51"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2014-0160",
+   "cve": "CVE-2014-0160",
+   "component": "openssl",
+   "severity": "high",
+   "summary": "Heartbleed: a missing bounds check in the TLS heartbeat extension leaks process memory",
+   "url": "https://nvd.nist.gov/vuln/detail/CVE-2014-0160",
+   "ranges": [
+    {
+     "introduced": "1.0.1",
+     "fixed": "1.0.1g"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2022-0778",
+   "cve": "CVE-2022-0778",
+   "component": "openssl",
+   "severity": "high",
+   "summary": "infinite loop parsing a crafted certificate with invalid explicit curve parameters",
+   "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-0778",
+   "ranges": [
+    {
+     "introduced": "1.0.2",
+     "fixed": "1.0.2zd"
+    },
+    {
+     "introduced": "1.1.1",
+     "fixed": "1.1.1n"
+    },
+    {
+     "introduced": "3.0.0",
+     "fixed": "3.0.2"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,12 @@
+# Copy to config.yaml and fill in your own key. NEVER commit config.yaml:
+# it holds your API key. See .gitignore.
+# Get a key at https://aistudio.google.com/apikey
+api_key: "your-api-key-here-000000000000000000000000000000"
+# Classification/extraction model. gemini-2.0-flash was shut down by Google
+# on 1 June 2026 — do not use it. Free-tier RPM/RPD vary per project and
+# are not hard-coded here: check them in AI Studio
+# (https://aistudio.google.com/rate-limit).
+model: "gemini-3.5-flash-lite"
+# Synthesis model, used only for the final prose pass (explain). Leave it
+# out to use the same model for everything.
+synthesis_model: "gemini-3.8-flash"

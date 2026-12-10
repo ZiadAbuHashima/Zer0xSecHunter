@@ -1,0 +1,19 @@
+# Secrets and run artefacts — never commit these.
+config.yaml
+config.json
+*.db
+*.db-wal
+*.db-shm
+run-*.json
+report-*.md
+report-*.json
+zer0x-run/
+zer0x-selftest/
+*.out
+ai-cache.json
+.zer0x/
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

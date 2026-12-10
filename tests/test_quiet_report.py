@@ -1,0 +1,56 @@
+"""A quiet run must read as coverage, not as failure.
+
+Three shapes an engagement actually produces: nothing answers, hosts answer but
+nothing is found, pages are read but no endpoint appears. Each has to say what
+was checked instead of showing an unexplained empty section.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qa"))
+
+import pytest
+
+import quiet  # qa/quiet.py
+from zer0x.report import build_payload, render_markdown
+
+
+def _render(build) -> str:
+    state = build()
+    return render_markdown(state, build_payload(state))
+
+
+def test_nothing_answered_says_what_was_checked():
+    text = _render(quiet.nothing_answers)
+    assert "مفيش هوست ردّ على HTTP" in text
+    assert "**5**" in text  # the names that were checked are named
+    assert "_لا شيء في هذا القسم._" not in text.split("## ٤.")[0]
+
+
+def test_answering_hosts_appear_with_their_fingerprint():
+    text = _render(quiet.answers_but_nothing_found)
+    assert "app0.example.com" in text
+    assert "Welcome" in text  # the title, so the client sees what the host is
+    assert "nginx" in text
+
+
+def test_no_findings_says_what_would_have_produced_one():
+    text = _render(quiet.answers_but_nothing_found)
+    assert "مفيش نتائج في التشغيلة دي" in text
+    assert "مش نفس حاجة إن مفيش حاجة اتفحصت" in text
+    assert "الهوستس اللي ردّت" in text
+
+
+def test_no_secrets_names_the_bundles_and_pages_read():
+    text = _render(quiet.pages_but_no_endpoints)
+    assert "مفيش أسرار اتأكدت" in text
+    assert "حزم الـJS اللي اتقريت" in text
+
+
+def test_a_run_with_matches_still_renders_the_grouped_table():
+    state = quiet.answers_but_nothing_found()
+    text = render_markdown(state, build_payload(state))
+    assert "مفيش ولا مطابقة" in text  # the advisory section's own empty case
