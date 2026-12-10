@@ -707,13 +707,21 @@ class StageRun(_Model):
 
 
 class Authorization(_Model):
-    """The written permission this run depends on. No record, no run."""
+    """The written permission this run depends on.
 
-    program: str
+    The CLI no longer asks for paperwork flags: a run is started with
+    `-d` / `-s` only, and the operator confirms the target is authorised
+    (the run prints that line once). The model stays, with defaults, so
+    saved runs still load and the report still records what the run
+    was authorised for: `program` is empty unless the caller supplies
+    one, and `issued_on` defaults to today.
+    """
+
+    program: str = ""
     source_url: str = ""
     authorized_by: str = ""
     scope_text: str
-    issued_on: date
+    issued_on: date = Field(default_factory=date.today)
     expires_on: date | None = None
 
     @model_validator(mode="after")
@@ -736,7 +744,7 @@ class TargetScope(_Model):
     allow_raw_ips: bool = False
     max_hosts: int = 200
     #: Scan only this one domain: no subdomains, no enumeration, katana
-    #: `-fs fqdn`, no external API hosts/probes. Set by `--scope-only`.
+    #: `-fs fqdn`, no external API hosts/probes. Set by `-d/--domain-only`.
     scope_only: bool = False
     #: Self-test only. Lets the local fixture server (loopback) be scanned so the
     #: whole pipeline can be proven end to end without touching a third party.

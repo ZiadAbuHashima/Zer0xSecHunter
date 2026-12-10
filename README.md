@@ -1,4 +1,4 @@
-# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.4)
+# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.5)
 
 أداة سطر أوامر لفحص الاستطلاع (recon) على هدف **مصرّح به**، من أول
 التفويض لحد التقرير. بتشتغل على Kali Linux، وبتستخدم Gemini عشان تفرز
@@ -31,8 +31,9 @@
   وبيتسجل، مش بيتكسر.
 - الموديل مبيقدرش يرفع ثقة نتيجة لـ `confirmed`، ولا يغيّر النطاق،
   ولا يخترع CVE أو إصدار.
-- مفيش فحص من غير تفويض: أمر `run` بيرفض يشتغل من غير بيانات
-  التفويض (`--program` و`--scope-text` و`--issued`).
+- مفيش فحص من غير تفويض: افحص بس الأهداف اللي انت مصرح لك
+  بفحصها. كل تشغيلة بتطبع في الأول سطر واحد: "Scan only targets
+  you are authorised to test."
 
 ## المراحل — 11 مرحلة بالترتيب
 
@@ -59,11 +60,20 @@
 
 الدخل نوعين بس، مفيش غيرهم:
 
-- **(أ) دومين واحد** (`--scope-only`): بيتفحص الدومين ده بس، من غير
-  تعداد subdomains. الـ `ScopeGate` بيسمح بالـ apex بس، وkatana
-  بتتنده بـ `-fs fqdn` بدل `-fs rdn`.
-- **(ب) دومين + subdomains** (الافتراضي): التعداد بيشتغل (subfinder +
-  crt.sh) وكل subdomain مكتشف بيتفحص.
+- **(أ) دومين واحد** (`-d` / `--domain-only`): بيتفحص الدومين ده
+  بس، من غير تعداد subdomains. الـ `ScopeGate` بيسمح بالـ apex
+  بس، وkatana بتتنده بـ `-fs fqdn` بدل `-fs rdn`.
+- **(ب) دومين + subdomains** (`-s` / `--with-subdomains`):
+  التعداد بيشتغل (subfinder + crt.sh) وكل subdomain مكتشف
+  بيتفحص.
+
+```bash
+python -m zer0x run -d example.com
+python -m zer0x run -s example.com
+```
+
+واحد من الاتنين إجباري — من غير `-d` أو `-s` الأمر بيرفض بسطر
+استخدام قصير. `--apex` لسه شغال كاسم قديم لنفس معنى `-d`.
 
 الـ API **مش دخل أبدًا**: مفيش فلاج ولا وضع بيستقبل API من المستخدم.
 الأداة بتكتشف الـ API بنفسها من مخرجات الزحف، سواء كان على الدومين
@@ -151,11 +161,11 @@ synthesis_model: "gemini-3.8-flash"
 
 كل الأوامر بتتشغل بالشكل `python -m zer0x <الأمر> [أعلام]`. أكواد
 الخروج: `0` نجاح، `3` وقف عند checkpoint بشري، `1` حاجة محتاجة
-تتصلح (تفويض منتهي، ملف مش موجود، قاعدة بايظة)، `2` أمر غلط.
+تتصلح (ملف مش موجود، قاعدة بايظة)، `2` أمر غلط.
 الـ CLI مبيطلعش traceback أبدًا على الحالات المتوقعة — سطر واحد
 وكود خروج مميز.
 
-> **عدد الأعلام الموثقة هنا: 50 فلاج مسمّى + 9 وسائط موضعية = 59
+> **عدد الأعلام الموثقة هنا: 46 فلاج مسمّى + 9 وسائط موضعية = 55
 > عنصر، كلهم متأكدين من `python -m zer0x --help` ومن
 > `zer0x/__main__.py`.** الأعلام اللي نص المساعدة بتاعها كان مختصر
 > مكتوب جنبها «من الكود».
@@ -164,14 +174,10 @@ synthesis_model: "gemini-3.8-flash"
 
 | الفلاج | الوظيفة | الافتراضي |
 | --- | --- | --- |
-| `--apex APEX` | الدومين الجذر أو الهوست اللي في النطاق (إجباري) | — |
-| `--scope-only` | دومين واحد بس: مفيش تعداد subdomains، وkatana بـ `-fs fqdn`، ومفيش هوستات API خارجية | مطفي |
+| `-d DOMAIN` / `--domain-only DOMAIN` | دومين واحد بس: مفيش تعداد subdomains، وkatana بـ `-fs fqdn`، ومفيش هوستات API خارجية (إجباري واحد من `-d` أو `-s`) | — |
+| `-s DOMAIN` / `--with-subdomains DOMAIN` | الدومين + تعداد الـ subdomains وفحصهم (إجباري واحد من `-d` أو `-s`) | — |
+| `--apex DOMAIN` | اسم قديم (deprecated) لنفس معنى `-d` — استخدم `-d` | — |
 | `--scan-config SCAN_CONFIG` | ملف إعدادات الفحص (wordlists + Kiterunner) | `config.json` لو موجود |
-| `--program PROGRAM` | البرنامج اللي التفويض جاي منه (إجباري) | — |
-| `--scope-text SCOPE_TEXT` | جملة النطاق، بكلام البرنامج نفسه (إجباري) | — |
-| `--authorized-by AUTHORIZED_BY` | مين اللي أصدر التفويض | فاضي |
-| `--issued ISSUED` | تاريخ التفويض، `YYYY-MM-DD` (إجباري) | — |
-| `--expires EXPIRES` | تاريخ انتهاء التفويض، `YYYY-MM-DD` | فاضي (مفتوح) |
 | `--domain DOMAIN` | لاحقة مسموحة إضافية؛ يتكرر لو فيه أكتر من واحدة | مفيش |
 | `--out OUT` | مجلد الشغل بتاع التشغيلة | `zer0x-run` |
 | `--config CONFIG` | ملف المفتاح والموديل — المكان الوحيد اللي بيعيشوا فيه | `config.yaml` |
@@ -416,13 +422,27 @@ python -m zer0x reask zer0x-run/run.db     # أو: python -m zer0x resume zer0x-
 
 ```bash
 # من الأول من غير AI خالص: التشغيلة كلها حتمية، صفر نداءات
-python -m zer0x run --apex example.com --program "…" --scope-text "…" \
-    --issued 2026-12-01 --offline
+python -m zer0x run -s example.com --offline
 ```
 
 في التشغيلة الـ offline، القرارات اللي العميل الحتمي ما يقدرش
 يجاوبها (زي استنتاج إصدار) بتتسجل معلقة برضه، فممكن تتسأل بعدين
 بـ `reask` لما يكون فيه مفتاح.
+
+## الجديد في v1.5 — أمر `run` أبسط
+
+- **اتشالت أعلام التفويض الورقية من `zer0x run`**: `--program`
+  و`--scope-text` و`--authorized-by` و`--issued` و`--expires`
+  مبقوش موجودين — التشغيلة مبقتش بتطلبهم.
+- **الهدف بقى بفلاجين بس**: `-d example.com` (دومين واحد بس) أو
+  `-s example.com` (الدومين + الـ subdomains). واحد من الاتنين
+  إجباري، ومن غيرهم الأمر بيرفض بسطر استخدام قصير.
+- `--apex` لسه شغال كاسم قديم لنفس معنى `-d`، و`--scope-only`
+  اتشال (الـ `-d` بيغطيه).
+- كل تشغيلة بتطبع في الأول: "Scan only targets you are authorised
+  to test." — افحص بس الأهداف اللي انت مصرح لك بفحصها.
+- النموذج الداخلي للتفويض لسه موجود بافتراضيات (عشان التشغيلات
+  المحفوظة القديمة تتحمل)، بس مش مطلوب منك أي ورق على سطر الأوامر.
 
 ## الجديد في v1.4 — خمس مزايا، وحاجتين اتشالوا
 
@@ -507,20 +527,16 @@ python -m zer0x doctor
 python -m zer0x config-check --kiterunner
 
 # شوف التكلفة قبل ما تلمس الهدف
-python -m zer0x run --apex example.com --program "HackerOne: x" \
-    --scope-text "*.example.com" --issued 2026-12-01 --estimate-only
+python -m zer0x run -s example.com --estimate-only
 
-# تشغيلة حقيقية: التفويض مطلوب، والـcheckpoints بشرية إلا لو --yes
-python -m zer0x run --apex example.com --program "HackerOne: x" \
-    --scope-text "*.example.com" --issued 2026-12-01 --expires 2027-03-01
+# تشغيلة حقيقية على دومين و subdomains، والـcheckpoints بشرية إلا لو --yes
+python -m zer0x run -s example.com
 
 # دومين واحد بس، من غير تعداد subdomains
-python -m zer0x run --apex example.com --scope-only --program "…" \
-    --scope-text "example.com" --issued 2026-12-01
+python -m zer0x run -d example.com
 
 # تشغيلة موفرة: محادثة واحدة، من غير شرح
-python -m zer0x run --apex example.com --program "…" --scope-text "…" \
-    --issued 2026-12-01 --ai-single-shot --frugal
+python -m zer0x run -s example.com --ai-single-shot --frugal
 
 # الحصة خلصت في النص؟ كمّل القرارات المعلقة لما ترجع
 python -m zer0x resume zer0x-run/run.db

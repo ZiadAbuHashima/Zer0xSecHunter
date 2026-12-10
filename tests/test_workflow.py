@@ -175,9 +175,8 @@ def test_there_is_no_api_input_mode():
     import sys
 
     result = subprocess.run(
-        [sys.executable, "-m", "zer0x", "run", "--apex", "example.com",
-         "--api-target", "https://api.example.com/api/v1",
-         "--program", "p", "--scope-text", "s", "--issued", "2026-12-01"],
+        [sys.executable, "-m", "zer0x", "run", "-d", "example.com",
+         "--api-target", "https://api.example.com/api/v1"],
         capture_output=True, text=True, cwd=str(pathlib.Path(__file__).resolve().parents[1]),
     )
     assert result.returncode == 2  # argparse: unknown argument

@@ -62,16 +62,21 @@ def _main(argv: list[str] | None = None) -> int:
     doctor.add_argument("--offline", action="store_true", help="skip the network probe of the model")
 
     run = sub.add_parser("run", help="run the whole pipeline against one target")
-    run.add_argument("--apex", required=True, help="root domain or host in scope")
-    run.add_argument("--scope-only", action="store_true",
-                     help="scan only this one domain: no subdomain enumeration, katana -fs fqdn, no external API hosts")
+    run.add_argument(
+        "-d", "--domain-only", metavar="DOMAIN", default="",
+        help="scan ONLY this domain: no subdomain enumeration, katana -fs fqdn, "
+             "no external API hosts",
+    )
+    run.add_argument(
+        "-s", "--with-subdomains", metavar="DOMAIN", default="",
+        help="scan this domain AND enumerate/scan its subdomains",
+    )
+    run.add_argument(
+        "--apex", metavar="DOMAIN", default="",
+        help="deprecated alias for -d/--domain-only",
+    )
     run.add_argument("--scan-config", default="config.json",
                      help="scan config with wordlists/kiterunner (default: config.json when it exists)")
-    run.add_argument("--program", required=True, help="the program the authorization comes from")
-    run.add_argument("--scope-text", required=True, help="the scope sentence, in the program's words")
-    run.add_argument("--authorized-by", default="", help="who issued the permission")
-    run.add_argument("--issued", required=True, help="authorization date, YYYY-MM-DD")
-    run.add_argument("--expires", default="", help="expiry date, YYYY-MM-DD")
     run.add_argument("--domain", action="append", default=[], help="additional allowed suffix; repeatable")
     run.add_argument("--out", default="zer0x-run", help="working directory for the run")
     run.add_argument("--config", default="config.yaml", help="api key + model, the only place they live")
@@ -182,6 +187,17 @@ def _main(argv: list[str] | None = None) -> int:
         from .runner import AutoCheckpoint, GeminiClient, OfflineAiClient, RunConfig, run_pipeline
         from .state import Authorization, Budgets, ScanProfile, TargetScope
 
+        # Validate the target first: a usage error must not touch the
+        # API config or print the run-start line.
+        given = [name for name, value in
+                 (("-d", args.domain_only), ("-s", args.with_subdomains), ("--apex", args.apex))
+                 if value]
+        if not given:
+            parser.error("no target: use -d <domain> to scan one domain only, "
+                         "or -s <domain> to include its subdomains")
+        if len(given) > 1:
+            parser.error(f"give exactly one target: {', '.join(given)} were given")
+        print("Scan only targets you are authorised to test.")
         ai = None
         if not args.no_ai:
             try:
@@ -191,17 +207,15 @@ def _main(argv: list[str] | None = None) -> int:
                 ai = OfflineAiClient()
         else:
             ai = OfflineAiClient()
+        # Exactly one target flag: -d (one domain only), -s (domain +
+        # subdomains), or the deprecated --apex alias for -d.
+        apex = args.domain_only or args.with_subdomains or args.apex
+        scope_only = bool(args.domain_only or args.apex)
         authorization = Authorization(
-            program=args.program,
-            authorized_by=args.authorized_by,
-            scope_text=args.scope_text,
-            issued_on=date.fromisoformat(args.issued),
-            expires_on=date.fromisoformat(args.expires) if args.expires else None,
+            scope_text=f"{apex} (operator-confirmed scope)",
+            issued_on=date.today(),
         )
         from .estimate import estimate_calls, render as render_estimate
-
-        apex = args.apex
-        scope_only = bool(args.scope_only)
 
         # config.json (wordlists + Kiterunner) was never loaded by `run`
         # before: Kiterunner settings could never reach a run. Load it when

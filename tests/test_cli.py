@@ -55,10 +55,16 @@ def test_an_unknown_subcommand_is_a_usage_error():
     assert result.returncode == 2
 
 
-def test_run_requires_the_authorization_fields():
-    result = run_cli("run", "--apex", "example.com")
+def test_run_requires_a_target_flag():
+    result = run_cli("run", "--no-ai")
     assert result.returncode == 2
-    assert "--program" in result.stderr
+    assert "-d" in result.stderr and "-s" in result.stderr
+
+
+def test_run_refuses_two_target_flags():
+    result = run_cli("run", "-d", "example.com", "-s", "example.com", "--no-ai")
+    assert result.returncode == 2
+    assert "exactly one" in result.stderr
 
 
 # -- config-init and config-check ------------------------------------------- #
@@ -185,10 +191,7 @@ def test_run_refuses_a_loopback_target(tmp_path):
     """The scope gate refuses private addresses, and the CLI says so cleanly."""
     result = run_cli(
         "run",
-        "--apex", "127.0.0.1:9",
-        "--program", "local fixture",
-        "--scope-text", "127.0.0.1:9 only",
-        "--issued", "2026-12-01",
+        "-d", "127.0.0.1:9",
         "--out", str(tmp_path / "run1"),
         "--no-ai",
         "--yes",
@@ -198,7 +201,7 @@ def test_run_refuses_a_loopback_target(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_the_run_command_wires_the_authorization_and_the_checkpoint(monkeypatch, tmp_path):
+def test_the_run_command_wires_the_target_and_the_checkpoint(monkeypatch, tmp_path):
     import zer0x.__main__ as cli
     import zer0x.runner as runner_mod
     from zer0x.runner import AutoCheckpoint, ManualCheckpoint, OfflineAiClient
@@ -217,12 +220,7 @@ def test_the_run_command_wires_the_authorization_and_the_checkpoint(monkeypatch,
         return cli.main(
             [
                 "run",
-                "--apex", "example.com",
-                "--program", "HackerOne",
-                "--scope-text", "*.example.com",
-                "--authorized-by", "program owner",
-                "--issued", "2026-12-01",
-                "--expires", "2027-12-01",
+                "-s", "example.com",
                 "--domain", "api.example.com",
                 "--out", str(tmp_path / "run"),
                 "--no-ai",
@@ -233,8 +231,8 @@ def test_the_run_command_wires_the_authorization_and_the_checkpoint(monkeypatch,
     assert call("--yes") == 0
     config = captured["config"]
     assert config.apex == "example.com"
-    assert config.authorization.program == "HackerOne"
-    assert config.authorization.expires_on.year == 2027
+    assert config.scope.scope_only is False
+    assert "example.com" in config.authorization.scope_text
     assert config.scope.max_hosts == 200
     assert "api.example.com" in config.scope.allowed_domains
     assert isinstance(captured["checkpoint"], AutoCheckpoint)
@@ -242,6 +240,26 @@ def test_the_run_command_wires_the_authorization_and_the_checkpoint(monkeypatch,
 
     assert call() == 0
     assert isinstance(captured["checkpoint"], ManualCheckpoint)
+
+
+def test_domain_only_sets_scope_only(monkeypatch, tmp_path):
+    import zer0x.__main__ as cli
+    import zer0x.runner as runner_mod
+    from zer0x.state import RunState
+
+    captured = {}
+
+    def fake_run_pipeline(config, **kwargs):
+        captured["config"] = config
+        return RunState(authorization=config.authorization, scope=config.scope), None
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    assert cli.main(["run", "-d", "example.com", "--out", str(tmp_path / "run"), "--no-ai", "--yes"]) == 0
+    assert captured["config"].scope.scope_only is True
+    assert captured["config"].apex == "example.com"
+    # The deprecated --apex alias means the same as -d.
+    assert cli.main(["run", "--apex", "example.com", "--out", str(tmp_path / "run2"), "--no-ai", "--yes"]) == 0
+    assert captured["config"].scope.scope_only is True
 
 
 def test_a_missing_api_config_does_not_stop_a_run(monkeypatch, tmp_path):
@@ -260,10 +278,7 @@ def test_a_missing_api_config_does_not_stop_a_run(monkeypatch, tmp_path):
     code = cli.main(
         [
             "run",
-            "--apex", "example.com",
-            "--program", "P",
-            "--scope-text", "*.example.com",
-            "--issued", "2026-12-01",
+            "-d", "example.com",
             "--config", str(tmp_path / "absent.yaml"),
             "--out", str(tmp_path / "run"),
             "--yes",
@@ -273,16 +288,14 @@ def test_a_missing_api_config_does_not_stop_a_run(monkeypatch, tmp_path):
     assert isinstance(captured["ai"], OfflineAiClient)
 
 
-def test_a_bad_date_is_a_clean_error(tmp_path):
-    result = run_cli(
-        "run",
-        "--apex", "127.0.0.1:1",
-        "--program", "p",
-        "--scope-text", "s",
-        "--issued", "not-a-date",
-        "--out", str(tmp_path / "run3"),
-        "--no-ai",
-        "--yes",
-    )
-    assert result.returncode in (1, 2)  # a bad date is refused before anything runs
-    assert "Traceback" not in result.stderr
+def test_run_prints_the_authorization_reminder(monkeypatch, tmp_path, capsys):
+    import zer0x.__main__ as cli
+    import zer0x.runner as runner_mod
+    from zer0x.state import RunState
+
+    def fake_run_pipeline(config, **kwargs):
+        return RunState(authorization=config.authorization, scope=config.scope), None
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    assert cli.main(["run", "-d", "example.com", "--out", str(tmp_path / "run"), "--no-ai", "--yes"]) == 0
+    assert "authorised to test" in capsys.readouterr().out

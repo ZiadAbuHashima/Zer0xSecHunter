@@ -100,7 +100,7 @@ class ScopeStage:
         if not decision.allowed:
             raise PermissionError(f"apex {apex} is refused by the scope gate: {decision.reason}")
         if state.authorization.expires_on is None:
-            notes.append("authorization has no expiry date: recorded as open-ended")
+            notes.append("no expiry date recorded for this run")
         if state.scope.fixture_mode:
             notes.append("fixture mode: loopback target, no external enumeration")
         if apex not in state.hosts:

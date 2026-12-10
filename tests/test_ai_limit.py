@@ -288,10 +288,7 @@ def test_no_ai_skips_the_call_estimate(monkeypatch, tmp_path, capsys):
     code = cli.main(
         [
             "run",
-            "--apex", "example.com",
-            "--program", "P",
-            "--scope-text", "s",
-            "--issued", "2026-12-01",
+            "-d", "example.com",
             "--out", str(tmp_path / "run"),
             "--no-ai",
             "--yes",

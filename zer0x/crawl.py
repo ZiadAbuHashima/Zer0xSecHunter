@@ -96,7 +96,7 @@ def plan_host(
     limits = budgets or Budgets()
     phase = CrawlPhase.DEEP if deep else CrawlPhase.SHALLOW
     page_cap = limits.deep_pages_per_host if deep else limits.shallow_pages_per_host
-    # --scope-only: katana -fs fqdn — the exact host, not the root domain.
+    # -d/--domain-only: katana -fs fqdn — the exact host, not the root domain.
     field_scope = "fqdn" if scope_only else profile.crawl_field_scope
 
     if host.state is AssetState.CHALLENGED:

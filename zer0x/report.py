@@ -423,10 +423,16 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
 
     add(f"# تقرير Zer0xSecHunter — {payload['target']['apex']}")
     add("")
+    auth = payload["authorization"]
+    auth_line = (
+        f"تفويض: {auth['program']} "
+        f"({auth['issued_on']} → {auth['expires_on'] or 'بدون تاريخ انتهاء'})"
+        if auth["program"]
+        else f"النطاق: {auth['scope_text']}"
+    )
     add(
         f"> تشغيلة `{payload['run_id']}` · {payload['generated_at'][:19]} UTC · "
-        f"تفويض: {payload['authorization']['program']} "
-        f"({payload['authorization']['issued_on']} → {payload['authorization']['expires_on'] or 'بدون تاريخ انتهاء'})"
+        f"{auth_line}"
     )
     add(">")
     add("> كل حاجة في التقرير ده مبنية من ملف الحالة. مفيش سطر مكتوب من الذاكرة، ومفيش قيمة اتقالت من غير مصدرها.")

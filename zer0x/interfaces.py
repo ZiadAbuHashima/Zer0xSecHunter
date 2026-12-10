@@ -163,7 +163,7 @@ class ScopeGate:
             if host == suffix or host.endswith("." + suffix):
                 return ScopeDecision(False, host, "denied_suffix")
         if self.scope.scope_only:
-            # --scope-only: the apex alone. A subdomain is out of scope even
+            # -d/--domain-only: the apex alone. A subdomain is out of scope even
             # though it would be allowed by the suffix rule below.
             if host == self.scope.apex_host:
                 return ScopeDecision(True, host, "scope_only_apex")
