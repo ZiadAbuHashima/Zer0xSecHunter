@@ -27,7 +27,7 @@ from pathlib import Path
 
 #: logical tool -> candidate binary names, in preference order.
 ALTERNATIVES: dict[str, tuple[str, ...]] = {
-    "httpx": ("httpx", "httpxz", "httpx-pd", "pd-httpx"),
+    "httpx": ("httpx", "httpz", "httpxz", "httpx-pd", "pd-httpx"),
     "katana": ("katana", "katanaz", "katana-pd", "pd-katana"),
     "subfinder": ("subfinder", "subfinderz", "subfinder-pd", "pd-subfinder"),
     "dnsx": ("dnsx", "dnsxz", "dnsx-pd", "pd-dnsx"),

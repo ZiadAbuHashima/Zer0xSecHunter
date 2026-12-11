@@ -158,7 +158,7 @@ synthesis_model: "gemini-3.8-flash"
 | `waybackurls` / `gau` | اختياري: الـ CDX API بيتجرب وبيتسجل لو اترفض | `go install github.com/tomnomnom/waybackurls@latest` |
 
 **اكتشاف الثنائيات بأسماء بديلة:** أدوات ProjectDiscovery ممكن تكون
-متثبتة باسم تاني (مثلًا `httpxz` بدل `httpx`، و`httpx` العادي على
+متثبتة باسم تاني (مثلًا `httpz` بدل `httpx`، و`httpx` العادي على
 Kali هو بتاع بايثون). الأداة بتجرب `httpx`/`httpxz`/`httpx-pd`/
 `pd-httpx` (ونفس النمط لـ katana/subfinder/dnsx/naabu) وبتتحقق من
 كل مرشح إن مخرجات `-version` فيها `projectdiscovery` قبل ما
