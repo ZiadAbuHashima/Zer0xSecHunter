@@ -632,31 +632,68 @@ class PortScanStage:
 
         # Service versions: nmap when present, otherwise the banner the HTTP
         # answer already gave us. A port with no service is still a port.
-        nmap_result = None
-        for host in hosts:
-            if not host.ports:
-                continue
-            out = ctx.workdir / f"nmap-{host.host.replace(':', '_')}.xml"
-            nmap_binary = binary_for(ctx, "nmap")
-            if not nmap_binary:
-                break
-            nmap_result = _run_tool(
-                ctx,
-                [nmap_binary, *nmap_service_args(host_up=True), "-oX", str(out), host.host],
-                host=host.host,
-            )
-            break
-        if nmap_result is not None and _usable(nmap_result):
-            for host in hosts:
-                out = ctx.workdir / f"nmap-{host.host.replace(':', '_')}.xml"
-                parsed = parse_nmap_xml(nmap_result.stdout_path if nmap_result.stdout_path else out)
-                for findings in parsed.values():
-                    if findings:
-                        host.ports = findings
-                        ctx.store.upsert_host(host)
-                        break
-            state.tool_paths[PipelineStage.PORTSCAN.value] = ToolPath.EXTERNAL.value
-        else:
+        #
+        # nmap fingerprints ONLY the ports already found open for each host
+        # (`-p <list>` in nmap_service_args). The old call passed no `-p`, so
+        # nmap scanned its default top-1000 ports with -sV on top of the
+        # discovery we had already done — heavy enough to freeze Kali in a
+        # VM — and then `break`ed after the first host, applying that one
+        # result to every host. Now: one bounded, sequential nmap call per
+        # host with open ports (never parallel nmap processes), each parsed
+        # from its own XML; a host with no open ports gets no nmap call.
+        targets = [host for host in hosts if host.ports]
+        nmap_binary = binary_for(ctx, "nmap") if targets else None
+        nmap_ran = False
+        if targets and not nmap_binary:
             notes.append("nmap did not run: services are named from the HTTP answer only")
-            state.tool_paths[PipelineStage.PORTSCAN.value] = ToolPath.BUILTIN.value
+        for done, host in enumerate(targets if nmap_binary else [], 1):
+            open_ports = sorted({finding.port for finding in host.ports})
+            _progress(ctx, "portscan", done, len(targets),
+                      f"nmap hosts ({host.host}, {len(open_ports)} ports)")
+            out = ctx.workdir / f"nmap-{host.host.replace(':', '_')}.xml"
+            try:
+                # --host-timeout is 60s; 90s of executor ceiling covers
+                # startup without letting one host hang the stage.
+                result = _run_tool(
+                    ctx,
+                    [nmap_binary, *nmap_service_args(open_ports),
+                     "-oX", str(out), host.host],
+                    host=host.host,
+                    timeout_s=90.0,
+                )
+            except Exception as exc:  # a failed fingerprint is not a failed stage
+                notes.append(
+                    f"nmap failed on {host.host} ({type(exc).__name__}): "
+                    f"keeping {len(open_ports)} open ports already found"
+                )
+                continue
+            if not _usable(result):
+                timed_out = (
+                    getattr(result, "note", "") == "timeout"
+                    or getattr(result, "exit_code", 0) == 124
+                )
+                notes.append(
+                    f"nmap {'timed out' if timed_out else 'failed'} on {host.host}: "
+                    f"keeping {len(open_ports)} open ports already found"
+                )
+                continue
+            nmap_ran = True
+            # The XML is the -oX file; stdout_path is nmap's text output.
+            parsed = parse_nmap_xml(out if out.exists() else (result.stdout_path or out))
+            findings = [
+                finding
+                for host_findings in parsed.values()
+                for finding in host_findings
+                if finding.port in open_ports
+            ]
+            if findings:
+                # Merge, never drop: a port naabu/tcp_scan found open stays
+                # even if nmap did not report it back.
+                by_port = {finding.port: finding for finding in host.ports}
+                by_port.update({finding.port: finding for finding in findings})
+                host.ports = [by_port[port] for port in sorted(by_port)]
+                ctx.store.upsert_host(host)
+        state.tool_paths[PipelineStage.PORTSCAN.value] = (
+            ToolPath.EXTERNAL.value if (used or nmap_ran) else ToolPath.BUILTIN.value
+        )
         return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, hosts, notes)

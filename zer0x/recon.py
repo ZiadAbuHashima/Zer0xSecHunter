@@ -23,6 +23,7 @@ import random
 import re
 import socket
 import string
+import threading
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -258,19 +259,38 @@ def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
         return False
 
 
+#: Hard cap on simultaneous connect() sockets across ALL tcp_scan calls.
+#: The portscan stage scans hosts in parallel and tcp_scan probes ports in
+#: parallel, so without a shared cap a 200-host run multiplies out to
+#: hosts x ports sockets and exhausts file descriptors (a freeze of its
+#: own on a small VM). 50 concurrent connects is plenty for a short list.
+TCP_SCAN_MAX_SOCKETS = 50
+_tcp_scan_slots = threading.BoundedSemaphore(TCP_SCAN_MAX_SOCKETS)
+
+
+def _tcp_open_capped(host: str, port: int, *, timeout_s: float) -> bool:
+    with _tcp_scan_slots:
+        return tcp_open(host, port, timeout_s=timeout_s)
+
+
 def tcp_scan(host: str, ports: tuple[int, ...] = BUILTIN_PORTS, *, timeout_s: float = 2.0) -> list[int]:
     """A connect scan. Slower and louder than naabu, and honest about both.
 
     Ports are probed in parallel (bounded): sequential probing paid the
     full timeout for every filtered port — 15 ports x 5s was 75s for one
     dead host before the portscan stage even moved to the next host.
+    Total sockets across every concurrent tcp_scan are capped by
+    `_tcp_scan_slots`, so parallel hosts cannot multiply into an
+    file-descriptor exhaustion.
     """
     from concurrent.futures import ThreadPoolExecutor
 
     if not ports:
         return []
     with ThreadPoolExecutor(max_workers=min(20, len(ports))) as pool:
-        results = pool.map(lambda port: tcp_open(host, port, timeout_s=timeout_s), ports)
+        results = pool.map(
+            lambda port: _tcp_open_capped(host, port, timeout_s=timeout_s), ports
+        )
         return sorted(port for port, is_open in zip(ports, results) if is_open)
 
 

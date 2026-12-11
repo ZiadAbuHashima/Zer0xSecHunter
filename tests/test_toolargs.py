@@ -55,6 +55,10 @@ def test_katana_rejects_unknown_scope():
 
 
 def test_nmap_never_runs_vuln_scripts():
-    args = nmap_service_args()
+    args = nmap_service_args([80, 443])
     assert "--script" not in args
-    assert "-Pn" in nmap_service_args(host_up=False)
+    # Host already known alive: no discovery probes, and only the ports
+    # already found open are fingerprinted (never the top-1000 default).
+    assert "-Pn" in args
+    assert args[args.index("-p") + 1] == "80,443"
+    assert args[args.index("--host-timeout") + 1] == "60s"

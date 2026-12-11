@@ -143,13 +143,28 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
     return args
 
 
-def nmap_service_args(*, host_up: bool = True) -> list[str]:
-    """Version detection only. No `--script vuln`: that sends probes, and this
-    stage is fingerprinting, not testing."""
-    args = ["-sV", "--version-light", "-T3", "--max-retries", "2"]
-    if not host_up:
-        args.append("-Pn")
-    return args
+def nmap_service_args(ports) -> list[str]:
+    """Version detection on ports already known open — and only those.
+
+    The port list is required, not optional: without `-p`, nmap scans its
+    default top-1000 ports with `-sV` service probes, which on a VM or a
+    filtered/CDN host is heavy enough to freeze the operator's Kali — even
+    though naabu/tcp_scan already told us exactly which ports are open.
+    The host is already known alive, so `-Pn` (no host-discovery probes),
+    `--open` (report only open ports), a 60s `--host-timeout` and a
+    `--max-parallelism` cap keep one host's fingerprinting bounded.
+    No `--script vuln`: that sends probes, and this stage is
+    fingerprinting, not testing.
+    """
+    clean = sorted({int(port) for port in ports})
+    if not clean or any(port < 1 or port > 65535 for port in clean):
+        raise ValueError("nmap_service_args needs the open ports to fingerprint")
+    return [
+        "-Pn", "--open",
+        "-sV", "--version-light", "-T3", "--max-retries", "2",
+        "--host-timeout", "60s", "--max-parallelism", "10",
+        "-p", ",".join(str(port) for port in clean),
+    ]
 
 
 def kiterunner_args(
