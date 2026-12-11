@@ -15,8 +15,7 @@ Two things the report must never blur:
     was not configured, or the budget ran out, the section says so instead of
     quietly disappearing.
 
-The body is in Arabic with English technical terms, matching the operator's own
-documents. `report.json` carries the same content as data for anything that wants
+The body is in English: Arabic RTL broke terminal rendering for the operator. `report.json` carries the same content as data for anything that wants
 to read it without parsing prose.
 """
 
@@ -43,15 +42,15 @@ from .state import (
 
 #: A finding with no explanation is not a bug in the report; it is a fact about
 #: the run, and it is printed as one.
-NO_EXPLANATION = "لا يوجد شرح: الموديل مش متظبط في التشغيلة دي أو الـbudget خلص قبل ما يوصل للسؤال ده."
+NO_EXPLANATION = "No explanation: explanations are off by default (opt-in with --explain)."
 
 BAND_ORDER = [RiskBand.CRITICAL, RiskBand.HIGH, RiskBand.MEDIUM, RiskBand.LOW, RiskBand.INFO]
 BAND_LABEL = {
-    RiskBand.CRITICAL: "حرج",
-    RiskBand.HIGH: "عالي",
-    RiskBand.MEDIUM: "متوسط",
-    RiskBand.LOW: "منخفض",
-    RiskBand.INFO: "معلوماتي",
+    RiskBand.CRITICAL: "critical",
+    RiskBand.HIGH: "high",
+    RiskBand.MEDIUM: "medium",
+    RiskBand.LOW: "low",
+    RiskBand.INFO: "info",
 }
 
 
@@ -288,6 +287,7 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
             "skipped_stages": skipped_stages,
             "advisory_source": state.advisory_source,
             "ai_model": state.ai_model,
+            "explain_enabled": bool(state.profile.explain_enabled),
             "ai_used": state.ai_used,
             "ai_errors": state.ai_errors,
             "ai_error_reasons": state.ai_error_reasons[:5],
@@ -352,22 +352,23 @@ def advisory_freshness(source: str, generated_at: str) -> tuple[str, int | None]
 
 
 STATE_GLOSS = {
-    "filtered": "`filtered` — مفيش رد للجهاز اللي بيقيس",
-    "refused": "`refused` — اتصال مرفوض (السيرفر رد، البورت مقفول)",
-    "tls_only": "`tls_only` — TLS اشتغل و HTTP لأ",
-    "nxdomain": "`nxdomain` — مفيش سجل DNS خالص",
+    "filtered": "`filtered` - no answer to this measuring host",
+    "refused": "`refused` - connection refused (server answered, port closed)",
+    "tls_only": "`tls_only` - TLS worked, HTTP did not",
+    "nxdomain": "`nxdomain` - no DNS record at all",
 }
 
 VANTAGE_NOTE = (
-    "> القياس كله اتعمل من جهاز واحد (الجهاز اللي شغّل الأداة). "
-    "`filtered` معناها \"مفيش رد للجهاز ده\" — مش معناها إن الاسم مش موجود ولا إن السيرفر واقع. "
-    "لو الهدف ورا WAF أو بيفلتر عناوين، القراءة بتتغير من نقطة تانية."
+    "> All measurement was done from one host (the machine that ran the tool). "
+    "`filtered` means \"no answer to this host\" - not that the name does not exist "
+    "or the server is down. Behind a WAF or address filtering, another vantage "
+    "point can read differently."
 )
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> list[str]:
     if not rows:
-        return ["_لا شيء في هذا القسم._", ""]
+        return ["_Nothing in this section._", ""]
     out = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
     for row in rows:
         out.append("| " + " | ".join(str(cell).replace("|", "\\|") for cell in row) + " |")
@@ -397,19 +398,19 @@ def _advisory_section(payload: dict) -> list[str]:
 
     if not groups:
         return [
-            "**مفيش ولا مطابقة استشارية في التشغيلة دي.**",
+            "**No advisory matches in this run.**",
             "",
-            "> ده مش معناه إن الهدف نضيف. معناه إن مكوّن بإصدار معروف ما اتلقاش على الهوستس اللي "
-            "اتفحصت، أو إن الإصدارات اللي اتلقت مش موجودة في بيانات الاستشارات اللي مع الأداة. "
-            "اللي اتفحص فعلاً مكتوب في قسم التغطية، وبيقول إيه اللي اشتغل وإيه اللي لأ.",
+            "> That does not mean the target is clean. It means no component with a known version was found on the hosts "
+            "checked, or the versions found are not in the advisory data shipped with the tool. "
+            "What was actually checked is in the coverage section.",
             "",
         ]
 
     total = sum(len(g["matches"]) for g in groups.values())
     host_count = len({h for g in groups.values() for h in g["hosts"]})
     out = [
-        f"> **{total}** مطابقة استشارية، على **{len(groups)}** مكوّن/إصدار، في **{host_count}** هوست. "
-        "المطابقة معناها إن الإصدار داخل المدى المتأثر في قاعدة الاستشارات، مش إن الثغرة قابلة للوصول.",
+        f"> **{total}** advisory match(es), on **{len(groups)}** component/version(s), on **{host_count}** host(s). "
+        "A match means the version is inside the affected range, not that the vulnerability is reachable.",
         "",
     ]
     ordered = sorted(
@@ -426,20 +427,20 @@ def _advisory_section(payload: dict) -> list[str]:
             str(len(group["matches"])),
             worst,
             str(len(group["hosts"])),
-            "، ".join(sorted(group["sources"])) or "—",
+            ", ".join(sorted(group["sources"])) or "—",
         ])
-    out.extend(_table(["المكوّن والإصدار", "عدد المطابقات", "أعلى خطورة", "عدد الهوستس", "مصدر الإصدار"], rows))
+    out.extend(_table(["Component and version", "Matches", "Worst severity", "Hosts", "Version source"], rows))
     out.append("")
     for (component, version), group in ordered:
         out.append(f"### {component} {version}".strip())
         out.append("")
-        out.append(f"- المطابقات: **{len(group['matches'])}** · الهوستس: "
-                   + "، ".join(f"`{h}`" for h in sorted(group["hosts"])))
+        out.append(f"- Matches: **{len(group['matches'])}** - hosts: "
+                   + ", ".join(f"`{h}`" for h in sorted(group["hosts"])))
         for match in sorted(group["matches"], key=lambda m: -SEVERITY_RANK_AR.get(str(m.get("severity")), 0)):
             link = str(match.get("advisory_url") or "")
-            origin = "موديل + متحقق" if match.get("origin") == "model_verified" else "القاعدة"
+            origin = "model + verified" if match.get("origin") == "model_verified" else "table"
             line = (f"  - `{match['cve_id']}` · {match.get('severity') or 'unknown'} · "
-                    f"مدى `{match.get('matched_range') or '—'}` · {origin}")
+                    f"range `{match.get('matched_range') or '—'}` · {origin}")
             if link:
                 line += f" · {link}"
             out.append(line)
@@ -455,42 +456,42 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     lines: list[str] = []
     add = lines.append
 
-    add(f"# تقرير Zer0xSecHunter — {payload['target']['apex']}")
+    add(f"# Zer0xSecHunter report - {payload['target']['apex']}")
     add("")
     auth = payload["authorization"]
     auth_line = (
-        f"تفويض: {auth['program']} "
-        f"({auth['issued_on']} → {auth['expires_on'] or 'بدون تاريخ انتهاء'})"
+        f"Authorization: {auth['program']} "
+        f"({auth['issued_on']} → {auth['expires_on'] or 'no expiry date'})"
         if auth["program"]
-        else f"النطاق: {auth['scope_text']}"
+        else f"Scope: {auth['scope_text']}"
     )
     add(
-        f"> تشغيلة `{payload['run_id']}` · {payload['generated_at'][:19]} UTC · "
+        f"> Run `{payload['run_id']}` · {payload['generated_at'][:19]} UTC · "
         f"{auth_line}"
     )
     add(">")
-    add("> كل حاجة في التقرير ده مبنية من ملف الحالة. مفيش سطر مكتوب من الذاكرة، ومفيش قيمة اتقالت من غير مصدرها.")
+    add("> Everything in this report is built from the state file; nothing is written from memory.")
     coverage = payload["coverage"]
-    model_name = coverage["ai_model"] or "غير متظبط"
+    model_name = coverage["ai_model"] or "not configured"
     by_rule = len(coverage.get("skipped_items") or [])
     add(
-        f"> الموديل: `{model_name}` · استُخدم في التشغيلة: "
-        f"{'نعم' if coverage['ai_used'] else 'لا'} · "
-        f"قرارات رجعت للقواعد: {by_rule}"
+        f"> Model: `{model_name}` - used in this run: "
+        f"{'yes' if coverage['ai_used'] else 'no'} · "
+        f"decisions settled by rules: {by_rule}"
     )
     if coverage.get("ai_recovered"):
         add(">")
         add(
-            f"> **{coverage['ai_recovered']}** قرار من دول اتسأل تاني بعد التشغيلة واتحل "
-            "(`zer0x reask`)، والتقرير ده محدَّث بعد السؤال التاني."
+            f"> **{coverage['ai_recovered']}** of those decisions were re-asked after the run and resolved "
+            "(`zer0x reask`); this report was updated after the re-ask."
         )
     if coverage.get("ai_errors"):
         add(">")
         add(
-            f"> **{coverage['ai_errors']}** نداء للموديل فشل "
+            f"> **{coverage['ai_errors']}** model call(s) failed "
             f"({'; '.join(coverage.get('ai_error_reasons', [])[:3])}). "
-            "البنود اللي كان المفروض يسألها اتحلت بالقواعد واتسجلت بالاسم، "
-            "و`zer0x reask` بيسألها تاني لوحدها."
+            "Items it should have asked were settled by rules and recorded by name; "
+            "`zer0x reask` asks them again separately."
         )
     limit_pending = coverage.get("ai_limit_pending") or []
     if limit_pending:
@@ -499,10 +500,10 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
         add(">")
         add(
-            f"> **الحد بتاع الموديل خلص في نص التشغيلة**: **{len(limit_pending)}** قرار لسه معلّق "
+            f"> **Model limit ran out mid-run**: **{len(limit_pending)}** decision(s) still pending "
             f"({', '.join(f'`{k}`: {v}' for k, v in sorted(by_kind.items()))}) — "
-            "التشغيلة كمّلت بالقواعد الحتمية بس، والبنود دي deterministic-only لحد ما تتسأل. "
-            "لما الحصة ترجع، من مجلد التشغيلة: `zer0x reask run.db`"
+            "The run continued on deterministic rules only until asked. "
+            "When quota returns, from the run folder: `zer0x reask run.db`"
         )
     add("")
 
@@ -510,11 +511,11 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     totals = payload["totals"]
     fetched, age = advisory_freshness(payload["coverage"].get("advisory_source", ""),
                                       payload.get("generated_at", ""))
-    add("## ١. الملخص")
+    add("## 1. Summary")
     add("")
     add(
-        f"- الهوستات: **{totals['hosts']}** اسم، منهم **{totals['answering']}** ردّوا على HTTP "
-        f"و**{totals['silent']}** ما ردّوش من نقطة القياس دي. "
+        f"- Hosts: **{totals['hosts']}** name(s), of which **{totals['answering']}** answered HTTP "
+        f"and **{totals['silent']}** did not answer from this vantage point. "
         f"({totals['answering']} of {totals['hosts']} hosts checked and answering; "
         "the rest are listed with reasons under rejects, not deleted.)"
     )
@@ -526,47 +527,47 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             f"checked in one bounded pass, **{delta.get('alive', 0)}** alive; "
             "delta hosts were resolved/probed only, not crawled this run."
         )
-    add(f"- الـendpoints: **{totals['endpoints']}** · سطح API على **{totals['api_hosts']}** هوست.")
+    add(f"- Endpoints: **{totals['endpoints']}** - API surface on **{totals['api_hosts']}** host(s).")
     add(
-        f"- الجرد: **{totals.get('files', 0)}** ملف · **{totals.get('parameters', 0)}** بارامتر "
-        f"({totals.get('parameters_site', 0)} موقع · {totals.get('parameters_api', 0)} API) · "
-        f"**{totals.get('js_weaknesses', 0)}** نمط ضعف في JS."
+        f"- Inventory: **{totals.get('files', 0)}** file(s) - **{totals.get('parameters', 0)}** parameter(s) "
+        f"({totals.get('parameters_site', 0)} site - {totals.get('parameters_api', 0)} API) · "
+        f"**{totals.get('js_weaknesses', 0)}** JS weakness pattern(s)."
     )
     add(
-        f"- النتائج: **{totals['findings']}** "
-        f"(مؤكدة {totals['findings_confirmed']} · مستنتجة {totals['findings_inferred']})."
+        f"- Findings: **{totals['findings']}** "
+        f"(confirmed {totals['findings_confirmed']} - inferred {totals['findings_inferred']})."
     )
     add(
-        f"- الأسرار: **{totals['secrets']}** · مطابقات استشارية مرشحة: **{totals['cve_candidates']}**"
+        f"- Secrets: **{totals['secrets']}** - candidate advisory matches: **{totals['cve_candidates']}**"
         + (
-            f" (بيانات الاستشارات بتاريخ **{fetched}**"
-            + (f"، عمرها {age} يوم — **راجعها قبل ما تعتمد على المطابقات**" if age and age > ADVISORY_STALE_DAYS else "")
+            f" (advisory data dated **{fetched}**"
+            + (f", age {age} days - **review before relying on matches**" if age and age > ADVISORY_STALE_DAYS else "")
             + ")"
             if fetched
             else ""
         )
-        + (f" · بنود محتاجة تأكيد: **{totals['advisory_leads']}**" if totals.get("advisory_leads") else "")
+        + (f" - items needing confirmation: **{totals['advisory_leads']}**" if totals.get("advisory_leads") else "")
         + "."
     )
     add("")
     add(VANTAGE_NOTE)
     add("")
-    add("**توزيع الخطورة**")
+    add("**Risk distribution**")
     add("")
-    add("| المستوى | عدد الهوستات |")
+    add("| Band | Hosts |")
     add("| --- | --- |")
     for band in BAND_ORDER:
         add(f"| {BAND_LABEL[band]} (`{band.value}`) | {payload['risk_by_band'][band.value]} |")
     add("")
 
     # 2. coverage
-    add("## ٢. اللي اشتغل واللي ما اشتغلش")
+    add("## 2. What ran and what did not")
     add("")
-    add("| المرحلة | الحالة | الاكتمال | العدد | المسار | ملاحظة |")
+    add("| Stage | Status | Completeness | Count | Path | Note |")
     add("| --- | --- | --- | --- | --- | --- |")
     for stage in payload["coverage"]["stages"]:
         path = stage["path"]
-        path_label = {"external": "الأداة الأصلية", "builtin": "المسار المدمج", "none": "—"}.get(path, path)
+        path_label = {"external": "external tool", "builtin": "builtin", "none": "-"}.get(path, path)
         completeness = stage.get("completeness") or "—"
         checked = stage.get("checked_summary") or ""
         add(
@@ -584,23 +585,23 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     add("")
     skipped_stages = payload["coverage"].get("skipped_stages") or []
     if skipped_stages:
-        add("- مراحل اتخطّت بقرار المشغّل عند نقطة التفتيش (skipped by operator): "
-            + "، ".join(f"`{name}`" for name in skipped_stages)
-            + " — نتايجها مش موجودة في التقرير ده، ومفيش نتايج متخيّلة مكانها.")
-    add(f"- مصدر بيانات الاستشارات: {payload['coverage']['advisory_source'] or '—'}")
-    model = payload["coverage"]["ai_model"] or "غير متظبط"
+        add("- Stages skipped by operator at a checkpoint: "
+            + ", ".join(f"`{name}`" for name in skipped_stages)
+            + " - their results are absent here; nothing was invented in their place.")
+    add(f"- Advisory data source: {payload['coverage']['advisory_source'] or '—'}")
+    model = payload["coverage"]["ai_model"] or "not configured"
     add(
-        f"- الموديل: `{model}` · استُخدم في التشغيلة: {'نعم' if payload['coverage']['ai_used'] else 'لا'}"
+        f"- Model: `{model}` - used in this run: {'yes' if payload['coverage']['ai_used'] else 'no'}"
         + (
-            f" · **قرارات ما اتاخدتش**: {payload['coverage']['ai_errors']} "
+            f" - **decisions not taken**: {payload['coverage']['ai_errors']} "
             f"({'; '.join(payload['coverage']['ai_error_reasons'][:3])})"
             if payload["coverage"].get("ai_errors")
             else ""
         )
         + (
-            f" · نداءات: {payload['coverage']['ai_calls']}"
-            f" · توكنز داخلة: {payload['coverage']['ai_tokens']} "
-            f"(مقاسين بـ `{payload['coverage']['ai_token_counter']}`)"
+            f" - calls: {payload['coverage']['ai_calls']}"
+            f" - input tokens: {payload['coverage']['ai_tokens']} "
+            f"(counted with `{payload['coverage']['ai_token_counter']}`)"
             if payload["coverage"]["ai_calls"]
             else ""
         )
@@ -608,21 +609,21 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     limit_pending = payload["coverage"].get("ai_limit_pending") or []
     if limit_pending:
         add(
-            f"- قرارات معلّقة على الموديل (الحد خلص أو مفيش موديل): **{len(limit_pending)}** — "
-            "التشغيلة كمّلت بالقواعد الحتمية بس؛ لما الحصة ترجع، من مجلد التشغيلة: `zer0x reask run.db`"
+            f"- Decisions pending on the model (limit out or no model): **{len(limit_pending)}** — "
+            "The run continued on deterministic rules only; when quota returns: `zer0x reask run.db`"
         )
     if payload["coverage"].get("ai_single_shot"):
         add(
-            "- وضع المحادثة الواحدة: كل قرارات الموديل اتسألت مرة واحدة "
-            "بعد مرحلة الـ correlate، في "
+            "- Single-shot mode: all model decisions were asked once "
+            "after correlate, in "
             f"{payload['coverage']['ai_single_shot_chunks']} chunk(s) / "
-            f"{payload['coverage']['ai_single_shot_calls']} نداء(ات) "
-            f"لـ {payload['coverage']['ai_single_shot_items']} عنصر"
+            f"{payload['coverage']['ai_single_shot_calls']} call(s) "
+            f"for {payload['coverage']['ai_single_shot_items']} item(s)"
             + (
-                " — البرومبت المدمج كان أكبر من حد النداء الواحد، "
-                "فاتقسّم، ومفيش قرار اتحذف عشان كده"
+                " - the merged prompt exceeded the single-call limit, "
+                "so it was split; no decision was dropped for that"
                 if payload["coverage"].get("ai_single_shot_split")
-                else " — كلها fit في نداء واحد"
+                else " - it all fit in one call"
             )
         )
     skipped = payload["coverage"].get("ai_deterministic_skipped") or {}
@@ -630,20 +631,20 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     cache_misses = payload["coverage"].get("ai_cache_misses") or 0
     if skipped or cache_hits or cache_misses:
         add(
-            "- القواعد الحتمية قبل الموديل: "
+            "- Deterministic rules before the model: "
             + (
                 ", ".join(f"`{k}`: {v}" for k, v in sorted(skipped.items()))
-                if skipped else "مفيش عناصر اتحسمت بالقواعد"
+                if skipped else "no items settled by rules"
             )
-            + f" · الكاش: {cache_hits} hit(s) / {cache_misses} miss(es)"
+            + f" - cache: {cache_hits} hit(s) / {cache_misses} miss(es)"
             + (
-                f" · موديل الشرح: `{payload['coverage'].get('ai_synthesis_model')}`"
+                f" - explanation model: `{payload['coverage'].get('ai_synthesis_model')}`"
                 if payload["coverage"].get("ai_synthesis_model")
                 else ""
             )
         )
     add(
-        "- السقوف: "
+        "- Caps: "
         + " · ".join(
             f"`{key}={value}`" for key, value in payload["coverage"]["caps"].items()
             if key in {"max_hosts_crawl", "max_ai_calls", "max_ai_tokens", "max_api_probes", "max_api_hosts"}
@@ -666,26 +667,26 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             "(wildcard suspects, filtered, NXDOMAIN, out of scope, "
             "blocked, unchecked):")
         add("")
-        add("| الاسم | الحالة | السبب |")
+        add("| Name | State | Reason |")
         add("| --- | --- | --- |")
         for row in rejects[:60]:
             add(f"| `{row['host']}` | {row['state']} | {row['reason'] or '—'} |")
         if len(rejects) > 60:
-            add(f"| … | | و{len(rejects) - 60} اسم كمان في `report.json` |")
+            add(f"| ... | | and {len(rejects) - 60} more name(s) in `report.json` |")
         add("")
     if payload["silent"]:
-        add("**أسماء ما ردّتش** (مسجّلة، ومش داخلة جسم التقرير، ومش متسمّية \"ميتة\"):")
+        add("**Names that did not answer** (recorded, not in the report body, not called dead):")
         add("")
-        add("| الاسم | الحالة | السبب |")
+        add("| Name | State | Reason |")
         add("| --- | --- | --- |")
         for row in payload["silent"][:40]:
             add(f"| `{row['host']}` | {STATE_GLOSS.get(row['state'], row['state'])} | {row['reason']} |")
         if len(payload["silent"]) > 40:
-            add(f"| … | | و{len(payload['silent']) - 40} اسم كمان في `report.json` |")
+            add(f"| ... | | and {len(payload['silent']) - 40} more name(s) in `report.json` |")
         add("")
 
     # 3. hosts
-    add("## ٣. الهوستات")
+    add("## 3. Hosts")
     add("")
     rows = []
     for host in payload["hosts"]:
@@ -714,39 +715,39 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         )
     if not rows:
         add(
-            f"مفيش هوست ردّ على HTTP، فمفيش جدول هوستس. الأسماء اللي اتفحصت (**{totals['hosts']}**) "
-            "وحالتها وسببها مذكورة في القسم اللي فوق."
+            f"No host answered HTTP, so there is no host table. Names checked (**{totals['hosts']}**) "
+            "with state and reason are in the section above."
         )
         add("")
     if rows:
-        lines.extend(_table(["الهوست", "الحالة", "النوع", "البصمة", "الخطورة", "بورتات", "إصدارات", "CVE?"], rows))
+        lines.extend(_table(["Host", "State", "Kind", "Fingerprint", "Risk", "Ports", "Versions", "CVE?"], rows))
 
     # 4. findings
-    add("## ٤. النتائج")
+    add("## 4. Findings")
     add("")
     if not payload["findings"]:
-        add("**مفيش نتائج في التشغيلة دي.** وده مش نفس حاجة إن مفيش حاجة اتفحصت:")
+        add("**No findings in this run.** That is not the same as nothing being checked:")
         add("")
         add(
-            f"- الهوستس اللي ردّت: **{totals['answering']}** · الصفحات اللي اتقريت: **{totals['pages']}** · "
-            f"حزم الـJS: **{totals['js_assets']}**"
+            f"- Answering hosts: **{totals['answering']}** - pages read: **{totals['pages']}** · "
+            f"JS bundles: **{totals['js_assets']}**"
         )
         add(
-            f"- الـendpoints اللي اتلقت: **{totals['endpoints']}** · المكوّنات بإصدار معروف: **{totals['versions']}**"
+            f"- Endpoints found: **{totals['endpoints']}** - components with a known version: **{totals['versions']}**"
         )
         add(
-            "- النتيجة بتتكتب لما يكون فيه دليل على حاجة: endpoint من غير مصادقة، مكوّن بإصدار داخل مدى "
-            "استشاري، سر متأكد من صيغته، أو مسار إداري بيرد. لو الأرقام فوق صفر، يبقى مفيش دليل، مش إن مفيش فحص."
+            "- A finding needs evidence: an unauthenticated API endpoint, a version inside an advisory "
+            "range, a format-confirmed secret, or an answering admin path. Zero above means no evidence, not no checking."
         )
         add("")
     candidates = [f for f in payload["findings"] if f["category"] in CANDIDATE_CATEGORIES]
     detailed = [f for f in payload["findings"] if f["category"] not in CANDIDATE_CATEGORIES]
     if candidates:
-        add("### بنود مرشحة (قيم داخل نطاق، مش ثغرة متأكدة)")
+        add("### Candidate items (values in scope, not confirmed vulnerabilities)")
         add("")
         lines.extend(
             _table(
-                ["المعرّف", "النوع", "الحالة", "الدليل"],
+                ["ID", "Category", "Confidence", "Evidence"],
                 [
                     [f"`{f['id']}`", f["category"], f["confidence"], f["evidence"][0] if f["evidence"] else "—"]
                     for f in candidates
@@ -754,40 +755,40 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             )
         )
     for finding in detailed:
-        add(f"### `{finding['id']}` — {finding['category']} على `{finding['host']}`")
+        add(f"### `{finding['id']}` — {finding['category']} on `{finding['host']}`")
         add("")
-        add(f"- الحالة: **{finding['confidence']}** · المؤشرات: {', '.join(finding['classes']) or '—'}")
+        add(f"- Confidence: **{finding['confidence']}** - indicator classes: {', '.join(finding['classes']) or '—'}")
         if finding["endpoint"]:
-            add(f"- الـendpoint: `{finding['endpoint']}`")
-        add("- المصدر:")
+            add(f"- Endpoint: `{finding['endpoint']}`")
+        add("- Evidence:")
         for item in finding["evidence"]:
             add(f"  - `{item}`")
         if finding["note"]:
-            add(f"- ملاحظة: {finding['note']}")
+            add(f"- Note: {finding['note']}")
         add("")
 
     # 5. secrets
-    add("## ٥. الأسرار")
+    add("## 5. Secrets")
     add("")
     add(
-        "> **تحذير:** الأسرار اللي اتلاقت في هدف مفوَّض ممكن تبقى مفاتيح حقيقية. "
-        "القيم هنا **مخفية** افتراضيًا (أول 4 وآخر 4 حروف بس)، والقيم الكاملة "
-        "موجودة في `run.db` بس — و`run.db` و`config.yaml` ميتشاركوش ومبيترفعوش "
-        "على GitHub أبدًا. لإظهار القيم الكاملة في نسختك الخاصة بس، استخدم "
+        "> **Warning:** secrets found on an authorised target may be real keys. "
+        "Values are **masked** by default (first 4 + last 4 chars); full values "
+        "live only in `run.db` - never share or upload `run.db` or `config.yaml` "
+        "to GitHub. To show full values in your own copy only, use "
         "`zer0x report --include-secret-values`."
     )
     add("")
     if not payload["secrets"]:
         add(
-            f"**مفيش أسرار اتأكدت.** حزم الـJS اللي اتقريت: **{totals['js_assets']}** · "
-            f"الصفحات اللي اتقريت: **{totals['pages']}**. "
-            "الأسرار بتتكتب من حزم الـJS ومن ردود الـAPI، وكل سر بيطلع معاه الملف والسطر والقاعدة."
+            f"**No confirmed secrets.** JS bundles read: **{totals['js_assets']}** · "
+            f"pages read: **{totals['pages']}**. "
+            "Secrets come from JS bundles and API responses, each with file, line and rule."
         )
         add("")
     if payload["secrets"]:
         lines.extend(
         _table(
-            ["الهوست", "الملف", "السطر", "النوع", "القاعدة", "الحالة", "القيمة"],
+            ["Host", "File", "Line", "Kind", "Pattern", "Confidence", "Value"],
             [
                 [
                     f"`{s['host']}`",
@@ -804,13 +805,13 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         )
 
     # 6. cve candidates
-    add("## ٦. مطابقات استشارية (مرشحة، مش ثغرات مؤكدة)")
+    add("## 6. Advisory matches (candidates, not confirmed vulnerabilities)")
     add("")
     add(
-        "> كل سطر هنا معناه: الإصدار ده داخل المدى المتأثر في قاعدة الاستشارات. "
-        "معناه إن كود الثغرة قابل للوصول على الهوست ده؟ **لأ.** مفيش أي اختبار اتعمل."
+        "> Each line means this version is inside the affected range in the advisory data. "
+        "Does it mean the vulnerable code is reachable on this host? **No.** No test was performed."
     )
-    add(f">> مصدر المطابقة: {payload['coverage']['advisory_source'] or '—'} · رابط كل استشارة في `report.json`.")
+    add(f">> Match source: {payload['coverage']['advisory_source'] or '—'} - each advisory link is in `report.json`.")
     add("")
     lines.extend(_advisory_section(payload))
 
@@ -819,23 +820,23 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         for host in payload["hosts"]
         for lead in host.get("advisory_leads", [])
     ]
-    add("### بنود محتاجة تأكيد — اقترحها الموديل")
+    add("### Items needing confirmation - proposed by the model")
     add("")
     add(
-        "> الأرقام هنا **جاية من الموديل**، ومش موجودة في بيانات الاستشارات اللي مع الأداة. "
-        "يعني ممكن تكون صح وممكن تكون قديمة أو غلط. مكانهاش في الجدول اللي فوق، ومش نتيجة، "
-        "وده بالظبط سبب وجود القسم ده: تشوفها وتتحقق منها بنفسك قبل أي استخدام."
+        "> These numbers **come from the model** and are not in the shipped advisory data. "
+        "They may be right, stale, or wrong; they are not findings. "
+        "that is exactly why this section exists: verify them yourself before any use."
     )
     add("")
     lines.extend(
         _table(
-            ["الهوست", "المكوّن", "الاقتراح", "الحالة", "السبب"],
+            ["Host", "Component", "Proposal", "Status", "Reason"],
             [
                 [
                     f"`{host}`",
                     f"{lead['component']} {lead['version']}",
                     f"`{lead['proposed_id']}`",
-                    "غير متحقق" if lead["status"] == "unverified" else "مرفوض",
+                    "unverified" if lead["status"] == "unverified" else "rejected",
                     lead["reason"],
                 ]
                 for host, lead in leads
@@ -844,42 +845,42 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     )
 
     # 7. api
-    add("## ٧. سطح الـAPI")
+    add("## 7. API surface")
     add("")
     for surface in payload["api"]:
         add(f"### `{surface['host']}`")
         add("")
         add(
-            f"- الأصل: {surface['origin']} · التوثيق: "
-            f"{('`' + surface['spec_url'] + '`') if surface['spec_url'] else 'مفيش ملف توثيق'} · "
-            f"مخططات المصادقة: {', '.join(surface['auth_schemes']) or 'مش معروفة'}"
+            f"- Origin: {surface['origin']} - spec: "
+            f"{('`' + surface['spec_url'] + '`') if surface['spec_url'] else 'no spec document'} · "
+            f"auth schemes: {', '.join(surface['auth_schemes']) or 'unknown'}"
         )
-        add(f"- فحص فعلي: {'أيوه، قراءة فقط' if surface['active_tested'] else 'لأ'} · دليل: {surface['evidence']}")
+        add(f"- Actively probed: {'yes, read-only' if surface['active_tested'] else 'no'} - evidence: {surface['evidence']}")
         for key in surface["endpoints"][:40]:
             add(f"  - `{key}`")
         if len(surface["endpoints"]) > 40:
-            add(f"  - … و{len(surface['endpoints']) - 40} كمان في `report.json`")
+            add(f"  - ... and {len(surface['endpoints']) - 40} more in `report.json`")
         add("")
 
     # Inventory: files / parameters / JS weaknesses, from state only.
     inventory = payload.get("inventory") or {}
-    add("### الجرد: ملفات وبارامترات وضعف JS")
+    add("### Inventory: files, parameters, JS weaknesses")
     add("")
     add(
-        f"- الملفات: **{len(inventory.get('files', []))}** · البارامترات: "
-        f"**{len(inventory.get('parameters_site', []))}** موقع و"
-        f"**{len(inventory.get('parameters_api', []))}** API (محلَّلة كل مجموعة لوحدها) · "
-        f"أنماط ضعف JS: **{len(inventory.get('js_weaknesses', []))}**."
+        f"- Files: **{len(inventory.get('files', []))}** - parameters: "
+        f"**{len(inventory.get('parameters_site', []))}** site and"
+        f"**{len(inventory.get('parameters_api', []))}** API (each set analysed separately) - "
+        f"JS weakness patterns: **{len(inventory.get('js_weaknesses', []))}**."
     )
     add(
-        "- البارامترات المُخفَّضة أو اللي الموديل قال إنها placeholder **مبتتحذفش**: "
-        "بتتفضل في الجرد وفي الأسرار بثقة `unknown`، وبتظهر كنتيجة "
-        "`secret_possible_placeholder` للمراجعة البشرية."
+        "- Demoted/placeholder parameters are **never deleted**: "
+        "they stay in inventory and secrets at `unknown` confidence, shown as "
+        "`secret_possible_placeholder` for human review."
     )
     if inventory.get("js_weaknesses"):
         lines.extend(
             _table(
-                ["الهوست", "الملف", "السطر", "النوع", "الخطورة", "الدليل"],
+                ["Host", "File", "Line", "Kind", "Severity", "Evidence"],
                 [
                     [f"`{w['host']}`", f"`{w['file']}`", str(w["line"] or "—"),
                      w["kind"], w["severity"], w["evidence"][:80]]
@@ -890,30 +891,37 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     add("")
 
     # 8. the model's prose, fenced off
-    add("## ٨. شرح بلغة مفهومة — مكتوب بواسطة موديل، مش دليل")
+    add("## 8. Plain-language explanation - written by a model, not evidence")
     add("")
     add(
-        "> القسم ده هو الوحيد في التقرير اللي مش مبني من الحالة مباشرة: الموديل كتبه من "
-        "النتائج اللي فوق. هو **مش دليل**، ومينفعش يزوّد ثقة ولا يحوّل استنتاج لتأكيد. "
-        "لو حصل تعارض بينه وبين بند في الأقسام اللي فاتت، البند هو الصح."
+        "> This is the only section not built directly from state: the model wrote it from "
+        "the findings above. It is **not evidence** and cannot raise confidence. "
+        "If it conflicts with earlier sections, the earlier item is right."
     )
-    add(f"> الموديل: `{payload['coverage']['ai_model'] or 'غير متظبط'}`")
+    add(f"> Model: `{payload['coverage']['ai_model'] or 'not configured'}`")
     add("")
     explained = [f for f in payload["findings"] if f["explanation"]]
     if not explained:
-        add(NO_EXPLANATION)
+        if not payload["coverage"].get("explain_enabled"):
+            add(NO_EXPLANATION + " The model may still have been used "
+                "for decisions above; prose is a separate opt-in pass.")
+        elif not payload["coverage"].get("ai_model"):
+            add("No explanation: no model was configured in this run.")
+        else:
+            add("No explanation: the explanation pass produced none "
+                "(budget or no findings to explain).")
         add("")
     for finding in explained:
         add(f"- **`{finding['id']}`** ({finding['category']} · `{finding['host']}`): {finding['explanation']}")
     add("")
 
     # 9. appendix
-    add("## ٩. ملحق")
+    add("## 9. Appendix")
     add("")
-    add(f"- ملف الـJSON الكامل: `run-{state.run_id}.json`")
-    add(f"- عدد أحداث التشغيلة المسجلة: {payload['totals']['hosts']} هوست · {totals['pages']} صفحة · {totals['js_assets']} حزمة JS مقروءة.")
+    add(f"- Full JSON file: `run-{state.run_id}.json`")
+    add(f"- Recorded run totals: {payload['totals']['hosts']} host(s) - {totals['pages']} page(s) - {totals['js_assets']} JS bundle(s) read.")
     if payload["target"]["fixture_mode"]:
-        add("- **تشغيلة اختبار محلي**: الهدف loopback، والغرض إثبات إن البايبلاين بيطلّع تقرير كامل، مش فحص هدف حقيقي.")
+        add("- **Local self-test run**: loopback target; proves the pipeline produces a complete report.")
     add("")
     return "\n".join(lines)
 

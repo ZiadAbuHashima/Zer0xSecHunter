@@ -106,6 +106,10 @@ def katana_args(
         # crawl. This is not a crawl time limit - the crawl still
         # takes as long as the site needs.
         "-timeout", "10",
+        # Omit bodies/raw from JSONL: we keep only url/status/type/depth,
+        # and full bodies made output (and katana RAM, with -jsl) explode
+        # on a large site until the kernel OOM-killed katana (exit -9).
+        "-ob", "-or",
         "-xhr-extraction",
         "-jsl", "-jc",
     ]
@@ -141,6 +145,7 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
         "-headless", "-d", "2",
         "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
+        "-ob", "-or",
         "-jsl", "-jc",
     ]
     for name, value in (extra_headers or {}).items():

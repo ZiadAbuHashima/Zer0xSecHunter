@@ -20,6 +20,8 @@ What happens here, in order, and why:
 
 from __future__ import annotations
 
+import re
+
 from . import cve as cve_mod
 from . import risk as risk_mod
 from .actions import DecisionKind
@@ -338,9 +340,18 @@ def build_findings(state: RunState) -> list[Finding]:
                     )
                 )
 
+    # A plain public page link (e.g. /ar/search/results) answering
+    # 200 without auth is not a finding. Require an API-shaped path
+    # or a sensitive segment before calling it unauthenticated.
+    sensitive = re.compile(
+        r"/(?:api|apis|rest|graphql|gql|rpc|odata|v\d+|admin|export|"
+        r"users?|orders?|accounts?|internal|private|debug|config|backup)(?:/|$)",
+        re.I)
     for endpoint in state.endpoints.values():
         status = str(endpoint.response_shape.get("status", ""))
-        if endpoint.auth == "none" and status.startswith("2"):
+        path = endpoint.key.split(" ", 1)[-1]
+        if (endpoint.auth == "none" and status.startswith("2")
+                and sensitive.search(path)):
             findings.append(
                 _finding(
                     host=endpoint.host,

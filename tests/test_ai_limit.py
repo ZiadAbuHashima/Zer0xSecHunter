@@ -256,7 +256,7 @@ def test_the_report_lists_the_pending_decisions_and_the_resume_command(tmp_path)
     ]
     md_path, json_path = write_report(state, tmp_path)
     text = md_path.read_text(encoding="utf-8")
-    assert "الحد بتاع الموديل خلص" in text
+    assert "Model limit ran out" in text
     assert "zer0x reask run.db" in text
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     pending = payload["coverage"]["ai_limit_pending"]

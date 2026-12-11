@@ -101,7 +101,7 @@ def test_every_finding_carries_a_confidence_and_a_source(result):
 
 def test_the_report_contains_the_sections_it_promises(result):
     markdown = result.report_path.read_text(encoding="utf-8")
-    for heading in ("## ١.", "## ٢.", "## ٣.", "## ٤.", "## ٥.", "## ٦.", "## ٧.", "## ٨.", "## ٩."):
+    for heading in ("## 1.", "## 2.", "## 3.", "## 4.", "## 5.", "## 6.", "## 7.", "## 8.", "## 9."):
         assert heading in markdown
 
 
@@ -110,9 +110,9 @@ def test_the_model_wrote_its_own_section_and_the_report_says_so(result):
     markdown = result.report_path.read_text(encoding="utf-8")
     assert payload["coverage"]["ai_used"] is True
     assert payload["coverage"]["ai_model"] == "stub-model"
-    section = markdown.split("## ٨.")[1]
+    section = markdown.split("## 8.")[1]
     assert "stub-model" in section
-    assert "مش دليل" in section
+    assert "not evidence" in section
     explained = [f for f in payload["findings"] if f["explanation"]]
     assert explained, "the model's answers must reach the report"
     assert all(f["explanation_source"] == "ai" for f in explained)
@@ -123,7 +123,7 @@ def test_nothing_outside_loopback_was_touched(result):
     assert all(host["host"].startswith("127.0.0.1") for host in payload["hosts"])
     assert all(s["host"].startswith("127.0.0.1") for s in payload["secrets"])
     assert payload["target"]["fixture_mode"] is True
-    assert "تشغيلة اختبار محلي" in result.report_path.read_text(encoding="utf-8")
+    assert "Local self-test run" in result.report_path.read_text(encoding="utf-8")
 
 
 def test_the_export_still_works_after_a_full_run(result):

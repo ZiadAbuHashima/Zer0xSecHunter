@@ -32,16 +32,16 @@ def test_matches_are_grouped_by_component_and_version():
         {"host": "b.example.com", "cves": [_match("CVE-3", "jquery", "1.8.3", "critical")]},
     ])
     text = "\n".join(_advisory_section(payload))
-    assert "**3** مطابقة استشارية" in text
-    assert "**2** مكوّن/إصدار" in text
-    assert "**2** هوست" in text
+    assert "**3** advisory match" in text
+    assert "**2** component/version" in text
+    assert "**2** host" in text
     assert "### nginx 1.18.0" in text
     assert "### jquery 1.8.3" in text
     # every advisory keeps its own link
     for cve in ("CVE-1", "CVE-2", "CVE-3"):
         assert f"https://nvd.nist.gov/vuln/detail/{cve}" in text
     # the group count is stated, not implied
-    assert "المطابقات: **2**" in text
+    assert "Matches: **2**" in text
 
 
 def test_the_worst_severity_leads_the_group_order():
@@ -55,5 +55,5 @@ def test_the_worst_severity_leads_the_group_order():
 
 def test_a_run_with_no_matches_says_so_without_reading_as_failure():
     text = "\n".join(_advisory_section(_payload([{"host": "a", "cves": []}])))
-    assert "مفيش ولا مطابقة" in text
-    assert "مش معناه إن الهدف نضيف" in text
+    assert "No advisory matches" in text
+    assert "does not mean the target is clean" in text

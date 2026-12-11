@@ -97,8 +97,8 @@ def test_the_rewritten_report_says_the_decisions_were_asked_again(tmp_path):
     db = _store(tmp_path, _skipped_state())
     result = reask(db, ai=RecordingAi(), out_dir=tmp_path)
     text = result.report_path.read_text(encoding="utf-8")
-    head = text.split("## ١.")[0]
-    assert "اتسأل تاني بعد التشغيلة واتحل" in head
+    head = text.split("## 1.")[0]
+    assert "re-asked after the run and resolved" in head
     assert "`zer0x reask`" in head
 
 

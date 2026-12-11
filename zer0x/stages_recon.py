@@ -147,7 +147,7 @@ def _write_targets(ctx: StageContext, name: str, hosts: list[str]) -> Path:
 
 
 def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
-           timeout_s: float | None = None):
+           timeout_s: float | None = None, passive: bool = False):
     """One governed GET for a liveness or fingerprint question.
 
     Liveness probes get the short probe timeout (5s), not the 15s crawl
@@ -159,7 +159,8 @@ def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
         raise RuntimeError("no fetcher configured")
     if timeout_s is None:
         timeout_s = getattr(ctx.state.profile, "probe_timeout_s", 5.0)
-    method = getattr(fetcher, "probe", None) or fetcher.get
+    method = (getattr(fetcher, "passive", None) if passive else None) \
+        or getattr(fetcher, "probe", None) or fetcher.get
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -231,6 +232,16 @@ class EnumerateStage:
                 rows = parse_subfinder_jsonl(result.stdout_path)
                 for name, source in rows:
                     found.setdefault(name, set()).add(f"subfinder:{source}")
+                if rows:
+                    from collections import Counter
+                    by_source = Counter(source for _n, source in rows)
+                    notes.append(
+                        f"subfinder: {len(rows)} names in "
+                        f"{getattr(result, 'duration_s', 0):.1f}s from "
+                        f"{len(by_source)} source(s) ("
+                        + ", ".join(f"{k}:{v}" for k, v in by_source.most_common(6))
+                        + "); slow sources are waited out, no time limit "
+                        "that would lose names")
                 if _usable(result):
                     used_external = True
                 elif _timed_out(result):
@@ -257,7 +268,7 @@ class EnumerateStage:
             try:
                 status, _headers, _ctype, body = _probe(
                     ctx, f"https://crt.sh/?q=%25.{apex}&output=json",
-                    max_bytes=2_000_000, timeout_s=30.0,
+                    max_bytes=2_000_000, timeout_s=30.0, passive=True,
                 )
                 if status == 200 and body.strip().startswith("["):
                     import json
@@ -600,7 +611,8 @@ class LivenessStage:
         httpx_ran = result is not None and (_usable(result) or bool(fingerprints))
         missing = [h for h in targets if h.host not in fingerprints]
         if httpx_ran:
-            notes.append(f"httpx returned {len(fingerprints)} fingerprints")
+            notes.append(f"httpx returned {len({id(f) for f in fingerprints.values()})} "
+                         f"fingerprints for {len(targets)} hosts")
             if _timed_out(result):
                 notes.append(
                     "httpx timed out: partial output kept; hosts it did not "
@@ -739,7 +751,8 @@ class LivenessStage:
 
         # set_state replaces host objects; read current state, not stale refs
         summary = self._liveness_summary(
-            [state.hosts[h.host] for h in targets], unchecked)
+            list(state.hosts.values()), unchecked,
+            http_checked=len(targets))
         notes.append(f"liveness result: {summary}")
         console = console_of(ctx)
         if console is not None:
@@ -767,17 +780,19 @@ class LivenessStage:
     # -- helpers -------------------------------------------------------- #
 
     @staticmethod
-    def _liveness_summary(targets, unchecked) -> str:
+    def _liveness_summary(targets, unchecked, http_checked=None) -> str:
         counts: dict[str, int] = {}
         for host in targets:
             key = "unchecked" if host.host in unchecked else host.state.value
             counts[key] = counts.get(key, 0) + 1
         order = ("alive", "http_error", "challenged", "filtered",
-                 "wildcard_suspect", "resolved", "unchecked")
+                 "wildcard_suspect", "nxdomain", "resolved", "unchecked")
         parts = [f"{counts[k]} {k}" for k in order if counts.get(k)]
         parts += [f"{v} {k}" for k, v in sorted(counts.items()) if k not in order]
-        return (", ".join(parts) + f" of {len(targets)} checked "
-                "(alive = distinct HTTP 2xx/3xx answer)")
+        checked = http_checked if http_checked is not None else len(targets)
+        return (", ".join(parts) + f" of {len(targets)} hosts "
+                f"({checked} HTTP-checked; "
+                "alive = distinct HTTP 2xx/3xx answer)")
 
     @staticmethod
     def _matches_baseline(fingerprint, baseline) -> bool:

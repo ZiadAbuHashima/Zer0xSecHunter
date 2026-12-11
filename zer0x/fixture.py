@@ -49,6 +49,7 @@ INDEX_HTML = """<!doctype html>
   <a href="/api/v1/users">Users</a>
   <a href="/admin">Admin</a>
   <a href="/docs">Docs</a>
+  <a href="/ar/search/results?q=phone">Search</a>
 </body>
 </html>
 """
@@ -74,8 +75,10 @@ OPENAPI_JSON = {
     "openapi": "3.0.1",
     "info": {"title": "Fixture API", "version": "1.0.0"},
     "paths": {
-        "/api/v1/users": {"get": {"summary": "list users"}},
-        "/api/v1/orders": {"get": {"summary": "list orders"}},
+        "/api/v1/users": {"get": {"summary": "list users", "parameters": [
+            {"name": "page", "in": "query"}, {"name": "q", "in": "query"}]}},
+        "/api/v1/orders": {"get": {"summary": "list orders", "parameters": [
+            {"name": "status", "in": "query"}]}},
         "/api/v1/admin/export": {"get": {"summary": "export everything"}},
     },
 }
@@ -102,7 +105,12 @@ def write_site(directory: str | Path) -> Path:
     (root / "static" / "site.css").write_text("body{font-family:sans-serif}\n", encoding="utf-8")
     (root / "openapi.json").write_text(json.dumps(OPENAPI_JSON, indent=1), encoding="utf-8")
     (root / "robots.txt").write_text(ROBOTS_TXT, encoding="utf-8")
-    (root / "sitemap.xml").write_text(SITEMAP_XML, encoding="utf-8")
+    # Large sitemap like a real marketplace target (232 URLs): pre-crawl
+    # discovery must ingest it without choking crawl/JS/API stages.
+    items = "\n".join(
+        f"  <url><loc>/item/{i}?ref=sitemap</loc></url>" for i in range(228))
+    (root / "sitemap.xml").write_text(
+        SITEMAP_XML.replace("</urlset>", items + "\n</urlset>"), encoding="utf-8")
     (root / "api" / "v1" / "users").write_text(
         json.dumps({"users": [{"id": 1, "name": "fixture"}]}), encoding="utf-8"
     )
@@ -162,8 +170,8 @@ def _stub_answers(kind: str, count: int, summaries: list[str] | None = None) -> 
             {
                 "action": "explain",
                 "text": (
-                    "ده بند اتأكد من دليلين مستقلين. اتقرا من غير أي محاولة استغلال، "
-                    "واللي مطلوب إنك تراجعه قبل ما تعتمد عليه."
+                    "This item is supported by independent evidence. "
+                    "Review it before relying on it."
                 ),
             }
             for _ in range(count)

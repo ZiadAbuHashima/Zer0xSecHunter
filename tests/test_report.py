@@ -159,12 +159,12 @@ def test_a_fact_that_is_not_in_the_state_is_not_in_the_report():
 
 def test_the_model_section_is_separate_and_says_it_is_not_evidence():
     markdown = render_markdown(make_state())
-    section = markdown.split("## ٨.")[1]
-    assert "مش دليل" in section
+    section = markdown.split("## 8.")[1]
+    assert "not evidence" in section
     assert "gemini-test" in section
     assert "fnd_aaaaaaaaaaaa" in section
     # and the prose sits only there, never inside a finding's evidence block
-    findings_section = markdown.split("## ٤.")[1].split("## ٥.")[0]
+    findings_section = markdown.split("## 4.")[1].split("## 5.")[0]
     assert "بيرجّع بيانات" not in findings_section
 
 
@@ -179,7 +179,7 @@ def test_a_finding_without_an_explanation_says_so_instead_of_vanishing():
 
 def test_each_finding_carries_its_evidence_state_and_source():
     markdown = render_markdown(make_state())
-    findings_section = markdown.split("## ٤.")[1].split("## ٥.")[0]
+    findings_section = markdown.split("## 4.")[1].split("## 5.")[0]
     assert "inferred" in findings_section
     assert "GET /api/v1/users -> 200" in findings_section
     assert "answered without authentication" in findings_section
@@ -204,22 +204,22 @@ def test_the_secret_value_is_printed_only_when_opted_in():
 
 def test_the_coverage_section_names_the_path_and_the_notes():
     markdown = render_markdown(make_state())
-    coverage = markdown.split("## ٢.")[1].split("## ٣.")[0]
-    assert "المسار المدمج" in coverage
+    coverage = markdown.split("## 2.")[1].split("## 3.")[0]
+    assert "builtin" in coverage
     assert "katana is not installed" in coverage
 
 
 def test_the_silent_host_is_listed_and_kept_out_of_the_body():
     markdown = render_markdown(make_state())
-    body = markdown.split("## ٣.")[1].split("## ٤.")[0]
+    body = markdown.split("## 3.")[1].split("## 4.")[0]
     assert "silent.example.com" not in body
-    coverage = markdown.split("## ٢.")[1].split("## ٣.")[0]
+    coverage = markdown.split("## 2.")[1].split("## 3.")[0]
     assert "silent.example.com" in coverage
 
 
 def test_the_advisory_section_carries_the_range_and_the_source():
     markdown = render_markdown(make_state())
-    section = markdown.split("## ٦.")[1].split("## ٧.")[0]
+    section = markdown.split("## 6.")[1].split("## 7.")[0]
     assert "CVE-2020-11022" in section
     assert ">=1.12.0, <3.5.0" in section
     assert "osv.dev" in section
@@ -231,4 +231,4 @@ def test_both_files_are_written(tmp_path):
     assert md_path.exists() and json_path.exists()
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     assert payload["run_id"] == state.run_id
-    assert md_path.read_text(encoding="utf-8").startswith("# تقرير Zer0xSecHunter")
+    assert md_path.read_text(encoding="utf-8").startswith("# Zer0xSecHunter report")

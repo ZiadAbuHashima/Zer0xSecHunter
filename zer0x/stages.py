@@ -294,10 +294,11 @@ class CrawlStage:
                              "(1 per host, run-wide cap)")
             rows = self._rows_from_tool(ctx, plan, notes)
             if rows is None:
-                # None means katana binary missing only. A katana that
-                # ran and failed/timed out on this host returns []:
-                # retrying the same dead host with the builtin crawler
-                # is a retry storm, not a fallback.
+                # None means katana produced nothing (missing binary,
+                # failed/killed with zero rows): bounded builtin
+                # fallback on this proven-alive host only, so JS/API
+                # stages still get homepage + linked assets. Partial
+                # katana rows are returned as rows, never discarded.
                 rows = self._rows_builtin(ctx, plan, notes)
             else:
                 external = True
@@ -449,12 +450,15 @@ class CrawlStage:
 
         limit = ctx.state.budgets.max_wayback_urls_per_host
         urls: list[str] = []
+        missing = []
         for tool in ("waybackurls", "gau"):
             try:
                 result = ctx.tools.run([tool, host], host=host, timeout_s=120.0)
             except Exception:
                 continue
             if getattr(result, "exit_code", 1) != 0:
+                if getattr(result, "exit_code", 1) == 127:
+                    missing.append(tool)
                 continue
             from .recon import read_stdout_text
 
@@ -462,11 +466,16 @@ class CrawlStage:
             urls = parse_tool_url_list(text)[: limit * 2]
             if urls:
                 break
+        if missing and not getattr(self, "_wayback_missing_warned", False):
+            self._wayback_missing_warned = True
+            notes.append(
+                f"{'/'.join(missing)} not installed: historical URLs via "
+                "Wayback CDX only (warned once, not per host)")
         if not urls and ctx.fetcher is not None:
             try:
                 status, _h, _c, body = _fetch(
                     ctx.fetcher, wayback_cdx_url(host, limit=limit),
-                    kind="page", max_bytes=500_000,
+                    kind="passive", max_bytes=500_000,
                 )
                 if status == 200 and body:
                     urls = parse_cdx(body)
@@ -570,10 +579,11 @@ class CrawlStage:
         except BudgetExhausted:
             raise
         except Exception as exc:
-            notes.append(f"{plan.host}: crawl failed ({type(exc).__name__}: {exc}) - host skipped")
+            notes.append(f"{plan.host}: crawl failed ({type(exc).__name__}: {exc}) - "
+                         "bounded builtin fallback")
             warn(f"[crawl] katana failed for {plan.host} ({type(exc).__name__}) - "
-                 "host skipped, moving on")
-            return []
+                 "builtin fallback")
+            return None
         rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
         row_truncated = len(rows) >= row_cap
         # Stream-parsed; now truncate the raw output so a large crawl
@@ -594,13 +604,26 @@ class CrawlStage:
                  f"({reason} cap) - partial results")
             return rows
         if result.exit_code != 0:
-            # Katana ran and failed on this host (dead/hanging/wrong
-            # data): skip the host in one line and move on. Falling
-            # back to the builtin crawler re-attacks the same host.
-            notes.append(f"{plan.host}: katana exited {result.exit_code} - host skipped, no builtin retry")
-            warn(f"[crawl] katana exited {result.exit_code} for {plan.host} - "
-                 "host skipped, moving on")
-            return []
+            # Exit -9 is SIGKILL (usually the kernel OOM killer on a
+            # large site), not our cap (125) or timeout (124). Whatever
+            # katana printed before the kill is real evidence: keep
+            # every row, record truncated with the count, never
+            # discard partial output. Only a host with zero rows
+            # falls back (bounded builtin, proven-alive hosts only).
+            if rows:
+                notes.append(
+                    f"{plan.host}: katana exited {result.exit_code} "
+                    f"({'killed, likely OOM' if result.exit_code == -9 else 'failed'}); "
+                    f"kept {len(rows)} URLs from partial output, crawl truncated")
+                warn(f"[crawl] katana exited {result.exit_code} for {plan.host} - "
+                     f"kept {len(rows)} partial URLs, moving on")
+                return rows
+            notes.append(f"{plan.host}: katana exited {result.exit_code} with no output - "
+                         "bounded builtin fallback")
+            warn(f"[crawl] katana exited {result.exit_code} for {plan.host} "
+                 "with no output - builtin fallback")
+            return None
+        return rows
         return rows
 
     def _rows_builtin(self, ctx: StageContext, plan, notes: list[str]) -> list[dict]:
@@ -764,6 +787,48 @@ class JsAnalysisStage:
     touches_target = True
     outputs = ArtifactKind.SECRETS
 
+    @staticmethod
+    def _harvest_js(ctx: StageContext, notes: list[str]) -> None:
+        """JS bundles must not be zero just because katana died.
+
+        Harvest script URLs deterministically from each proven-alive
+        host's homepage plus a bounded set of already-collected
+        pages (robots/sitemap/partial crawl). Exact duplicates only
+        are dropped; every distinct bundle URL is kept.
+        """
+        from .simplecrawl import extract_links
+
+        state = ctx.state
+        added = 0
+        for host in sorted(state.hosts.values(), key=lambda h: h.host):
+            if host.state not in (AssetState.ALIVE, AssetState.CHALLENGED):
+                continue
+            seed = (host.http.url if host.http and host.http.url
+                    else f"https://{host.host}/")
+            pages = [seed] + [p.url for p in state.pages.values()
+                              if p.host == host.host and p.url != seed][:20]
+            for page_url in pages:
+                try:
+                    status, _h, _c, body = _fetch(
+                        ctx.fetcher, page_url, kind="probe", max_bytes=500_000)
+                except BudgetExhausted:
+                    raise
+                except Exception:
+                    continue
+                if status >= 400 or not body:
+                    continue
+                for link in extract_links(body, page_url):
+                    if not is_js_url(link) or link in state.js_assets:
+                        continue
+                    if ctx.gate is not None and not ctx.gate.check(link).allowed:
+                        continue
+                    state.js_assets[link] = js_record(link, host=host.host)
+                    ctx.store.upsert_js_asset(state.js_assets[link])
+                    added += 1
+        if added:
+            notes.append(f"js harvest: {added} bundle(s) collected from "
+                         "homepages/collected pages (independent of katana)")
+
     def run(self, ctx: StageContext) -> Artifact:
         state = ctx.state
         notes: list[str] = []
@@ -772,6 +837,7 @@ class JsAnalysisStage:
         if ctx.fetcher is None:
             return Artifact.of(ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, [],
                                ["no fetcher configured: JS was not read"])
+        self._harvest_js(ctx, notes)
         per_host: dict[str, int] = {}
         # Boundary validation: only bundles actually collected from a
         # proven host are fetched. A stale/wrong asset row must not
@@ -986,9 +1052,12 @@ class ApiDiscoveryStage:
         notes: list[str] = []
         collected: list[Endpoint] = list(state.endpoints.values())
 
-        # 1. what the crawl already saw: a JSON response on an API-shaped path
+        # 1. what the crawl/pre-crawl already saw: API-shaped paths are
+        #    endpoint candidates even when katana died before recording
+        #    a content type (sitemap/robots/partial rows have none).
         for page in state.pages.values():
-            if "json" not in (page.content_type or "") and not page.url.split("?")[0].endswith(("/api", "/graphql")):
+            if ("json" not in (page.content_type or "")
+                    and not looks_like_api(page.url)):
                 continue
             observed = from_observation(
                 host=page.host, url=page.url, method="GET",
@@ -1017,9 +1086,12 @@ class ApiDiscoveryStage:
                 except Exception:
                     continue
                 per_host[page.host] = per_host.get(page.host, 0) + 1
-                if status >= 400 or "<form" not in body.lower():
+                if status >= 400 or not body:
                     continue
-                html_docs.append((body, page.host, page.url))
+                # Links/API paths in the HTML count even with no form:
+                # when katana died this is the API discovery path.
+                if "<form" in body.lower():
+                    html_docs.append((body, page.host, page.url))
                 collected.extend(from_html(body, host=page.host, page_url=page.url))
 
         # 3. each API host's own spec document: in-scope hosts and the external

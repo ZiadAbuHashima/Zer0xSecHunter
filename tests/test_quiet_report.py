@@ -25,9 +25,9 @@ def _render(build) -> str:
 
 def test_nothing_answered_says_what_was_checked():
     text = _render(quiet.nothing_answers)
-    assert "مفيش هوست ردّ على HTTP" in text
+    assert "No host answered HTTP" in text
     assert "**5**" in text  # the names that were checked are named
-    assert "_لا شيء في هذا القسم._" not in text.split("## ٤.")[0]
+    assert "_Nothing in this section._" not in text.split("## 4.")[0]
 
 
 def test_answering_hosts_appear_with_their_fingerprint():
@@ -39,18 +39,18 @@ def test_answering_hosts_appear_with_their_fingerprint():
 
 def test_no_findings_says_what_would_have_produced_one():
     text = _render(quiet.answers_but_nothing_found)
-    assert "مفيش نتائج في التشغيلة دي" in text
-    assert "مش نفس حاجة إن مفيش حاجة اتفحصت" in text
-    assert "الهوستس اللي ردّت" in text
+    assert "No findings in this run" in text
+    assert "not the same as nothing being checked" in text
+    assert "Answering hosts" in text
 
 
 def test_no_secrets_names_the_bundles_and_pages_read():
     text = _render(quiet.pages_but_no_endpoints)
-    assert "مفيش أسرار اتأكدت" in text
-    assert "حزم الـJS اللي اتقريت" in text
+    assert "No confirmed secrets" in text
+    assert "JS bundles read" in text
 
 
 def test_a_run_with_matches_still_renders_the_grouped_table():
     state = quiet.answers_but_nothing_found()
     text = render_markdown(state, build_payload(state))
-    assert "مفيش ولا مطابقة" in text  # the advisory section's own empty case
+    assert "No advisory matches" in text  # the advisory section's own empty case

@@ -23,7 +23,7 @@ def _render(state) -> str:
 def test_a_run_that_skipped_no_decisions_says_so_by_omission_not_by_noise():
     state = make_state()
     text = _render(state)
-    assert "قرارات ما اتاخدتش" not in text
+    assert "decisions not taken" not in text
 
 
 def test_skipped_decisions_are_counted_and_named_at_the_top():
@@ -35,9 +35,9 @@ def test_skipped_decisions_are_counted_and_named_at_the_top():
     state.skipped_decisions = [
         SkippedDecision(kind="explain", item=f"fnd_{n}", reason="model error") for n in range(3)
     ]
-    head = _render(state).split("## ١.")[0]  # the header block, above section 1
-    assert "قرارات رجعت للقواعد: 3" in head
-    assert "**3** نداء للموديل فشل" in head
+    head = _render(state).split("## 1.")[0]  # the header block, above section 1
+    assert "decisions settled by rules: 3" in head
+    assert "**3** model call(s) failed" in head
     assert "tool_remedy: model error (TimeoutError)" in head
 
 
@@ -45,18 +45,18 @@ def test_the_header_says_whether_the_model_was_used():
     state = make_state()
     state.ai_model = "gemini-3.5-flash-lite"
     state.ai_used = True
-    head = _render(state).split("## ١.")[0]
+    head = _render(state).split("## 1.")[0]
     assert "gemini-3.5-flash-lite" in head
-    assert "استُخدم في التشغيلة: نعم" in head
+    assert "used in this run: yes" in head
 
 
 def test_a_run_without_a_model_says_no_in_the_header():
     state = make_state()
     state.ai_model = ""
     state.ai_used = False
-    head = _render(state).split("## ١.")[0]
-    assert "غير متظبط" in head
-    assert "استُخدم في التشغيلة: لا" in head
+    head = _render(state).split("## 1.")[0]
+    assert "not configured" in head
+    assert "used in this run: no" in head
 
 
 def test_a_filtered_host_is_reported_as_a_vantage_point_not_as_down():
@@ -64,29 +64,29 @@ def test_a_filtered_host_is_reported_as_a_vantage_point_not_as_down():
     state.hosts["app.example.com"].state = AssetState.FILTERED
     state.hosts["app.example.com"].state_reason = "no answer on 80/443"
     text = _render(state)
-    assert "مفيش رد للجهاز اللي بيقيس" in text
-    assert "مش معناها إن الاسم مش موجود ولا إن السيرفر واقع" in text
+    assert "no answer to this measuring host" in text
+    assert "not that the name does not exist" in text
 
 
 def test_the_report_states_the_measurement_came_from_one_machine():
     state = make_state()
     state.hosts["app.example.com"].state = AssetState.FILTERED
-    assert "اتعمل من جهاز واحد" in _render(state)
+    assert "done from one host" in _render(state)
 
 
 def test_the_advisory_snapshot_date_is_in_the_summary_not_only_the_appendix():
     state = make_state()
     state.advisory_source = "osv.dev (npm) + server advisories fetched 2026-12-10"
-    summary = _render(state).split("## ٢.")[0]
+    summary = _render(state).split("## 2.")[0]
     assert "2026-12-10" in summary
 
 
 def test_an_old_snapshot_is_flagged_in_the_summary():
     state = make_state()
     state.advisory_source = "osv.dev fetched 2020-01-01"
-    summary = _render(state).split("## ٢.")[0]
+    summary = _render(state).split("## 2.")[0]
     assert "2020-01-01" in summary
-    assert "راجعها قبل ما تعتمد" in summary
+    assert "review before relying" in summary
 
 
 def test_a_month_old_snapshot_is_flagged_and_a_fortnight_is_not():
@@ -107,7 +107,7 @@ def test_a_source_with_no_date_says_nothing_instead_of_guessing():
     assert advisory_freshness("osv.dev", "2026-12-10T00:00:00+00:00") == ("", None)
     state = make_state()
     state.advisory_source = "osv.dev"
-    assert "بيانات الاستشارات بتاريخ" not in _render(state)
+    assert "advisory data dated" not in _render(state)
 
 
 # --------------------------------------------------------------------------- #
@@ -151,8 +151,8 @@ def test_a_skipped_decision_reaches_the_report_text(tmp_path):
     state.ai_errors = 1
     state.ai_error_reasons = ["explain: model error (TimeoutError)"]
     state.skipped_decisions = [SkippedDecision(kind="explain", item="fnd_x", reason="model error")]
-    head = _render(state).split("## ١.")[0]
-    assert "**1** نداء للموديل فشل" in head
+    head = _render(state).split("## 1.")[0]
+    assert "**1** model call(s) failed" in head
     assert "explain: model error" in head
 
 
@@ -181,5 +181,5 @@ def test_a_model_that_raises_shows_up_as_skipped_decisions_end_to_end(tmp_path):
     run_decisions(ctx, [DecisionKind.HOST_KIND], state=state)
     assert state.ai_errors >= 1
     assert state.ai_error_reasons and "TimeoutError" in state.ai_error_reasons[0]
-    head = _render(state).split("## ١.")[0]
-    assert "نداء للموديل فشل" in head
+    head = _render(state).split("## 1.")[0]
+    assert "model call(s) failed" in head

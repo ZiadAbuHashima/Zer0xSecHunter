@@ -253,9 +253,9 @@ def test_the_report_gives_leads_their_own_section_and_never_the_table():
     payload = build_payload(state)
     markdown = render_markdown(state, payload)
 
-    assert "### بنود محتاجة تأكيد — اقترحها الموديل" in markdown
+    assert "### Items needing confirmation - proposed by the model" in markdown
     assert "`CVE-2019-99999`" in markdown
-    assert "جاية من الموديل" in markdown
+    assert "come from the model" in markdown
     # the unverified id is not a match anywhere in the payload
     matches = [m["cve_id"] for h in payload["hosts"] for m in h["cves"]]
     assert "CVE-2019-99999" not in matches
@@ -264,7 +264,7 @@ def test_the_report_gives_leads_their_own_section_and_never_the_table():
     assert origins.get("CVE-2020-11022") == "model_verified"
     assert payload["totals"]["advisory_leads"] == 1
     # and the table column names the model as the source of that row
-    assert "موديل + متحقق" in markdown
+    assert "model + verified" in markdown
 
 
 def test_a_run_with_no_leads_says_nothing_about_leads():

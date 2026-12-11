@@ -109,7 +109,7 @@ def test_nine_hosts_only_two_alive(tmp_path):
         assert states[f"dead{i}.example.com"] is AssetState.WILDCARD_SUSPECT
     assert artifact.summary.startswith("2 alive")
     assert "7 wildcard_suspect" in artifact.summary
-    assert "of 9 checked" in artifact.summary
+    assert "of 9 hosts (9 HTTP-checked" in artifact.summary
 
 
 def test_distinct_404_is_http_error_and_silent_host_filtered(tmp_path):
@@ -254,12 +254,12 @@ def test_crawl_skips_dead_host_and_moves_on(tmp_path):
     assert "dead.example.com" not in called
     assert "gone.example.com" not in called
     assert "shop.example.com" in called  # moved on after the failure
-    # No builtin retry storm against the host katana just failed on:
-    # only the pre-crawl robots/sitemap/header fetches may touch it.
+    # Bounded builtin fallback may touch the proven-alive host's
+    # homepage only - no retry storm, no dead hosts.
     bad_fetches = [u for u in fetched if "bad.example.com" in u]
     assert all(u.rstrip("/").endswith(("bad.example.com", "robots.txt",
                                        "sitemap.xml"))
                or "web.archive.org" in u for u in bad_fetches), bad_fetches
-    assert any("bad.example.com" in n and "skipped" in n
+    assert any("bad.example.com" in n and "fallback" in n
                for n in artifact.notes)
     assert "excluded" in artifact.summary

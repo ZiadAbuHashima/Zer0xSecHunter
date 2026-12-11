@@ -60,7 +60,9 @@ _FORM_BODY_RE = re.compile(r"""<form\b[^>]*>(.*?)</form>""", re.I | re.S)
 _INPUT_NAME_RE = re.compile(r"""<(?:input|select|textarea)\b[^>]*?\bname\s*=\s*["'](?P<name>[^"']+)["']""", re.I)
 _ATTR_RE = re.compile(r"""(?P<name>action|method)\s*=\s*["'](?P<value>[^"']*)["']""", re.I)
 
-SPEC_PATHS = ("/openapi.json", "/swagger.json", "/v3/api-docs", "/api-docs", "/swagger/v1/swagger.json")
+SPEC_PATHS = ("/openapi.json", "/swagger.json", "/api/openapi.json", "/api/swagger.json",
+              "/v3/api-docs", "/api-docs", "/api/docs", "/swagger/v1/swagger.json",
+              "/.well-known/openapi.json")
 
 #: Response headers that mean "you are not authenticated", in order of certainty.
 _AUTH_CHALLENGE_HEADERS = ("www-authenticate", "x-auth-required", "x-amzn-errortype")

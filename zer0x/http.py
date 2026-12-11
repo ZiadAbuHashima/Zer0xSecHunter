@@ -182,6 +182,18 @@ class GovernedClient:
         self._charge(lambda: self.budget.take_api_probe())
         return self._get(url, purpose="api").as_tuple()
 
+    #: Third-party passive sources: querying them does not touch the
+    #: target. Only these hosts, only GET, still recorded + limited.
+    PASSIVE_HOSTS = frozenset({"crt.sh", "web.archive.org"})
+
+    def passive(self, url: str, *, max_bytes: int | None = None,
+                timeout_s: float | None = None) -> tuple[int, dict[str, str], str, str]:
+        host = self._host(url)
+        if host not in self.PASSIVE_HOSTS:
+            raise ScopeRefusal(url, "passive_host_not_allowlisted")
+        return self._get(url, purpose="passive", max_bytes=max_bytes,
+                         timeout_s=timeout_s, passive=True).as_tuple()
+
     def raw(self, url: str, *, purpose: str = "raw", max_bytes: int | None = None) -> Response:
         return self._get(url, purpose=purpose, max_bytes=max_bytes)
 
@@ -212,8 +224,14 @@ class GovernedClient:
             charge()
 
     def _get(self, url: str, *, purpose: str, max_bytes: int | None = None,
-             timeout_s: float | None = None) -> Response:
+             timeout_s: float | None = None, passive: bool = False) -> Response:
         decision = self.gate.check(url)
+        if passive and self._host(url) in self.PASSIVE_HOSTS:
+            # crt.sh / Wayback CDX: read-only third-party query about
+            # the apex, no request reaches the target. Scope gate
+            # still applies to everything else.
+            from .interfaces import ScopeDecision
+            decision = ScopeDecision(True, self._host(url), "passive_source")
         if not decision.allowed:
             raise ScopeRefusal(url, decision.reason)
         if urlsplit(url).scheme not in ("http", "https"):

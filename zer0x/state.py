@@ -860,7 +860,7 @@ class ScanProfile(_Model):
                                           # reads EVERY bundle (no cap) — see stages.JsAnalysisStage
     max_js_candidates_per_host: int = 60 # strings per host that the AI may adjudicate
     js_max_bytes: int = 2_000_000        # per file; bigger bundles get their head and tail only
-    max_spec_probes_per_host: int = 3    # /openapi.json, /swagger.json, /api-docs
+    max_spec_probes_per_host: int = 9    # /openapi.json, /swagger.json, /api-docs
     max_form_pages_per_host: int = 20    # pages fetched to look for API forms
     frugal: bool = False                 # bigger batches, no prose pass: fewer model calls per run
     ai_single_shot: bool = False         # defer every model decision to one end-of-run conversation

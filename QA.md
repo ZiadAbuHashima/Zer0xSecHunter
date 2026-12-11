@@ -672,3 +672,31 @@ updates: `test_crawl.py` trailing-slash collapse -> exact-only rule;
 `test_limiter.py` instant reset -> gradual x1.2 recovery. Full suite:
 719 passed (was 709). Untested on real Kali: delta pass against a
 real target, manifest versions from real binaries, naabu IP targets.
+
+## Major-fix round (live run_08102f0655c2) + E2E proof
+
+Root cause of katana exit -9: -9 is SIGKILL, not our output cap (125)
+or timeout (124) - the kernel OOM-killed katana on the large site
+(-jsl is documented memory-intensive; JSONL carried full response
+bodies we discard anyway), and `_rows_from_tool` then DISCARDED the
+partial rows it had already parsed. Fixes: katana `-ob -or`
+(omit body/raw, verified flags), partial rows always kept and
+recorded truncated with counts, zero-row failure falls back to the
+bounded builtin crawler on proven-alive hosts, JS harvest from
+homepages/collected pages and API discovery from page links/spec
+paths independent of katana. Report is now English (Arabic RTL
+broke terminal rendering); explain/liveness/fingerprint-count
+contradictions fixed; public page links are not unauthenticated
+findings; crt.sh/Wayback CDX allowed as passive third-party queries;
+waybackurls/gau missing warned once.
+
+E2E evidence (fixture extended: 232-URL sitemap, JS secrets/backend,
+OpenAPI with parameters, jQuery 3.4.1 CVE):
+`python -m zer0x self-test --out /tmp/zer0x-e2e` ->
+hosts 1, answering 1, endpoints 4, findings 12, secrets 8,
+cve_candidates 20, pages 236, js_assets 2, parameters 7 (4 site,
+3 API: page/q/status from spec), js_backend api_bases
+[https://fixture.invalid/api/v1], English report with API surface
+section. Katana-killed simulation in
+tests/test_major_fix_e2e.py: exit -9 with 3 partial rows -> all 3
+kept, truncated note recorded.
