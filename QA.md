@@ -763,3 +763,29 @@ Audit found real gaps, all fixed (tests/test_coverage_audit.py):
    in code: kind="probe").
 E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
 (was 246, +1 js_route), js_assets 4 - no regression.
+
+## v1.9.1 crawl throughput / double-crawl fix (live 16k-URL run)
+
+- Root cause of "(timeout cap)": `RecordingToolRunner` stripped
+  `timeout_s=None` kwargs, so `SubprocessToolRunner` re-applied its
+  300s default deadline. The audit removed the crawl timeout in the
+  stage, but the wrapper silently put it back. Fixed: `timeout_s=None`
+  is forwarded (no deadline). Regression test pins it.
+- Double crawl: truncation triggered a lighter katana re-crawl plus
+  builtin augment (16616 + 12099 rows on the same site). Now ONE
+  katana invocation per unique host content; a host with >=10 rows
+  is never re-crawled, partial rows kept/counted/saved. Builtin
+  augment only when katana found <10 rows.
+- Duplicate hosts: www vs apex with identical body hash (or redirect
+  into the other) detected before crawl - canonical host crawled
+  once, duplicate recorded in report (`duplicate_hosts`), distinct
+  results kept. After-crawl filter: duplicate-host JS bundles with
+  the same path merged/analysed once, secrets/endpoints counted once.
+- Throughput: katana `-rl 20 -c 10` (was `-rl 2 -c 1`: 946s+ and
+  unfinished). Memory bounded by `-mrs 4MiB` (~40MiB in flight),
+  no `-jsl`, output streamed to disk. Configurable:
+  `--crawl-rate` / `--crawl-concurrency`.
+- Ingest: rows prioritised API > JS > files > seeded/unique-section
+  pages before caps; full exact-deduped URL list saved to
+  `crawl-urls-<host>.txt` in the run folder; progress shown during
+  ingest and heartbeat shows host/rate/concurrency.

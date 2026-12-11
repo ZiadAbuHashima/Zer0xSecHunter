@@ -222,6 +222,7 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             for h in hosts if h.state not in ANSWERING_STATES
         ],
         "delta": dict(getattr(state, "delta", {}) or {}),
+        "duplicate_hosts": dict(getattr(state, "duplicate_hosts", {}) or {}),
         "adaptive_rate_events": list(
             getattr(state, "adaptive_rate_events", []) or []),
         "findings": [
@@ -542,6 +543,10 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         f"({totals['answering']} of {totals['hosts']} hosts checked and answering; "
         "the rest are listed with reasons under rejects, not deleted.)"
     )
+    if payload.get("duplicate_hosts"):
+        add("- Duplicate hosts (identical content, crawled/analysed once): "
+            + ", ".join(f"{d} = {c}" for d, c in
+                        sorted(payload["duplicate_hosts"].items())) + ".")
     delta = payload.get("delta") or {}
     if delta.get("candidates"):
         add(

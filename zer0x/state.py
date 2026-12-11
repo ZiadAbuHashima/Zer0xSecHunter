@@ -809,7 +809,14 @@ class Budgets(_Model):
     max_hosts_crawl: int = 200
     shallow_pages_per_host: int = 25     # every live host
     deep_pages_per_host: int = 150       # only hosts that showed a signal
-    rps_per_host: float = 2.0            # politeness per host; this is what stops bans
+    rps_per_host: float = 2.0            # politeness per host for governed fetches
+    crawl_rps_per_host: float = 20.0     # katana crawl rate: 2 rps made a
+    # 16k-URL site take hours. 20 rps with -c 10 and -mrs 4MiB bounds
+    # in-flight response RAM at ~40MiB, no -jsl, output streamed to
+    # disk - memory stays bounded without the OOM. Adaptive backoff
+    # still applies to governed fetches; operator can lower it with
+    # --crawl-rate for a fragile target.
+    crawl_concurrency: int = 10          # katana -c (parallel requests)
     global_rps: float = 50.0             # aggregate cap for the whole run
     global_concurrency: int = 50         # hosts in flight; matches httpx -threads 50
     max_wayback_urls_per_host: int = 100
@@ -978,6 +985,10 @@ class RunState(_Model):
     #: ingested + saved. A crash mid-crawl resumes after these instead
     #: of re-crawling completed hosts (reconFTW marker-file idea).
     crawl_completed_hosts: list[str] = Field(default_factory=list)
+    #: Duplicate-content hosts: {duplicate: canonical} - www vs apex
+    #: serving identical content. Crawled/analysed once under the
+    #: canonical host; both names recorded, distinct results kept.
+    duplicate_hosts: dict[str, str] = Field(default_factory=dict)
     #: Adaptive-rate events (429/503 backoff, gradual recovery), copied
     #: from the limiter at the end of the run for the report.
     adaptive_rate_events: list[dict] = Field(default_factory=list)

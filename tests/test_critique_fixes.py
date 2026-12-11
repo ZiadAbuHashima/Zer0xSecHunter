@@ -20,7 +20,7 @@ def test_katana_lean_no_jsluice_no_known_files_in_plan():
     host = Host(host="example.com", state=AssetState.ALIVE, state_reason="HTTP 200")
     plan = plan_run([host], ScanProfile(), Budgets())[0]
     assert "-kf" not in plan.args  # pre-crawl ingests robots/sitemap itself
-    assert plan.args[plan.args.index("-c") + 1] == "1"
+    assert plan.args[plan.args.index("-c") + 1] == "10"  # throughput: -c 1 took 946s+ on 16k URLs
 
 
 def test_minified_fragments_are_not_secret_candidates():

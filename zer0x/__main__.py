@@ -90,6 +90,11 @@ def _main(argv: list[str] | None = None) -> int:
                           "(chunked only if the merged prompt would not fit); "
                           "no model calls during the stages")
     run.add_argument("--max-hosts", type=int, default=200)
+    run.add_argument("--crawl-rate", type=int, default=20,
+                     help="katana crawl requests/second per host "
+                          "(default 20; lower it for a fragile target)")
+    run.add_argument("--crawl-concurrency", type=int, default=10,
+                     help="katana parallel requests (default 10)")
     run.add_argument("--yes", action="store_true", help="answer the human checkpoints in advance")
     run.add_argument("--frugal", action="store_true",
                      help="bigger model batches and no prose pass: fewer calls for the same evidence")
@@ -247,7 +252,8 @@ def _main(argv: list[str] | None = None) -> int:
         # before: Kiterunner settings could never reach a run. Load it when
         # it exists; without it Kiterunner stays off, as its default says.
         tool_config = None
-        budgets = Budgets()
+        budgets = Budgets(crawl_rps_per_host=float(args.crawl_rate),
+                          crawl_concurrency=args.crawl_concurrency)
         scan_config_path = Path(args.scan_config)
         if scan_config_path.is_file():
             from .config import ToolConfig

@@ -147,15 +147,17 @@ def plan_host(
 
     return CrawlPlan(
         host.host, MODE_HTTP, phase, page_cap,
-        tuple(katana_args(depth=3, rate=max(1, int(limits.rps_per_host)),
+        tuple(katana_args(depth=3, rate=max(1, int(limits.crawl_rps_per_host)),
                           field_scope=field_scope,
                           # Pre-crawl ingests robots/sitemap itself; katana
-                          # -kf re-crawling them fed the OOM. Concurrency 1:
-                          # parallel JS-heavy pages are RAM, not speed, on
-                          # a VM - coverage is unchanged, it just takes
-                          # the time the site needs (no time limit).
+                          # -kf re-crawling them fed the OOM. Concurrency
+                          # 10 at 20 rps: -c 1 -rl 2 took 946s+ on a
+                          # 16k-URL site. Memory is bounded by -mrs 4MiB
+                          # per response (~40MiB in flight), no -jsl,
+                          # output streamed to disk.
                           known_files=profile.known_files, js_crawl=profile.js_crawl,
-                          concurrency=1, extra_headers=extra_headers)),
+                          concurrency=max(1, int(limits.crawl_concurrency)),
+                          extra_headers=extra_headers)),
         f"{phase.value} crawl of an answering host",
     )
 

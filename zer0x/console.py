@@ -69,6 +69,7 @@ class Console:
         self._lock = threading.Lock()
         self._last_write = time.monotonic()
         self._progress_open = False  # an in-place \r line is on screen
+        self._heartbeat_detail = ""
 
     # -- primitives ------------------------------------------------------ #
 
@@ -164,6 +165,10 @@ class Console:
             f"{self.paint(f'[{stage}]', RED, BOLD)} failed after {seconds:.1f}s{suffix}"
         )
 
+    def set_heartbeat_detail(self, detail: str) -> None:
+        """What the heartbeat shows next to elapsed time (host, rate)."""
+        self._heartbeat_detail = detail
+
     @contextmanager
     def heartbeat(self, stage: str):
         """Prove the tool is alive while a stage runs silently (katana...).
@@ -186,7 +191,10 @@ class Console:
                 with self._lock:
                     self.stream.write(
                         "\r\033[K"
-                        + self.paint(f"[{stage}] working ... {elapsed:.0f}s", DIM)
+                        + self.paint(
+                            f"[{stage}] working ... {elapsed:.0f}s"
+                            + (f" - {self._heartbeat_detail}"
+                               if self._heartbeat_detail else ""), DIM)
                     )
                     self.stream.flush()
                     self._progress_open = True

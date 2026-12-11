@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .apidetect import (
     api_bases_from_urls,
@@ -263,19 +264,58 @@ class CrawlStage:
                              "proven alive - katana only runs on proven hosts")
         if not crawlable:
             notes.append("crawl input empty: no proven-alive host, katana not run")
+        # Duplicate-content hosts (www vs apex serving the identical
+        # site): crawling both is crawling the same site twice - the
+        # operator's main complaint. Same body hash (or a redirect
+        # into the other host) = same content: crawl the canonical
+        # host once, record the duplicate, keep its host record and
+        # any distinct seeded/pre-crawl results already collected.
+        duplicate_of: dict[str, str] = {}
+        by_hash: dict[str, str] = {}
+        for name in sorted(crawlable, key=lambda h: (h.count("."), len(h), h)):
+            host = state.hosts.get(name)
+            fp = host.http if host else None
+            if fp is None:
+                continue
+            target = ""
+            for hop in (fp.redirect_chain or []) + ([fp.url] if fp.url else []):
+                from urllib.parse import urlsplit as _sp
+                hop_host = (_sp(hop).hostname or "").lower()
+                if hop_host and hop_host != name and hop_host in crawlable:
+                    target = hop_host
+            if fp.status_code in (301, 302, 307, 308) and target:
+                duplicate_of[name] = target
+                continue
+            if fp.body_sha256:
+                if fp.body_sha256 in by_hash:
+                    duplicate_of[name] = by_hash[fp.body_sha256]
+                else:
+                    by_hash[fp.body_sha256] = name
+        state.duplicate_hosts.update(duplicate_of)
+        for dup, canon in duplicate_of.items():
+            notes.append(
+                f"{dup}: identical content to {canon} (same body hash/"
+                "redirect) - recorded as duplicate, not re-crawled; "
+                "distinct results kept")
+            console = getattr(ctx, "console", None)
+            if console is not None:
+                console.warn(f"[crawl] {dup} duplicates {canon} - "
+                             "crawling it once only")
         # Pre-crawl discovery only for crawlable hosts, in risk order:
         # robots/sitemap/Wayback/header fetches to dead hosts are the
         # same unvalidated-input bug one step earlier.
-        self._pre_crawl(ctx, [h for h in order if h in set(crawlable)], notes)
+        self._pre_crawl(ctx, [h for h in order if h in set(crawlable) and h not in duplicate_of], notes)
         # Human judgement, encoded: visit the pages a researcher would
         # open by name (admin/auth/settings/wallet...) so their JS
         # bundles - where auth/wallet/admin API endpoints live - are
         # harvested even when katana dies on the homepage crawl.
-        self._seed_known_pages(ctx, [h for h in order if h in set(crawlable)], notes)
+        self._seed_known_pages(ctx, [h for h in order if h in set(crawlable) and h not in duplicate_of], notes)
         for index, plan in enumerate(plans, 1):
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
                 continue
+            if plan.host in duplicate_of:
+                continue  # identical content already crawled once
             # Per-host crawl checkpoint (reconFTW marker idea): a host
             # whose crawl finished, was ingested and saved is not
             # re-crawled when the stage resumes after a crash. Its
@@ -300,31 +340,15 @@ class CrawlStage:
                                  "attempt (challenged host, run-wide cap applies)")
                 notes.append(f"{plan.host}: headless browser attempt "
                              "(1 per host, run-wide cap)")
+            # ONE katana invocation per unique host. A host that
+            # already produced rows is never re-crawled: the old
+            # lighter-retry + builtin-augment on truncation crawled
+            # the same 16k-URL site twice (16616 + 12099 rows).
+            # Truncated partial rows are kept, counted and saved;
+            # only a host with almost nothing (<10 rows) gets the
+            # bounded builtin augment to fill gaps.
             rows = self._rows_from_tool(ctx, plan, notes)
-            if plan.mode != "headless" and (
-                    rows is None or len(rows) < 10
-                    or any("truncated" in n or "exited -9" in n
-                           for n in notes if n.startswith(plan.host))):
-                # Fallback tier before giving up on katana: lighter
-                # settings (-d 2 -c 1 -p 1, no JS endpoint parsing),
-                # seeded from the known pages + sitemap chunk, so a
-                # large site is crawled in bounded pieces instead of
-                # one full-site expansion that OOMs. Never silently
-                # return 1 URL as "the crawl".
-                light = self._rows_from_tool(ctx, plan, notes, light=True)
-                if light:
-                    notes.append(
-                        f"{plan.host}: lighter katana retry (-d 2 -c 1 -p 1) "
-                        f"kept {len(light)} URL(s)")
-                    rows = list(rows or []) + light
-            if rows is not None and plan.mode != "headless" and (
-                    len(rows) < 10
-                    or any("truncated" in n or "exited -9" in n
-                           for n in notes if n.startswith(plan.host))):
-                # Katana died/truncated (or found almost nothing) on a
-                # proven-alive host: augment with the bounded builtin
-                # streaming crawler instead of accepting 1 URL as the
-                # crawl. Exact duplicates are removed at ingest.
+            if plan.mode != "headless" and rows is not None and len(rows) < 10:
                 extra = self._rows_builtin(ctx, plan, notes)
                 if extra:
                     notes.append(
@@ -754,6 +778,14 @@ class CrawlStage:
             argv = [binary, *args]
             for one_seed in seeds:
                 argv += ["-u", one_seed]
+            if console is not None:
+                _rl = args[args.index("-rl") + 1] if "-rl" in args else "?"
+                _c = args[args.index("-c") + 1] if "-c" in args else "?"
+                console.set_heartbeat_detail(
+                    f"katana {plan.host} at {_rl} rps, concurrency {_c}")
+                console.progress("crawl", 0, 1,
+                                 f"katana crawling {plan.host} "
+                                 f"({_rl} rps, concurrency {_c})")
             result = ctx.tools.run(
                 argv,
                 host=plan.host,
@@ -879,6 +911,48 @@ class CrawlStage:
                 collected_seen.add(url)
                 collected.append(url)
 
+        # Prioritise before caps: with 16k rows and a 150-page cap,
+        # first-come kept 150 near-identical listing pages and dropped
+        # the API/JS/seeded URLs that matter. API > JS > files >
+        # seeded/unique-section pages > the rest. Exact-duplicate
+        # rule unchanged; every URL is accounted and the full
+        # deduped list is saved to the run folder, so a cap limits
+        # analysis, never loses the URL.
+        rows = list(rows)
+        from collections import Counter as _Counter
+        _sections = _Counter(
+            (urlsplit((r.get("url") or "")).path.split("/")[1]
+             if len(urlsplit((r.get("url") or "")).path.split("/")) > 1 else "")
+            for r in rows)
+
+        def _priority(row):
+            url = (row.get("url") or "")
+            if looks_like_api(url):
+                rank = 0
+            elif is_js_url(url):
+                rank = 1
+            elif is_file_url(url):
+                rank = 2
+            elif row.get("source") in {"seeded", "sitemap", "robots"}:
+                rank = 3
+            else:
+                rank = 4
+            section = urlsplit(url).path.split("/")[1] if "/" in urlsplit(url).path[1:] else ""
+            return (rank, _sections.get(section, 0),
+                    int(row.get("depth", 0) or 0), url)
+
+        rows.sort(key=_priority)
+        _all_urls: list[str] = []
+        _all_seen: set[str] = set()
+        console = getattr(ctx, "console", None)
+        for _i, row in enumerate(rows, 1):
+            if console is not None and _i % 2000 == 0:
+                console.progress("crawl", _i, len(rows),
+                                 f"URLs ingested ({plan.host})")
+            _u = (row.get("url") or "").strip()
+            if _u and "://" in _u and _u not in _all_seen:
+                _all_seen.add(_u)
+                _all_urls.append(_u)
         for row in rows:
             total += 1
             url = (row.get("url") or "").strip()
@@ -970,6 +1044,16 @@ class CrawlStage:
                          "(names recorded for the delta pass)")
         if page_budget_hit:
             notes.append(f"{plan.host}: page budget reached, crawl truncated")
+        try:
+            _list_path = Path(ctx.workdir) / f"crawl-urls-{plan.host}.txt"
+            _list_path.parent.mkdir(parents=True, exist_ok=True)
+            _list_path.write_text("\n".join(_all_urls) + "\n", encoding="utf-8")
+            notes.append(
+                f"{plan.host}: {len(_all_urls)} exact-deduped crawl URL(s) "
+                f"saved to {_list_path.name} (caps limit analysis, "
+                "no URL is lost)")
+        except Exception:
+            pass
         if any(truncated.values()):
             notes.append(
                 f"{plan.host}: crawl truncated by resource caps: "
@@ -1042,7 +1126,22 @@ class JsAnalysisStage:
         # proven host are fetched. A stale/wrong asset row must not
         # send the stage to a dead or out-of-scope URL.
         skipped_assets = 0
+        # After-crawl duplicate filter (operator requirement): a
+        # duplicate host's bundle with the same path as the canonical
+        # host's is the same file - analysed once, counted once.
+        # A bundle path only on the duplicate host is distinct and kept.
+        _canon_paths = {
+            (a.host, urlsplit(u).path)
+            for u, a in state.js_assets.items()}
+        _dup_bundles = 0
         for url, asset in sorted(state.js_assets.items()):
+            _canon = state.duplicate_hosts.get(asset.host)
+            if _canon and (_canon, urlsplit(url).path) in _canon_paths:
+                _dup_bundles += 1
+                asset.fetched = True
+                asset.error = f"duplicate of {_canon} bundle, analysed once"
+                ctx.store.upsert_js_asset(asset)
+                continue
             if asset.fetched:
                 continue
             owner = state.hosts.get(asset.host)
@@ -1138,13 +1237,23 @@ class JsAnalysisStage:
                 state.js_candidates.extend(
                     find_candidates(body, host=asset.host, file=url, limit=room)
                 )
+        _seen_secrets = {(x.kind, x.value)
+                         for x in state.secrets}
         for secret in found_secrets:
+            _k = (secret.kind, secret.value)
+            if _k in _seen_secrets:
+                continue  # same secret via duplicate host: counted once
+            _seen_secrets.add(_k)
             ctx.store.add_secret(secret)
             state.secrets.append(secret)
         merged = merge(endpoints)
         for endpoint in merged:
             state.endpoints[endpoint.key] = endpoint
             ctx.store.upsert_endpoint(endpoint)
+        if _dup_bundles:
+            notes.append(
+                f"js duplicate filter: {_dup_bundles} bundle(s) on "
+                "duplicate hosts merged with canonical host, analysed once")
         if skipped_assets:
             notes.append(f"js input validation: {skipped_assets} bundle(s) "
                          "skipped (host not proven alive or out of scope)")

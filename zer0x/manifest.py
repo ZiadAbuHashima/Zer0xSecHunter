@@ -146,10 +146,14 @@ class RecordingToolRunner:
             params = inspect.signature(self.inner.run).parameters
             if not any(p.kind is inspect.Parameter.VAR_KEYWORD
                        for p in params.values()):
+                # timeout_s=None is meaningful ("no deadline", crawl):
+                # stripping it re-applied the runner's 300s default and
+                # clock-truncated a 16k-URL crawl at 300s. Forward it.
                 kwargs = {k: v for k, v in kwargs.items()
-                          if k in params and v is not None}
+                          if k in params and (v is not None or k == "timeout_s")}
         except (TypeError, ValueError):
-            kwargs = {k: v for k, v in kwargs.items() if v is not None}
+            kwargs = {k: v for k, v in kwargs.items()
+                      if v is not None or k == "timeout_s"}
         result = self.inner.run(list(argv), **kwargs)
         from .toolpaths import logical_name
 
