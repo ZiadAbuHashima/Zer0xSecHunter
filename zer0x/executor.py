@@ -90,7 +90,7 @@ class Executor:
     #: because a remedy answers a failure while the tool is still running.
     single_shot: bool = False
 
-    def run(self, argv: list[str], *, host: str, timeout_s: float = 120.0) -> ToolResult:
+    def run(self, argv: list[str], *, host: str, timeout_s: float | None = 120.0) -> ToolResult:
         current = list(argv)
         result: ToolResult | None = None
         for attempt in range(self.max_retries + 1):

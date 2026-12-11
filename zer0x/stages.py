@@ -20,6 +20,7 @@ from .apidetect import (
     api_bases_from_urls,
     classify_probe,
     extract_form_params,
+    extract_js_routes,
     from_html,
     from_js,
     from_observation,
@@ -56,7 +57,9 @@ from .state import (
     PipelineStage,
 )
 
-CRAWL_TIMEOUT_S = 300.0  # per host; was 900s, one hung katana stalled the stage
+CRAWL_TIMEOUT_S = None  # no crawl time limit (user rule): a slow -c 1 crawl
+# takes the time the site needs; per-request -timeout 10 and the output
+# byte cap bound a hung/flooding tool without losing coverage to a clock.
 
 #: Katana RESOURCE bounds - deliberately not a crawl time limit. The
 #: operator rejected time limits: a site with many links legitimately
@@ -418,7 +421,7 @@ class CrawlStage:
             for path, source in (("/robots.txt", "robots"), ("/sitemap.xml", "sitemap")):
                 try:
                     status, _h, _c, body = _fetch(
-                        ctx.fetcher, f"{base}{path}", kind="page", max_bytes=200_000
+                        ctx.fetcher, f"{base}{path}", kind="page", max_bytes=2_000_000
                     )
                 except BudgetExhausted:
                     raise
@@ -447,11 +450,11 @@ class CrawlStage:
             for url in wayback:
                 discovered.append((url, "wayback"))
             if discovered:
-                if len(discovered) > 500:
+                if len(discovered) > 5000:
                     notes.append(
-                        f"{host_name}: pre-crawl discovery truncated at 500 URLs "
+                        f"{host_name}: pre-crawl discovery truncated at 5000 URLs "
                         f"(cap); {len(discovered)} were found")
-                    discovered = discovered[:500]
+                    discovered = discovered[:5000]
                 urls = dedup_urls(
                     [url for url, _s in discovered],
                     existing=set(state.pages),
@@ -583,20 +586,29 @@ class CrawlStage:
                     f"(admin/auth/settings/wallet/...), {found} answered, "
                     f"{bundles} new JS bundle(s) harvested")
 
-    def _fetch_sitemap(self, ctx: StageContext, url: str) -> list[tuple[str, str]]:
+    def _fetch_sitemap(self, ctx: StageContext, url: str, _depth: int = 0) -> list[tuple[str, str]]:
         """Fetch one sitemap URL (from a robots.txt Sitemap line) and parse it."""
         from urllib.parse import urljoin as _urljoin
 
         from .discovery import parse_sitemap
 
         try:
-            status, _h, _c, body = _fetch(ctx.fetcher, url, kind="page", max_bytes=200_000)
+            status, _h, _c, body = _fetch(ctx.fetcher, url, kind="page", max_bytes=2_000_000)
         except Exception:
             return []
         if status >= 400 or not body:
             return []
         base = url.rsplit("/", 1)[0] + "/"
-        return [(_urljoin(base, u), "sitemap") for u in parse_sitemap(body)]
+        out: list[tuple[str, str]] = []
+        for u in parse_sitemap(body):
+            absolute = _urljoin(base, u)
+            if _depth < 2 and absolute.lower().split("?")[0].endswith(".xml") and absolute != url:
+                # Sitemap index: katana -kf followed these; pre-crawl
+                # must too, or whole sections vanish with -kf off.
+                out.extend(self._fetch_sitemap(ctx, absolute, _depth + 1))
+            else:
+                out.append((absolute, "sitemap"))
+        return out
 
     def _wayback_urls(self, ctx: StageContext, host: str, notes: list[str]) -> list[str]:
         """Historical URLs for one host, capped by the wayback budget."""
@@ -1065,6 +1077,26 @@ class JsAnalysisStage:
                 continue
             found_secrets.extend(scan_bundle(body, url=url, host=asset.host))
             endpoints.extend(from_js(body, host=asset.host, file=url))
+            if len(body.encode("utf-8", errors="replace")) >= state.profile.js_max_bytes:
+                notes.append(f"{url}: bundle reached the {state.profile.js_max_bytes}-byte "
+                             "read cap - tail may be truncated, recorded not silent")
+            # Page routes that exist only inside JS (what -jsl/jsluice
+            # surfaced for katana): record them as pages so dropping
+            # -jsl for memory does not lose JS-only sections.
+            owner_host = state.hosts.get(asset.host)
+            scheme = "https"
+            if owner_host is not None and owner_host.http and owner_host.http.url:
+                scheme = owner_host.http.url.split("://", 1)[0]
+            for route in extract_js_routes(body):
+                route_url = f"{scheme}://{asset.host}{route}"
+                if route_url in state.pages:
+                    continue
+                if ctx.gate is not None and not ctx.gate.check(route_url).allowed:
+                    continue
+                state.pages[route_url] = page_record(
+                    route_url, host=asset.host, phase=CrawlPhase.SHALLOW,
+                    source="js_route", discovered_from=url)
+                ctx.store.upsert_page(state.pages[route_url])
 
             # Backend surface + replayable weaknesses: deterministic, every file.
             backend = extract_backend_info(body)

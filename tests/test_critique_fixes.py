@@ -16,7 +16,7 @@ def test_katana_lean_no_jsluice_no_known_files_in_plan():
     args = katana_args()
     assert "-jsl" not in args  # jsluice: documented memory intensive
     assert "-jc" in args
-    assert args[args.index("-mrs") + 1] == "1048576"
+    assert args[args.index("-mrs") + 1] == "4194304"  # coverage audit: 1MiB truncated large bundles
     host = Host(host="example.com", state=AssetState.ALIVE, state_reason="HTTP 200")
     plan = plan_run([host], ScanProfile(), Budgets())[0]
     assert "-kf" not in plan.args  # pre-crawl ingests robots/sitemap itself

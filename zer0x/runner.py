@@ -98,7 +98,7 @@ class SubprocessToolRunner:
         argv: list[str] | tuple[str, ...],
         *,
         host: str | None = None,
-        timeout_s: float = 0.0,
+        timeout_s: float | None = 0.0,
         group: str | None = None,
         max_output_bytes: int | None = None,
     ) -> ToolResult:
@@ -117,7 +117,7 @@ class SubprocessToolRunner:
         cap = max_output_bytes or self.max_output_bytes
         out_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.out"
         err_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.err"
-        deadline = started + (timeout_s or self.default_timeout_s)
+        deadline = None if timeout_s is None else started + (timeout_s or self.default_timeout_s)
         if self.concurrency is not None:
             with self.concurrency.slot():
                 return self._run_capped(argv, out_path, err_path, cap, deadline, started)
@@ -141,7 +141,7 @@ class SubprocessToolRunner:
                         outcome = "output_cap"
                         self._kill_group(proc)
                         break
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         outcome = "timeout"
                         self._kill_group(proc)
                         break

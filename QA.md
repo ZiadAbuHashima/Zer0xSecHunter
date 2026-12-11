@@ -737,3 +737,29 @@ seeded 33 known pages / 9 answered / 1 new bundle, builtin crawl
 completed (katana absent here). Full suite: 733 passed.
 Untested: real katana on Kali against the large site (lighter tier +
 no-jsl is the OOM fix; needs his retest), authenticated crawl live.
+
+## Coverage audit of v1.9 lean katana (2026-12-11)
+User concern: lean settings must not weaken crawl or ignore things.
+Audit found real gaps, all fixed (tests/test_coverage_audit.py):
+1. -jsl off: -jc + own JS analysis covered API endpoints, but page
+   routes existing only inside JS (router.push/href strings, what
+   jsluice surfaced) were dropped. Now extract_js_routes records
+   them as pages (source="js_route"), scope-checked.
+2. -kf off: pre-crawl ingested robots/sitemap, but sitemap fetch
+   capped 200KB, pre-crawl list capped 500 URLs, and sitemap
+   indexes were not followed - whole sections could vanish.
+   Now 2MB fetch, 5000 cap (accounted), index recursion depth 2.
+3. -mrs 1MiB truncated large pages/bundles in katana; raised to
+   4MiB (concurrency 1 = one response in RAM). Own bundle fetch
+   cap 2MB lost bundle tails; raised to 8MB, truncation noted.
+4. Fallback -d 2 only on kill/truncate/<10 rows; normal crawl
+   stays depth 3 (tested). Fallback seeds from seeded+sitemap,
+   then builtin augment - sections preserved.
+5. -c 1 -p 1: slower only, BUT the 300s executor timeout would
+   clock-truncate a slow crawl - a time limit. Removed for crawl
+   (timeout_s=None = no deadline); per-request -timeout 10 and
+   output byte cap still bound a hung/flooding tool.
+6. Seeded pages use probe budget, not crawl page cap (verified
+   in code: kind="probe").
+E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
+(was 246, +1 js_route), js_assets 4 - no regression.

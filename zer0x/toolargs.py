@@ -90,7 +90,8 @@ def katana_args(
     Next.js site even with bodies omitted. Our own JS stage reads every
     bundle streaming/bounded and extracts endpoints/secrets/backend, so
     coverage does not depend on jsluice. `-mrs` caps each response read
-    at 1MiB (verified katana flag) and `-retry 0` stops re-fetching.
+    at 4MiB (concurrency 1, so one response in RAM; 1MiB truncated
+    large pages/bundles before JS parsing saw their tail) (verified katana flag) and `-retry 0` stops re-fetching.
     Known-files (`-kf`) is off in the pipeline plan: pre-crawl already
     ingests robots/sitemap, and katana re-crawling a 232-URL sitemap at
     depth 3 was part of the memory blow-up.
@@ -115,7 +116,7 @@ def katana_args(
         # and full bodies made output (and katana RAM, with -jsl) explode
         # on a large site until the kernel OOM-killed katana (exit -9).
         "-ob", "-or",
-        "-mrs", "1048576",
+        "-mrs", "4194304",
         "-retry", "0",
         "-xhr-extraction",
         "-jc",
@@ -153,7 +154,7 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
         "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
         "-ob", "-or",
-        "-mrs", "1048576",
+        "-mrs", "4194304",
         "-retry", "0",
         "-jc",
     ]

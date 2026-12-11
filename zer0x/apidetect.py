@@ -583,3 +583,32 @@ def spec_probe_urls(base_url: str, *, limit: int = 3) -> list[str]:
     """Where an OpenAPI document usually sits. A handful of GETs, then stop."""
     root = base_url.rstrip("/")
     return [root + path for path in SPEC_PATHS[: max(0, limit)]]
+
+
+_JS_ROUTE_RE = re.compile(
+    r"""["'`](/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]+(?:\?[^"'`\s]*)?)["'`]"""
+)
+_ROUTE_SKIP = ("/api/", "/_next/", "/static/", "/assets/")
+
+
+def extract_js_routes(text: str) -> list[str]:
+    """Page routes that exist ONLY inside JS (router.push, href strings,
+    route tables) - what jsluice (-jsl) used to surface for katana.
+
+    Without -jsl, katana -jc parses API endpoints but page routes in
+    bundles would be lost unless we extract them ourselves. API paths
+    and static assets are excluded (handled elsewhere); exact
+    duplicates only are dropped, order preserved."""
+    routes: list[str] = []
+    seen: set[str] = set()
+    for match in _JS_ROUTE_RE.finditer(text or ""):
+        path = match.group(1)
+        if path in seen or len(path) < 2:
+            continue
+        if path.startswith(_ROUTE_SKIP) or _is_static(path):
+            continue
+        if "${" in path or path.endswith((".json", ".xml", ".txt")):
+            continue
+        seen.add(path)
+        routes.append(path)
+    return routes
