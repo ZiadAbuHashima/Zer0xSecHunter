@@ -165,11 +165,33 @@ def _main(argv: list[str] | None = None) -> int:
     journal.add_argument("--limit", type=int, default=100, help="newest records to show (1 to 1000)")
     journal.add_argument("--json", action="store_true", help="write a structured report to stdout")
 
+    update = sub.add_parser(
+        "update",
+        help="update this copy in place from GitHub (config/run files kept)")
+    update.add_argument("--check", action="store_true",
+                        help="only report whether an update is available")
+    update.add_argument("--rollback", action="store_true",
+                        help="go back to the commit before the last update")
+    update.add_argument("--force", action="store_true",
+                        help="back up local changes under .zer0x/ and proceed")
+    update.add_argument("--self-test", action="store_true",
+                        help="run the full self-test after updating")
+
     init = sub.add_parser("config-init", help="write a config template to fill in")
     init.add_argument("-o", "--out", default="config.json")
     init.add_argument("--api-out", default="config.yaml", help="path for the api key template")
 
     args = parser.parse_args(argv)
+
+    if args.command == "update":
+        from .updater import UpdateError, update as run_update
+
+        try:
+            return run_update(check_only=args.check, rollback=args.rollback,
+                              force=args.force, self_test=args.self_test)
+        except UpdateError as exc:
+            print(f"zer0x update: {exc}", file=sys.stderr)
+            return 1
 
     if args.command == "self-test":
         from .selftest import run_self_test

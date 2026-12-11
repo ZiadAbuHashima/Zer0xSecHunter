@@ -789,3 +789,25 @@ E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
   pages before caps; full exact-deduped URL list saved to
   `crawl-urls-<host>.txt` in the run folder; progress shown during
   ingest and heartbeat shows host/rate/concurrency.
+
+## Self-update (zer0x update / update.py)
+
+- ZIP folder (no .git) converts in place: git init + origin + fetch +
+  reset to origin/main. Untracked/ignored files (config.yaml,
+  config.json, zer0x-run/, run.db, ai-cache.json, local notes) are
+  never touched; colliding differing files are backed up to
+  .zer0x/backup-<ts>/ first.
+- Later updates fast-forward only; modified tracked files stop the
+  update and are listed, --force backs them up then proceeds.
+  --rollback resets to the head recorded in .zer0x/last-update.json.
+  --check fetches and reports behind-count + commit list, changes
+  nothing (a check in a ZIP folder removes the .git it created).
+- Auth is git's (credential helper / SSH / gh auth login); the tool
+  never asks for or stores a token. Fetch failure = one line saying
+  to log in once. No update check on normal runs (no phone-home,
+  no network delay) - checking is explicit.
+- After update: fresh-interpreter import + version check, optional
+  --self-test. Version before -> after and incoming commits shown.
+- tests/test_updater.py (5): ZIP conversion preserves config/runs/
+  notes, check-behind, modified detection + force backup, rollback,
+  version reporting - local bare-repo fixture, no network.
