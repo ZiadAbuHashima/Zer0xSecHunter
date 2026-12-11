@@ -387,6 +387,28 @@ class WildcardStage:
                 host.ips = row.get("a", [])
                 host.cnames = row.get("cname", [])
             state.tool_paths[PipelineStage.WILDCARD.value] = ToolPath.EXTERNAL.value
+            # dnsx JSON has no reliable "wildcard" field (the parser's
+            # flag is almost always absent), so trusting it left
+            # wildcard_ips empty whenever dnsx ran: every name that
+            # resolved only via the wildcard was marked RESOLVED, then
+            # liveness got a generic answer and called it ALIVE. The
+            # random-label baseline is the evidence; always compute it.
+            if not state.scope.fixture_mode:
+                wildcard_ips |= wildcard_baseline(
+                    apex, probes=state.profile.wildcard_threshold)
+            if not _timed_out(dnsx_result):
+                # Names dnsx omitted may be NXDOMAIN *or* wildcard-
+                # filtered by -auto-wildcard. Resolve them builtin so
+                # the two are told apart instead of both reading as
+                # NXDOMAIN (or, with no baseline, as resolved).
+                absent = [name for name in sorted(state.hosts)
+                          if name not in dnsx_rows]
+                if absent and not state.scope.fixture_mode:
+                    notes.append(
+                        f"{len(absent)} names absent from dnsx output "
+                        "resolved via builtin getaddrinfo (NXDOMAIN vs "
+                        "wildcard-filtered check)")
+                    _resolve_parallel(absent)
             if _timed_out(dnsx_result):
                 # Partial output kept; names dnsx never reached are
                 # resolved by the builtin path instead of being read
@@ -657,6 +679,8 @@ class LivenessStage:
                 if error:
                     unchecked.add(host.host)
 
+        baseline = self._http_wildcard_baseline(ctx, targets, notes)
+
         for host in targets:
             fingerprint = fingerprints.get(host.host)
             source_path = ToolPath.EXTERNAL
@@ -681,7 +705,43 @@ class LivenessStage:
                         ),
                     )
                 continue
+            if (baseline is not None and host.host != state.scope.apex_host
+                    and self._matches_baseline(fingerprint, baseline)):
+                # Same answer a name that cannot exist gets: a wildcard
+                # / default-vhost response, not this host serving. It is
+                # recorded (never dropped) as wildcard_suspect and kept
+                # out of portscan/crawl, which only take proven hosts.
+                host.http = fingerprint
+                host.probe_path = source_path
+                host.wildcard = True
+                ctx.store.upsert_host(host)
+                reason = (f"HTTP {fingerprint.status_code} identical to the "
+                          "wildcard/default-vhost baseline (random label)")
+                if host.state is AssetState.WILDCARD_SUSPECT:
+                    host.state_reason = reason
+                    ctx.store.upsert_host(host)
+                else:
+                    try:
+                        host = ctx.set_state(
+                            host.host, AssetState.WILDCARD_SUSPECT,
+                            reason=reason, evidence=fingerprint.url)
+                    except Exception as exc:
+                        ctx.store.append_event(
+                            "transition_refused", host=host.host, reason=str(exc))
+                notes.append(
+                    f"{host.host}: wildcard/default-vhost answer "
+                    f"(HTTP {fingerprint.status_code}, same as random "
+                    "label) - not alive, excluded from portscan/crawl")
+                continue
             self._apply(ctx, host, fingerprint, source_path)
+
+        # set_state replaces host objects; read current state, not stale refs
+        summary = self._liveness_summary(
+            [state.hosts[h.host] for h in targets], unchecked)
+        notes.append(f"liveness result: {summary}")
+        console = console_of(ctx)
+        if console is not None:
+            console.line(f"[liveness] {summary}")
 
         # The widened AI surface starts here: host kind and crawl depth are
         # judgement calls, and both are cheap compared with a wrong crawl.
@@ -699,9 +759,69 @@ class LivenessStage:
             from .actions import DecisionKind
 
             run_decisions(ctx, [DecisionKind.HOST_KIND, DecisionKind.DEEP_CRAWL])
-        return Artifact.of(ArtifactKind.HOSTS, PipelineStage.LIVENESS, list(state.hosts.values()), notes)
+        return Artifact.of(ArtifactKind.HOSTS, PipelineStage.LIVENESS,
+                           list(state.hosts.values()), notes, summary=summary)
 
     # -- helpers -------------------------------------------------------- #
+
+    @staticmethod
+    def _liveness_summary(targets, unchecked) -> str:
+        counts: dict[str, int] = {}
+        for host in targets:
+            key = "unchecked" if host.host in unchecked else host.state.value
+            counts[key] = counts.get(key, 0) + 1
+        order = ("alive", "http_error", "challenged", "filtered",
+                 "wildcard_suspect", "resolved", "unchecked")
+        parts = [f"{counts[k]} {k}" for k in order if counts.get(k)]
+        parts += [f"{v} {k}" for k, v in sorted(counts.items()) if k not in order]
+        return (", ".join(parts) + f" of {len(targets)} checked "
+                "(alive = distinct HTTP 2xx/3xx answer)")
+
+    @staticmethod
+    def _matches_baseline(fingerprint, baseline) -> bool:
+        if fingerprint.status_code != baseline.status_code:
+            return False
+        if (fingerprint.body_sha256 and baseline.body_sha256
+                and fingerprint.body_sha256 == baseline.body_sha256):
+            return True
+        # httpx and builtin hashes can differ on truncated/dynamic
+        # bodies; identical status + title + server is the same
+        # generic page. An empty title proves nothing.
+        return bool(
+            fingerprint.title and fingerprint.title == baseline.title
+            and (fingerprint.server or "") == (baseline.server or ""))
+
+    def _http_wildcard_baseline(self, ctx, targets, notes):
+        """What does a name that cannot exist answer over HTTP?
+
+        DNS wildcard filtering alone misses shared-hosting/CDN default
+        vhosts: every dead name resolves (or CNAMEs) to the same edge,
+        which returns one generic page for any Host. Without this
+        baseline those names look ALIVE. One random-label probe; if it
+        does not answer, there is no HTTP wildcard and nothing changes.
+        """
+        state = ctx.state
+        if (state.scope.fixture_mode or state.scope.scope_only
+                or ctx.fetcher is None or len(targets) < 2):
+            return None
+        import uuid
+
+        label = f"zer0x-{uuid.uuid4().hex[:12]}"
+        name = f"{label}.{state.scope.apex_host}"
+        for scheme in ("https", "http"):
+            url = f"{scheme}://{name}"
+            try:
+                status, headers, content_type, body = _probe(ctx, url)
+            except Exception:
+                continue
+            if not status:
+                continue
+            notes.append(
+                f"http wildcard baseline: random label answered "
+                f"HTTP {status} - hosts with an identical answer are "
+                "wildcard/default-vhost, not alive")
+            return fingerprint_from_response(url, status, headers, content_type, body)
+        return None
 
     def _builtin_probe(self, ctx: StageContext, host: Host, notes: list[str]) -> HttpFingerprint | None:
         """https then http at the short probe timeout, with one accuracy
@@ -767,7 +887,10 @@ class LivenessStage:
             host.challenge = challenge
             target = AssetState.CHALLENGED
             reason = f"{challenge.provider.value} {challenge.page_type or 'challenge'}"
-        elif fingerprint.status_code >= 500:
+        elif fingerprint.status_code >= 400:
+            # 4xx/5xx: the server answered, but this host is not a
+            # working site. Calling a generic 404/403 ALIVE is how
+            # 7 dead names read as "9 working" and got fed to crawl.
             target = AssetState.HTTP_ERROR
         elif fingerprint.status_code == 0:
             target = AssetState.FILTERED
@@ -817,8 +940,17 @@ class PortScanStage:
             h for h in state.hosts.values()
             if h.state in (AssetState.ALIVE, AssetState.HTTP_ERROR, AssetState.CHALLENGED)
         ]
+        excluded = [h for h in state.hosts.values() if h not in hosts]
+        if excluded:
+            notes.append(
+                f"portscan input validation: {len(hosts)} proven-answering "
+                f"hosts scanned; {len(excluded)} excluded "
+                f"({', '.join(sorted({h.state.value for h in excluded}))})")
         if not hosts:
-            return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, [], ["no answering host to scan"])
+            return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, [],
+                               notes + ["no answering host to scan: portscan "
+                                        "input empty, nothing scanned"],
+                               summary="0 hosts scanned (no proven-answering host)")
 
         used = False
         builtin_recheck = False

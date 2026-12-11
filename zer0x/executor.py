@@ -41,8 +41,12 @@ KNOWN_ERRORS: tuple[KnownError, ...] = (
                AiAction.REDUCE_RATE, "rate limited: halve the rate and retry"),
     KnownError("tls_handshake", re.compile(r"tls handshake|certificate verify|x509", re.I),
                AiAction.RETRY_SAME, "TLS handshake failed: one clean retry"),
+    # NOTE: no retry_headless remedy here. A browser attempt is
+    # planned by the crawl stage under its per-host/run-wide cap;
+    # an executor retry adding -headless would bypass that cap and
+    # launch browsers on dead/challenged hosts until the VM froze.
     KnownError("challenge_page", re.compile(r"captcha|challenge|cf-ray|just a moment", re.I),
-               AiAction.RETRY_HEADLESS, "interstitial: one browser attempt"),
+               AiAction.SKIP_HOST, "interstitial: skip host, headless only via crawl plan"),
     KnownError("binary_missing", re.compile(r"not found|no such file or directory|command not found", re.I),
                AiAction.STOP_TOOL, "the binary is not installed: stop this tool"),
     # A tool that just ate its whole timeout must not be retried at the
@@ -158,6 +162,9 @@ class Executor:
             return AiAction.STOP_TOOL, f"AI answer {answer!r} is not a known action"
         if not is_allowed(DecisionKind.TOOL_REMEDY, action):
             return AiAction.STOP_TOOL, f"AI answer {action.value} is not allowed for tool_remedy"
+        if action is AiAction.RETRY_HEADLESS:
+            return AiAction.STOP_TOOL, ("retry_headless refused: browsers only "
+                                        "via the capped crawl plan")
         return action, "AI remedy for an unknown error"
 
     def _apply(self, remedy: AiAction, argv: list[str]) -> list[str]:
@@ -170,8 +177,10 @@ class Executor:
                 return args + ["-Pn"]
             return args
         if remedy is AiAction.RETRY_HEADLESS:
-            if tool == "katana" and "-headless" not in args:
-                return args + ["-headless"]
+            # Refused: headless is crawl-plan-only (capped, sequential,
+            # warned). Returning argv unchanged would retry the same
+            # failure; the caller treats an unchanged retry as stop
+            # via max_retries, and no browser is launched here.
             return args
         if remedy is AiAction.REDUCE_RATE:
             for i, value in enumerate(args):

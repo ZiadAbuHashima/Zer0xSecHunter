@@ -101,6 +101,11 @@ def katana_args(
         "-silent", "-jsonl",
         "-d", str(depth), "-fs", field_scope,
         "-rl", str(rate), "-c", str(concurrency), "-p", "1",
+        # Per-request timeout (katana's own -timeout, as used in qa/):
+        # a dead/hanging URL fails in 10s instead of stalling the
+        # crawl. This is not a crawl time limit - the crawl still
+        # takes as long as the site needs.
+        "-timeout", "10",
         "-xhr-extraction",
         "-jsl", "-jc",
     ]
@@ -134,7 +139,7 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
     args = [
         "-silent", "-jsonl",
         "-headless", "-d", "2",
-        "-rl", str(rate), "-c", "1", "-p", "1",
+        "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
         "-jsl", "-jc",
     ]

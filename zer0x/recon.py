@@ -18,6 +18,7 @@ never blurs "httpx said 200" with "the built-in probe said 200".
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -140,6 +141,18 @@ def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
     """httpx -json: the whole fingerprint from one request."""
     out: dict[str, HttpFingerprint] = {}
     for row in _jsonl(path):
+        # A failed row is not evidence a host answered. httpx emits
+        # failed/error rows (and status_code 0) for names that resolve
+        # but never serve HTTP; turning one into a fingerprint made
+        # liveness count it, and the builtin recheck never ran because
+        # the host looked "answered for". Skip it: the caller rechecks
+        # every host httpx did not answer for.
+        try:
+            status_code = int(row.get("status_code") or 0)
+        except (TypeError, ValueError):
+            status_code = 0
+        if row.get("failed") or row.get("error") or status_code <= 0:
+            continue
         url = str(row.get("url") or row.get("input") or "")
         host = str(row.get("host") or "").strip().lower()
         if not host:
@@ -152,14 +165,16 @@ def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
         body_hash = str(row.get("body_sha256") or hashes.get("body_sha256") or hashes.get("body_md5") or "")
         fingerprint = HttpFingerprint(
             url=url,
-            status_code=int(row.get("status_code") or 0),
+            status_code=status_code,
             title=str(row.get("title") or "")[:200],
             server=str(row.get("webserver") or row.get("server") or "")[:120],
             tech=[str(t)[:40] for t in tech][:20],
             content_type=str(row.get("content_type") or "")[:80],
             body_sha256=body_hash[:64],
             favicon_mmh3=str(row.get("favicon") or "")[:32],
-            cdn=str(row.get("cdn_name") or row.get("cdn") or "")[:40],
+            # httpx -cdn emits cdn:true plus cdn_name; a bare boolean
+            # must still read as "behind a CDN" for challenge detection.
+            cdn=str(row.get("cdn_name") or ("cdn" if row.get("cdn") else ""))[:40],
         )
         # The state keys hosts as `host:port`, so the fingerprint has to answer to
         # that key. httpx reports `input` as the target it was given and `host` as
@@ -443,6 +458,9 @@ def fingerprint_from_response(
         server=lowered.get("server", "")[:120],
         tech=tech_from(lowered, body),
         content_type=content_type,
+        # Body hash so the builtin path can do the same wildcard /
+        # default-vhost comparison httpx fingerprints allow.
+        body_sha256=hashlib.sha256((body or "").encode("utf-8", "replace")).hexdigest(),
         cdn=lowered.get("cf-ray", "") and "cloudflare" or "",
     )
 

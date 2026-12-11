@@ -531,3 +531,72 @@ run zer0x doctor`)، وسطر نتيجة المرحلة بيقول `INCOMPLETE: 
 مع semver. httpx مستثنى عمدًا: Python httpx بيذكر اسمه وإصداره
 برضه، ولازم يفضل مرفوض (متجرب). ثنائي غلط عشوائي تحت اسم
 subfinder بيترفض برضه (متجرب).
+
+## Liveness false positives (9 "working", 2 real) + crawl on dead host
+
+Live evidence: enumerate found 9 subdomains, liveness called all 9
+working (operator verified only 2 really serve), crawl worked on
+the two live sites and froze Kali on the next, dead one. Root
+causes, each verified in code:
+
+1. **Wildcard baseline skipped when dnsx ran.** Real dnsx JSON has
+   no reliable `wildcard` field, so `wildcard_ips` stayed empty on
+   the dnsx path: names resolving only via the wildcard were marked
+   RESOLVED. Fix: the random-label DNS baseline always runs, and
+   names dnsx omits (NXDOMAIN vs `-auto-wildcard`-filtered) are
+   resolved builtin to tell the two apart.
+2. **No HTTP wildcard/default-vhost baseline.** Shared-hosting/CDN
+   edges answer one generic page for any Host, so dead names got a
+   real HTTP response and read ALIVE. Fix: one random-label HTTP
+   probe; a host whose answer is identical (status + body hash, or
+   status + title + server) is `wildcard_suspect`, recorded, and
+   excluded from portscan/crawl. Apex is exempt.
+3. **4xx counted ALIVE.** `_apply` only demoted >=500, contradicting
+   its own docstring (http_error = 4xx/5xx). A generic 404/403 was
+   "working". Fix: >=400 is `http_error` (CDN 403/429/503 is
+   `challenged` first). ALIVE now means a distinct 2xx/3xx answer.
+4. **httpx failed rows became fingerprints.** `failed`/`error`/
+   status-0 rows were parsed, so the host looked answered-for and
+   the builtin recheck never ran. Fix: skipped in the parser; the
+   caller rechecks. Bare `cdn: true` now reads as CDN for challenge
+   detection.
+5. **Crawl consumed unvalidated hosts.** HTTP_ERROR was crawlable,
+   katana ran `-fs rdn` (wandering into dead sibling subdomains
+   whose URLs ingest discarded anyway), a katana failure fell back
+   to the builtin crawler re-attacking the same dead host, and the
+   executor's `retry_headless` remedy could launch browsers outside
+   the crawl plan's cap. Fix: crawl only ALIVE (+ CHALLENGED, one
+   headless attempt/host, run-wide cap, warned, sequential);
+   `-fs fqdn` always; katana `-timeout 10` per request (not a
+   crawl time limit); katana failure = host skipped in one line,
+   no builtin retry (builtin only when the binary is missing);
+   executor never launches headless.
+6. **"9 items" read as "9 working".** Liveness/crawl artifacts now
+   carry a summary (`2 alive, 7 wildcard_suspect of 9 checked ...`)
+   printed on the stage-done line and in notes.
+
+### Stage-boundary validation (verified 11-stage flow)
+
+Principle: if one stage's output is wrong, every later stage is
+wrong, so each stage validates its input and says so in one line
+instead of producing confident-looking wrong output.
+
+| Stage | Consumes only | Suspect/empty input |
+|---|---|---|
+| scope | apex + scope gate | refused apex raises, nothing runs |
+| enumerate | subfinder/crt.sh names, gate-checked, capped | subfinder missing/0 names: loud warning, apex-only stated |
+| wildcard | enumerated names + random-label baseline (always) | temporary DNS = unchecked, never NXDOMAIN |
+| resolve | RESOLVED/WILDCARD_SUSPECT hosts | takeover only on real CNAME evidence |
+| liveness | RESOLVED/WILDCARD_SUSPECT + HTTP wildcard baseline | alive = distinct 2xx/3xx; summary counts by state |
+| portscan | ALIVE/HTTP_ERROR/CHALLENGED only | excluded states named; empty = nothing scanned, stated |
+| crawl | ALIVE (+CHALLENGED capped headless) only, `-fs fqdn` | excluded hosts named; katana failure skips host, no retry |
+| js_analysis | bundles collected from proven hosts, in scope | skipped bundles counted; empty stated |
+| api_discovery | collected pages/endpoints/JS; spec probes only to answering/discovered hosts | non-answering hosts skipped and named |
+| correlate | answering hosts for grouping/scoring | silent hosts unscored, ungrouped |
+| report | state only | answering vs silent totals kept separate |
+
+Tests: `tests/test_liveness_crawl_boundary.py` (9-host scenario:
+2 alive / 7 wildcard_suspect; CDN 403 challenged; distinct 404
+http_error; silent filtered; dnsx-without-wildcard-field; crawl
+skips dead host, moves on, no builtin retry). No time limits were
+added as a fix, per operator instruction.

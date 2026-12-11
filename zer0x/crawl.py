@@ -34,9 +34,12 @@ from .state import (
 from .inventory import is_file_url
 from .toolargs import katana_args, katana_headless_args
 
-#: Crawlable states. HTTP_ERROR is in: a 403 page still links to things, and the
-#: challenge detector has already had its say about WAF interstitials.
-CRAWLABLE_STATES = frozenset({AssetState.ALIVE, AssetState.HTTP_ERROR, AssetState.CHALLENGED})
+#: Crawlable states: only a host proven to serve (ALIVE = distinct
+#: 2xx/3xx answer), plus CHALLENGED for the one bounded browser
+#: attempt. HTTP_ERROR (generic 4xx/5xx), FILTERED, WILDCARD_SUSPECT
+#: and NXDOMAIN are excluded: feeding a dead/wrong host to katana is
+#: what froze the operator's Kali, and its output would be fiction.
+CRAWLABLE_STATES = frozenset({AssetState.ALIVE, AssetState.CHALLENGED})
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".map")
 API_HINT = re.compile(
@@ -96,8 +99,12 @@ def plan_host(
     limits = budgets or Budgets()
     phase = CrawlPhase.DEEP if deep else CrawlPhase.SHALLOW
     page_cap = limits.deep_pages_per_host if deep else limits.shallow_pages_per_host
-    # -d/--domain-only: katana -fs fqdn — the exact host, not the root domain.
-    field_scope = "fqdn" if scope_only else profile.crawl_field_scope
+    # Per-host crawl is always -fs fqdn (exact host). The old -fs rdn
+    # let katana wander into sibling subdomains - including dead /
+    # wildcard ones that freeze a VM - and _ingest then discarded
+    # every other-host URL anyway. Siblings are enumerated and, if
+    # proven alive, crawled as their own plan.
+    field_scope = "fqdn"
 
     if host.state is AssetState.CHALLENGED:
         record = host.challenge

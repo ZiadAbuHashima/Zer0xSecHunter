@@ -43,9 +43,9 @@
 | ٢ | `enumerate` | subfinder + crt.sh + الـapex | لأ |
 | ٣ | `wildcard` | خط الأساس الإجباري: الاسم اللي مستحيل يوجد بيرجع إيه | لأ |
 | ٤ | `resolve` | العناوين، والتجميع على نفس الـ/24، وفحص الـ CNAME المتدلي | لأ |
-| ٥ | `liveness` | httpx أو GET محكوم: `alive` / `http_error` / `challenged` / `filtered` + تشغيل Subzy | أيوه |
+| ٥ | `liveness` | httpx أو GET محكوم: `alive` (رد 2xx/3xx مميز عن خط أساس الـ wildcard) / `http_error` (4xx/5xx) / `challenged` / `filtered` / `wildcard_suspect` + تشغيل Subzy، وسطر نتيجة بالأعداد (`2 alive, 7 wildcard_suspect of 9 checked`) | أيوه |
 | ٦ | `portscan` | naabu/المدمج للاكتشاف، وnmap `-sV` على البورتات المفتوحة بس (`-p`)، مع `-exclude-cdn` | أيوه |
-| ٧ | `crawl` | katana (دايمًا JS-aware) أو زاحف مدمج محدود + Wayback + robots/sitemap | أيوه |
+| ٧ | `crawl` | katana (دايمًا JS-aware، `-fs fqdn` للهوست المثبت حي بس) أو زاحف مدمج محدود + Wayback + robots/sitemap؛ الهوستات غير المثبتة مستبعدة بالاسم، وفشل katana على هوست بيعدّيه من غير إعادة محاولة | أيوه |
 | ٨ | `js_analysis` | الأسرار، الإصدارات، معلومات الـ backend، أنماط ضعف قابلة لإعادة التشغيل | أيوه |
 | ٩ | `api_discovery` | التوثيق + الـendpoints + فحص قراءة واحد + Kiterunner على الـ API المكتشف | أيوه |
 | ١٠ | `correlate` | تجميع حتمي، مطابقة استشارات، خطورة، النتائج | لأ |

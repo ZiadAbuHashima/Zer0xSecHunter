@@ -833,7 +833,7 @@ class ScanProfile(_Model):
     #: answering in 3s is not a silent false negative. Refused ports
     #: (RST) are definitive and are not rechecked.
     tcp_recheck_timeout_s: float = 5.0
-    crawl_field_scope: str = "rdn"   # katana -fs: stay inside the root domain
+    crawl_field_scope: str = "fqdn"  # katana -fs: exact host only, per-host plans
     known_files: bool = True         # katana -kf all
     js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to
     wildcard_threshold: int = 5      # dnsx -wt

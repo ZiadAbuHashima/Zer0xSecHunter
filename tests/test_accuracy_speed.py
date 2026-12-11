@@ -151,6 +151,8 @@ def test_liveness_parallel_equals_sequential(tmp_path):
 def test_liveness_worker_exception_loses_only_that_host(tmp_path):
     class Fetcher:
         def probe(self, url, *, max_bytes=2_000_000, timeout_s=None):
+            if "zer0x-" in url:  # wildcard baseline label: no HTTP wildcard
+                raise urllib.error.URLError(ConnectionRefusedError(111, "refused"))
             if "bad.example.com" in url:
                 raise RuntimeError("fetcher exploded")
             if url.startswith("https://"):

@@ -150,7 +150,9 @@ def test_scope_only_katana_uses_fqdn():
     assert "-fs" in plan.args
     assert plan.args[plan.args.index("-fs") + 1] == "fqdn"
     plan = plan_host(_alive(), ScanProfile(), Budgets(), scope_only=False)
-    assert plan.args[plan.args.index("-fs") + 1] == "rdn"
+    # Per-host crawl is always fqdn: -fs rdn wandered into dead sibling
+    # subdomains whose URLs ingest discarded anyway.
+    assert plan.args[plan.args.index("-fs") + 1] == "fqdn"
 
 
 def test_scope_only_enumeration_skips_subfinder_and_crtsh(tmp_path):

@@ -46,6 +46,7 @@ from .interfaces import Artifact, ArtifactKind, BudgetExhausted, StageContext
 from .secrets import scan_bundle
 from .state import (
     ApiSurface,
+    AssetState,
     CrawlPhase,
     ToolPath,
     Confidence,
@@ -241,9 +242,28 @@ class CrawlStage:
         if state.scope.scope_only:
             notes.append("scope-only mode: katana -fs fqdn, apex host only")
         external = False
-        # Pre-crawl discovery, in the same risk order: robots, sitemap,
-        # Wayback and the security-header check, before katana runs.
-        self._pre_crawl(ctx, order, notes)
+        # Stage-boundary validation: crawl consumes ONLY hosts liveness
+        # proved alive (or challenged, for the bounded browser attempt).
+        # Everything else is named and excluded, never fed to katana.
+        crawlable = [plan.host for plan in plans if not plan.skip]
+        excluded = [plan for plan in plans if plan.skip]
+        summary = (f"{len(crawlable)} hosts crawled "
+                   f"({', '.join(crawlable) if crawlable else 'none'}); "
+                   f"{len(excluded)} excluded as not proven alive")
+        notes.append(f"crawl input validation: {summary}")
+        if excluded:
+            notes.append("excluded from crawl: " + ", ".join(
+                f"{plan.host} ({plan.reason})" for plan in excluded))
+            console = getattr(ctx, "console", None)
+            if console is not None:
+                console.warn(f"[crawl] {len(excluded)} hosts excluded as not "
+                             "proven alive - katana only runs on proven hosts")
+        if not crawlable:
+            notes.append("crawl input empty: no proven-alive host, katana not run")
+        # Pre-crawl discovery only for crawlable hosts, in risk order:
+        # robots/sitemap/Wayback/header fetches to dead hosts are the
+        # same unvalidated-input bug one step earlier.
+        self._pre_crawl(ctx, [h for h in order if h in set(crawlable)], notes)
         for index, plan in enumerate(plans, 1):
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
@@ -251,8 +271,19 @@ class CrawlStage:
             console = getattr(ctx, "console", None)
             if console is not None:
                 console.progress("crawl", index, len(plans), f"hosts crawled ({plan.host})")
+            if plan.mode == "headless":
+                console = getattr(ctx, "console", None)
+                if console is not None:
+                    console.warn(f"[crawl] {plan.host}: one headless browser "
+                                 "attempt (challenged host, run-wide cap applies)")
+                notes.append(f"{plan.host}: headless browser attempt "
+                             "(1 per host, run-wide cap)")
             rows = self._rows_from_tool(ctx, plan, notes)
             if rows is None:
+                # None means katana binary missing only. A katana that
+                # ran and failed/timed out on this host returns []:
+                # retrying the same dead host with the builtin crawler
+                # is a retry storm, not a fallback.
                 rows = self._rows_builtin(ctx, plan, notes)
             else:
                 external = True
@@ -264,7 +295,8 @@ class CrawlStage:
         )
         if not external:
             notes.append("katana is not installed: the crawl used the built-in bounded crawler")
-        return Artifact.of(ArtifactKind.URLS, PipelineStage.CRAWL, collected, notes)
+        return Artifact.of(ArtifactKind.URLS, PipelineStage.CRAWL, collected,
+                           notes, summary=summary)
 
     # -- pre-crawl discovery -------------------------------------------- #
 
@@ -510,10 +542,10 @@ class CrawlStage:
         except BudgetExhausted:
             raise
         except Exception as exc:
-            notes.append(f"{plan.host}: crawl failed ({type(exc).__name__}: {exc})")
+            notes.append(f"{plan.host}: crawl failed ({type(exc).__name__}: {exc}) - host skipped")
             warn(f"[crawl] katana failed for {plan.host} ({type(exc).__name__}) - "
-                 "builtin crawl fallback")
-            return None
+                 "host skipped, moving on")
+            return []
         rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
         row_truncated = len(rows) >= row_cap
         # Stream-parsed; now truncate the raw output so a large crawl
@@ -532,13 +564,16 @@ class CrawlStage:
                 "results are partial, not a complete crawl")
             warn(f"[crawl] {plan.host}: crawl truncated at {len(rows)} URLs "
                  f"({reason} cap) - partial results")
-            return rows or None
+            return rows
         if result.exit_code != 0:
-            notes.append(f"{plan.host}: katana exited {result.exit_code}, falling back to the built-in crawl")
+            # Katana ran and failed on this host (dead/hanging/wrong
+            # data): skip the host in one line and move on. Falling
+            # back to the builtin crawler re-attacks the same host.
+            notes.append(f"{plan.host}: katana exited {result.exit_code} - host skipped, no builtin retry")
             warn(f"[crawl] katana exited {result.exit_code} for {plan.host} - "
-                 "builtin crawl fallback")
-            return None
-        return rows or None
+                 "host skipped, moving on")
+            return []
+        return rows
 
     def _rows_builtin(self, ctx: StageContext, plan, notes: list[str]) -> list[dict]:
         if ctx.fetcher is None:
@@ -697,8 +732,20 @@ class JsAnalysisStage:
             return Artifact.of(ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, [],
                                ["no fetcher configured: JS was not read"])
         per_host: dict[str, int] = {}
+        # Boundary validation: only bundles actually collected from a
+        # proven host are fetched. A stale/wrong asset row must not
+        # send the stage to a dead or out-of-scope URL.
+        skipped_assets = 0
         for url, asset in sorted(state.js_assets.items()):
             if asset.fetched:
+                continue
+            owner = state.hosts.get(asset.host)
+            if owner is not None and owner.state not in (
+                    AssetState.ALIVE, AssetState.CHALLENGED):
+                skipped_assets += 1
+                continue
+            if ctx.gate is not None and not ctx.gate.check(url).allowed:
+                skipped_assets += 1
                 continue
             # No bundle cap: EVERY bundle is read. The old code broke out of
             # the loop when the per-host cap was hit, so bundles after the
@@ -769,6 +816,11 @@ class JsAnalysisStage:
         for endpoint in merged:
             state.endpoints[endpoint.key] = endpoint
             ctx.store.upsert_endpoint(endpoint)
+        if skipped_assets:
+            notes.append(f"js input validation: {skipped_assets} bundle(s) "
+                         "skipped (host not proven alive or out of scope)")
+        if not state.js_assets:
+            notes.append("js input empty: no bundles collected by crawl, nothing read")
         if found_secrets:
             notes.append(f"{len(found_secrets)} secret-shaped strings in JS")
         if state.version_candidates:
@@ -935,7 +987,21 @@ class ApiDiscoveryStage:
         spec_found: dict[str, str] = {}
         spec_docs: list[tuple[dict, str, str]] = []
         if ctx.fetcher is not None:
-            api_hosts = sorted({e.host for e in collected} | set(state.hosts))
+            # Boundary validation: spec probes only to hosts proven
+            # answering, plus endpoint hosts actually discovered in
+            # crawl/JS. Probing every enumerated name (NXDOMAIN,
+            # filtered, wildcard) is unvalidated input downstream.
+            answering = {h.host for h in state.hosts.values()
+                         if h.state in (AssetState.ALIVE, AssetState.HTTP_ERROR,
+                                        AssetState.CHALLENGED)}
+            api_hosts = sorted({e.host for e in collected} | answering)
+            excluded_hosts = sorted(set(state.hosts) - answering
+                                    - {e.host for e in collected})
+            if excluded_hosts:
+                notes.append(
+                    f"api input validation: spec discovery skipped "
+                    f"{len(excluded_hosts)} non-answering hosts "
+                    f"({', '.join(excluded_hosts[:8])})")
             if state.scope.scope_only:
                 # Scope-only: external API hosts are not probed for a spec.
                 # Only the apex (and, in API-only mode, the API host) is asked.

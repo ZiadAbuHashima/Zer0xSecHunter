@@ -78,15 +78,20 @@ class Artifact(BaseModel):
     digest: str = ""
     created_at: datetime = Field(default_factory=utcnow)
     notes: list[str] = Field(default_factory=list)
+    #: One-line validated result for the stage-done line, e.g. liveness
+    #: "2 alive, 7 filtered/wildcard of 9 checked" - so "9 items" can
+    #: never be read as "9 working".
+    summary: str = ""
 
     @classmethod
-    def of(cls, kind: ArtifactKind, stage: PipelineStage, items: Sequence[object], notes: Sequence[str] = ()) -> "Artifact":
+    def of(cls, kind: ArtifactKind, stage: PipelineStage, items: Sequence[object], notes: Sequence[str] = (), summary: str = "") -> "Artifact":
         return cls(
             kind=kind,
             stage=stage,
             count=len(items),
             digest=_digest([getattr(i, "key", getattr(i, "host", i)) for i in items]),
             notes=list(notes),
+            summary=summary,
         )
 
 
@@ -923,10 +928,13 @@ class PipelineRunner:
                     (note for note in artifact.notes
                      if any(marker in note.lower() for marker in markers)),
                     "")
+                parts = [artifact.summary] if artifact.summary else []
+                if warning:
+                    parts.append(f"INCOMPLETE: {warning[:140]}")
                 console.stage_done(
                     stage.name.value, count=artifact.count,
                     seconds=time.monotonic() - started,
-                    note=f"INCOMPLETE: {warning[:140]}" if warning else "")
+                    note="; ".join(parts))
         # A finished run always leaves a clean JSON behind, next to the report.
         export_run_json(state, self.ctx.workdir / f"run-{state.run_id}.json")
         return artifacts

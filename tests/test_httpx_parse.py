@@ -55,5 +55,6 @@ def test_the_body_hash_comes_from_the_hash_object(tmp_path):
 def test_a_failed_row_does_not_become_a_fingerprint(tmp_path):
     row = dict(REAL_LINE, failed=True, status_code=0, url="http://127.0.0.9:9", input="127.0.0.9:9")
     out = parse_httpx_jsonl(_write(tmp_path, [row]))
-    # it is recorded, and the status says it did not answer: the caller decides
-    assert out["127.0.0.9:9"].status_code == 0
+    # A failed row is not a fingerprint: the caller rechecks the host
+    # builtin instead of counting it as answered-for.
+    assert "127.0.0.9:9" not in out
