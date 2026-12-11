@@ -177,11 +177,30 @@ def _main(argv: list[str] | None = None) -> int:
     update.add_argument("--self-test", action="store_true",
                         help="run the full self-test after updating")
 
+    clean_cmd = sub.add_parser(
+        "clean",
+        help="delete generated outputs (run folders, reports, caches); "
+             "config and code are never touched")
+    clean_cmd.add_argument("--yes", action="store_true",
+                           help="delete without asking for confirmation")
+    clean_cmd.add_argument("--dry-run", action="store_true",
+                           help="only list what would be deleted")
+    clean_cmd.add_argument("--all", action="store_true", dest="all_runs",
+                           help="every run folder found here, not just zer0x-run")
+    clean_cmd.add_argument("--out", action="append", default=[], metavar="DIR",
+                           help="a run folder from `run --out DIR` to also delete; repeatable")
+
     init = sub.add_parser("config-init", help="write a config template to fill in")
     init.add_argument("-o", "--out", default="config.json")
     init.add_argument("--api-out", default="config.yaml", help="path for the api key template")
 
     args = parser.parse_args(argv)
+
+    if args.command == "clean":
+        from .cleaner import clean
+
+        return clean(extra_out=args.out, all_runs=args.all_runs,
+                     yes=args.yes, dry_run=args.dry_run)
 
     if args.command == "update":
         from .updater import UpdateError, update as run_update

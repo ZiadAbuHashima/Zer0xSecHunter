@@ -1,0 +1,203 @@
+"""`zer0x clean` — delete generated outputs, nothing else.
+
+The tool leaves a lot behind: run folders with katana output and URL
+lists, reports, run.db, the AI cache, __pycache__.  When the operator
+is done with them, one command removes them all — like clearing a
+cache.  It never touches config.yaml/config.json (the key and auth),
+the tool code, README, .git, .zer0x (updater state/backups) or .venv.
+When in doubt a path is kept and listed as kept.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+#: Files that must survive every clean, wherever they are found.
+PROTECTED_NAMES = {"config.yaml", "config.json"}
+
+#: Directories that are never outputs.
+PROTECTED_DIRS = {".git", ".zer0x", ".venv"}
+
+#: Default run folders (run --out / self-test --out defaults).
+DEFAULT_RUN_DIRS = ("zer0x-run", "zer0x-selftest")
+
+#: Loose generated files in the tool folder itself.
+LOOSE_PATTERNS = (
+    "report-*.md", "report-*.json", "run-*.json",
+    "run.db", "run.db-wal", "run.db-shm",
+    "ai-cache.json", "crawl-urls-*.txt", "*.out",
+    "dnsx-targets.txt", "httpx-targets.txt",
+)
+
+
+@dataclass
+class CleanTarget:
+    path: Path
+    files: int = 0
+    size: int = 0
+
+
+@dataclass
+class CleanPlan:
+    targets: list[CleanTarget] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+
+    @property
+    def total_files(self) -> int:
+        return sum(t.files for t in self.targets)
+
+    @property
+    def total_size(self) -> int:
+        return sum(t.size for t in self.targets)
+
+
+def _measure(path: Path) -> CleanTarget:
+    if path.is_file() or path.is_symlink():
+        try:
+            return CleanTarget(path, 1, path.lstat().st_size)
+        except OSError:
+            return CleanTarget(path, 1, 0)
+    files = size = 0
+    for child in path.rglob("*"):
+        if child.is_file() and child.name not in PROTECTED_NAMES:
+            files += 1
+            try:
+                size += child.lstat().st_size
+            except OSError:
+                pass
+    return CleanTarget(path, files, size)
+
+
+def _is_run_folder(path: Path) -> bool:
+    """A folder the tool generated: named like one, or holding run.db."""
+    if not path.is_dir() or path.name in PROTECTED_DIRS:
+        return False
+    if path.name.startswith(("zer0x-run", "zer0x-selftest")):
+        return True
+    return (path / "run.db").is_file()
+
+
+def collect(root: Path, extra_out: list[str] | None = None,
+            all_runs: bool = False) -> CleanPlan:
+    root = root.resolve()
+    plan = CleanPlan()
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        path = path if path.is_absolute() else root / path
+        if not path.exists() and not path.is_symlink():
+            return
+        resolved = path.resolve() if not path.is_symlink() else path.absolute()
+        if resolved in seen:
+            return
+        # Never the tool folder itself, never a protected name/dir.
+        if resolved == root or path.name in PROTECTED_NAMES | PROTECTED_DIRS:
+            plan.kept.append(str(path))
+            return
+        # A folder holding the code or the key is not an output folder.
+        if path.is_dir() and ((path / "zer0x").is_dir() or (path / ".git").exists()):
+            plan.kept.append(f"{path} (holds tool code / .git)")
+            return
+        seen.add(resolved)
+        plan.targets.append(_measure(path))
+
+    # Run folders: defaults, plus every run folder found with --all,
+    # plus any --out folder the operator names explicitly.
+    for name in DEFAULT_RUN_DIRS:
+        add(root / name)
+    if all_runs:
+        for child in sorted(root.iterdir()):
+            if _is_run_folder(child):
+                add(child)
+    for out in extra_out or []:
+        add(Path(out))
+
+    # Loose generated files in the tool folder.
+    for pattern in LOOSE_PATTERNS:
+        for path in sorted(root.glob(pattern)):
+            if path.is_file():
+                add(path)
+
+    # Python caches anywhere under the tool folder (not .venv/.git,
+    # not inside a run folder already slated for deletion).
+    for cache in sorted(root.rglob("__pycache__")) + [root / ".pytest_cache"]:
+        if not cache.is_dir():
+            continue
+        if any(part in PROTECTED_DIRS for part in cache.relative_to(root).parts):
+            continue
+        if any(str(cache).startswith(str(t.path) + "/") for t in plan.targets):
+            continue
+        add(cache)
+
+    for name in sorted(PROTECTED_NAMES):
+        if (root / name).exists():
+            plan.kept.append(name)
+    plan.targets.sort(key=lambda t: str(t.path))
+    return plan
+
+
+def _delete(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        if path.name not in PROTECTED_NAMES:
+            path.unlink()
+        return
+    # Delete contents, preserving any protected file inside, then
+    # remove directories that became empty.
+    for child in sorted(path.rglob("*"), reverse=True):
+        if child.is_symlink() or child.is_file():
+            if child.name not in PROTECTED_NAMES:
+                child.unlink()
+        elif child.is_dir():
+            try:
+                child.rmdir()
+            except OSError:
+                pass  # still holds a protected file: keep it
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
+def _fmt(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def clean(root: Path | None = None, extra_out: list[str] | None = None,
+          all_runs: bool = False, yes: bool = False, dry_run: bool = False,
+          ask=input, out=print) -> int:
+    root = (root or Path.cwd()).resolve()
+    plan = collect(root, extra_out=extra_out, all_runs=all_runs)
+    if not plan.targets:
+        out("clean: nothing to delete (no run outputs or caches found); "
+            "config kept")
+        return 0
+    out("clean: will delete:")
+    for target in plan.targets:
+        try:
+            shown = target.path.relative_to(root)
+        except ValueError:
+            shown = target.path
+        out(f"  {shown}  ({target.files} file(s), {_fmt(target.size)})")
+    out(f"clean: {plan.total_files} file(s), {_fmt(plan.total_size)} total; "
+        f"kept: {', '.join(plan.kept) if plan.kept else 'config/code'}")
+    if dry_run:
+        out("clean: dry run - nothing deleted")
+        return 0
+    if not yes:
+        try:
+            answer = ask("delete these outputs? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            out("clean: cancelled - nothing deleted")
+            return 0
+    for target in plan.targets:
+        _delete(target.path)
+    out(f"clean: freed {_fmt(plan.total_size)}, deleted "
+        f"{len(plan.targets)} item(s) / {plan.total_files} file(s); config kept")
+    return 0

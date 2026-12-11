@@ -841,3 +841,18 @@ E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
   pre-existing state swept before JS fetch.
 - E2E self-test unchanged: endpoints 11, findings 9, secrets 3,
   pages 247, js_assets 4.
+
+## zer0x clean (delete generated outputs)
+
+- `python3 -m zer0x clean` deletes generated outputs only: run
+  folders (zer0x-run, zer0x-selftest; --all for every run folder
+  found, --out DIR repeatable for named ones), reports, run.db,
+  crawl-urls lists, ai-cache.json, tool artefacts, __pycache__ /
+  .pytest_cache. Lists targets with sizes/counts first, asks [y/N]
+  (--yes skips, --dry-run only lists), one-line freed summary.
+- Never deletes config.yaml/config.json (even inside a run folder),
+  tool code, README, .git, .zer0x, .venv, or the tool folder itself
+  even when named via --out. Doubtful paths are kept and listed.
+- tests/test_clean.py (4): outputs-only deletion with config/code/
+  operator files intact, dry-run and declined confirmation delete
+  nothing, --all/--out run folders, tool-folder/config protection.
