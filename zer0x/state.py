@@ -1373,6 +1373,13 @@ class StateStore:
         )
         return crawl_file
 
+    def delete_url_rows(self, url: str) -> None:
+        """Drop a URL from pages/js_assets/crawl_files (corrupt-URL
+        repair rekeys it; the corrupt row must not resurrect on
+        resume and be counted as a real URL)."""
+        for table in ("pages", "js_assets", "crawl_files"):
+            self._db.execute(f"DELETE FROM {table} WHERE url = ?", (url,))
+
     def add_parameter(self, parameter: Parameter) -> Parameter:
         self._db.execute(
             "INSERT OR REPLACE INTO parameters(id, host, json) VALUES (?,?,?)",

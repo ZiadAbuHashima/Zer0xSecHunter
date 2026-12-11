@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import re
 from html import unescape
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
+
+from .urlresolve import resolve_url
 
 LINK_RE = re.compile(
     r"""(?:href|src|action)\s*=\s*["']([^"'#]{1,500})["']""", re.I
@@ -31,7 +33,10 @@ def extract_links(html: str, base_url: str) -> list[str]:
         raw = unescape(match.group(1)).strip()
         if not raw or raw.startswith(SKIP_SCHEMES):
             continue
-        absolute = urljoin(base_url, raw).split("#", 1)[0]
+        # Framework assets (static/chunks/...) resolve from the
+        # origin root, never the page path - page-relative joining
+        # nested them into /ar/ads/static/chunks/static/chunks/...
+        absolute = resolve_url(base_url, raw).split("#", 1)[0]
         if not absolute.startswith(("http://", "https://")):
             continue
         if absolute in seen:

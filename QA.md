@@ -811,3 +811,33 @@ E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
 - tests/test_updater.py (5): ZIP conversion preserves config/runs/
   notes, check-behind, modified detection + force backup, rollback,
   version reporting - local bare-repo fixture, no network.
+
+## URL-joining fix (nested static/chunks)
+
+- Live pattern: `/ar/ads/static/chunks/static/chunks/static/chunks/x.js`
+  - a Next.js chunk reference resolved against the page path instead
+  of the origin root, duplicating `static/chunks/` per hop and
+  wasting crawl budget on hundreds of corrupt 404/status-0 URLs.
+- New `zer0x/urlresolve.py` is the one resolver: RFC 3986 `urljoin`
+  for root-relative / protocol-relative / absolute / page-relative
+  references; framework assets (`static/chunks/` -> `/_next/static/
+  chunks/`, `_next/`, `_nuxt/`, `_app/`, with `./`/`../` stripped)
+  always from the origin root. Ordinary page-relative links stay
+  page-relative.
+- Wired into: builtin crawler link extraction (JS harvest + seeded
+  pages ride on it), robots/sitemap parsing, pre-crawl discovery
+  (incl. Wayback history), `split_urls`, katana-row ingest, endpoint
+  construction, form-action resolution. Audit found no other manual
+  page-path joins; seed/spec URLs are origin + root path by design.
+- Already-corrupt URLs are repaired at every boundary (katana rows,
+  pre-crawl, split, JS-stage state sweep incl. DB row deletion) and
+  counted in stage notes; never inventoried, fetched, or counted as
+  distinct real URLs. Repair duplicates merge into exact-duplicate
+  accounting. Clean `/static/chunks/x.js` at root and ordinary paths
+  untouched.
+- tests/test_url_joining.py (8): exact bundle resolution from
+  `/ar/ads/`, RFC reference kinds, multi-hop non-nesting in builtin
+  crawl, split repair+count, robots, corrupt katana rows, corrupt
+  pre-existing state swept before JS fetch.
+- E2E self-test unchanged: endpoints 11, findings 9, secrets 3,
+  pages 247, js_assets 4.

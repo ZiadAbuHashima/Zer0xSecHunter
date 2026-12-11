@@ -24,6 +24,7 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from .normalize import endpoint_key
+from .urlresolve import repair_url, resolve_url
 from .state import Confidence, DiscoveryMethod, Endpoint, Indicator, IndicatorClass
 
 #: Path shapes worth treating as API even when nothing else says so.
@@ -146,6 +147,7 @@ def _endpoint(
 ) -> Endpoint:
     path, template_params = _clean_path(path)
     url = path if "://" in path else f"https://{host}{path if path.startswith('/') else '/' + path}"
+    url = repair_url(url)[0]  # never inventory a corrupt nested path
     key = endpoint_key(url, method)
     query_params = sorted({p.split("=", 1)[0] for p in urlsplit(url).query.split("&") if p})
     return Endpoint(
@@ -273,7 +275,9 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
         if not action or action.startswith(("javascript:", "#")):
             continue
         method = form.get("method") or "get"
-        path = urlsplit(action).path or "/"
+        # Form actions resolve against the page (RFC 3986), so a
+        # relative action="api/login" on /ar/ is /ar/api/login.
+        path = urlsplit(resolve_url(page_url, action)).path or "/"
         if not API_PATH_RE.search(path):
             # A normal page form (login/search) is a site page; its
             # inputs still enter the site parameter inventory via

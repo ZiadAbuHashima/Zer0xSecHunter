@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
+
+from .urlresolve import resolve_url
 
 from .cve import ID_RE
 
@@ -86,10 +88,10 @@ def parse_robots(text: str, *, base_url: str) -> RobotsResult:
             continue
         if key == "disallow" and value:
             result.disallowed.append(value)
-            result.urls.append(urljoin(base_url, value))
+            result.urls.append(resolve_url(base_url, value))
         elif key == "sitemap" and value:
             result.sitemaps.append(value)
-            result.urls.append(value if "://" in value else urljoin(base_url, value))
+            result.urls.append(resolve_url(base_url, value))
     result.disallowed = sorted(set(result.disallowed))
     result.sitemaps = sorted(set(result.sitemaps))
     result.urls = sorted(set(result.urls))

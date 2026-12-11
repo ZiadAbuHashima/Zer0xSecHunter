@@ -35,6 +35,7 @@ from .crawl import is_js_url, js_record, looks_like_api, page_record, plan_run, 
 from .inventory import collect_parameters, file_record, is_file_url, parameters_from_html
 from .simplecrawl import crawl as simple_crawl
 from .toolargs import kiterunner_args
+from .urlresolve import repair_url, resolve_url
 from .jsintel import (
     MAX_CANDIDATES_PER_HOST,
     MAX_CANDIDATES_TOTAL,
@@ -462,10 +463,8 @@ class CrawlStage:
                 else:
                     # Sitemap <loc> entries are often root-relative: resolve
                     # them against the host before they enter the inventory.
-                    from urllib.parse import urljoin as _urljoin
-
                     for url in parse_sitemap(body):
-                        discovered.append((_urljoin(base + "/", url), "sitemap"))
+                        discovered.append((resolve_url(base + "/", url), "sitemap"))
             # Wayback: waybackurls / gau when installed, else the CDX API.
             # Both are passive (no request to the target itself); the CDX
             # query goes through the governed fetcher and the scope gate
@@ -479,6 +478,15 @@ class CrawlStage:
                         f"{host_name}: pre-crawl discovery truncated at 5000 URLs "
                         f"(cap); {len(discovered)} were found")
                     discovered = discovered[:5000]
+                _repaired = [repair_url(url) for url, _s in discovered]
+                _corrupt = sum(1 for _u, bad in _repaired if bad)
+                if _corrupt:
+                    notes.append(
+                        f"{host_name}: {_corrupt} corrupt nested URL(s) "
+                        "repaired to origin-root asset path (not counted "
+                        "as distinct URLs)")
+                    discovered = [(u, src) for (u, _bad), (_o, src)
+                                  in zip(_repaired, discovered)]
                 urls = dedup_urls(
                     [url for url, _s in discovered],
                     existing=set(state.pages),
@@ -612,8 +620,6 @@ class CrawlStage:
 
     def _fetch_sitemap(self, ctx: StageContext, url: str, _depth: int = 0) -> list[tuple[str, str]]:
         """Fetch one sitemap URL (from a robots.txt Sitemap line) and parse it."""
-        from urllib.parse import urljoin as _urljoin
-
         from .discovery import parse_sitemap
 
         try:
@@ -625,7 +631,7 @@ class CrawlStage:
         base = url.rsplit("/", 1)[0] + "/"
         out: list[tuple[str, str]] = []
         for u in parse_sitemap(body):
-            absolute = _urljoin(base, u)
+            absolute = resolve_url(base, u)
             if _depth < 2 and absolute.lower().split("?")[0].endswith(".xml") and absolute != url:
                 # Sitemap index: katana -kf followed these; pre-crawl
                 # must too, or whole sections vanish with -kf off.
@@ -693,6 +699,11 @@ class CrawlStage:
         """Pre-crawl URLs into the inventory, bucketed like crawl output."""
         state = ctx.state
         split = split_urls(urls, host=host.split(":")[0], gate=ctx.gate)
+        if split.corrupt_repaired:
+            notes.append(
+                f"{host}: {split.corrupt_repaired} corrupt nested URL(s) "
+                "repaired to origin-root asset path (not counted as "
+                "distinct URLs)")
         for url in split.other_hosts:
             from urllib.parse import urlsplit as _split
 
@@ -918,7 +929,29 @@ class CrawlStage:
         # rule unchanged; every URL is accounted and the full
         # deduped list is saved to the run folder, so a cap limits
         # analysis, never loses the URL.
-        rows = list(rows)
+        # Repair corrupt nested URLs at the boundary (katana -jc can
+        # join a chunk reference onto the page path:
+        # /ar/ads/static/chunks/static/chunks/x.js). Repaired to the
+        # origin-root asset path and counted in the notes - never
+        # inventoried, fetched, or counted as a distinct real URL.
+        # Duplicates created by repair fall into the exact-duplicate
+        # accounting below.
+        _corrupt_rows = 0
+        _clean_rows = []
+        for _row in rows:
+            _u = (_row.get("url") or "").strip()
+            if _u and "://" in _u:
+                _fixed, _bad = repair_url(_u)
+                if _bad:
+                    _corrupt_rows += 1
+                    _row = {**_row, "url": _fixed}
+            _clean_rows.append(_row)
+        if _corrupt_rows:
+            notes.append(
+                f"{plan.host}: {_corrupt_rows} corrupt nested URL(s) "
+                "repaired to origin-root asset path (not counted as "
+                "distinct URLs)")
+        rows = _clean_rows
         from collections import Counter as _Counter
         _sections = _Counter(
             (urlsplit((r.get("url") or "")).path.split("/")[1]
@@ -1069,6 +1102,42 @@ class JsAnalysisStage:
     outputs = ArtifactKind.SECRETS
 
     @staticmethod
+    def _repair_corrupt_state(ctx: StageContext, notes: list[str]) -> None:
+        """Sweep already-collected URLs for corrupt nested paths.
+
+        Ingest repairs new rows, but a resumed/older state can still
+        hold ``/ar/ads/static/chunks/static/chunks/x.js`` rows. Rekey
+        them to the origin-root asset URL (merging duplicates), drop
+        the corrupt DB row, and record the count - a corrupt URL is
+        never fetched, inventoried, or counted as a real URL.
+        """
+        state = ctx.state
+        repaired = 0
+        for table, upsert in (
+                (state.pages, ctx.store.upsert_page),
+                (state.js_assets, ctx.store.upsert_js_asset),
+                (state.files, ctx.store.upsert_file)):
+            for url in list(table):
+                fixed, bad = repair_url(url)
+                if not bad:
+                    continue
+                repaired += 1
+                record = table.pop(url)
+                try:
+                    ctx.store.delete_url_rows(url)
+                except Exception:
+                    pass
+                if fixed not in table:
+                    record.url = fixed
+                    table[fixed] = record
+                    upsert(record)
+        if repaired:
+            notes.append(
+                f"corrupt URL repair: {repaired} nested URL(s) in "
+                "collected state repaired to origin-root asset path "
+                "(not counted as distinct URLs)")
+
+    @staticmethod
     def _harvest_js(ctx: StageContext, notes: list[str]) -> None:
         """JS bundles must not be zero just because katana died.
 
@@ -1120,6 +1189,7 @@ class JsAnalysisStage:
         if ctx.fetcher is None:
             return Artifact.of(ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, [],
                                ["no fetcher configured: JS was not read"])
+        self._repair_corrupt_state(ctx, notes)
         self._harvest_js(ctx, notes)
         per_host: dict[str, int] = {}
         # Boundary validation: only bundles actually collected from a

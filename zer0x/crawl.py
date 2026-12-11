@@ -33,6 +33,7 @@ from .state import (
 )
 from .inventory import is_file_url
 from .toolargs import katana_args, katana_headless_args
+from .urlresolve import repair_url, resolve_url
 
 #: Crawlable states: only a host proven to serve (ALIVE = distinct
 #: 2xx/3xx answer), plus CHALLENGED for the one bounded browser
@@ -226,6 +227,11 @@ class CrawlSplit:
     other_hosts: list[str] = field(default_factory=list)
     out_of_scope: list[str] = field(default_factory=list)
     duplicates: int = 0
+    #: Corrupt nested URLs (``/ar/ads/static/chunks/static/chunks/x.js``)
+    #: repaired to the origin-root asset path before bucketing. The
+    #: caller records this count; a corrupt URL is never inventoried
+    #: or counted as a real, distinct URL.
+    corrupt_repaired: int = 0
 
     @property
     def total(self) -> int:
@@ -268,8 +274,19 @@ def split_urls(urls: list[str], *, host: str, gate=None, max_per_bucket: int = 0
     host = host.lower().rstrip(".")
     for raw in urls:
         url = (raw or "").strip()
-        if not url or "://" not in url:
+        if not url:
             continue
+        if "://" not in url:
+            # Root-relative / protocol-relative / framework-asset
+            # reference: resolve against this host's origin root,
+            # never a page path.
+            if url.startswith(("/", "static/chunks/", "_next/", "_nuxt/")):
+                url = resolve_url(f"https://{host}/", url)
+            else:
+                continue
+        url, was_corrupt = repair_url(url)
+        if was_corrupt:
+            split.corrupt_repaired += 1
         key = _key(url)
         if key in seen:
             split.duplicates += 1
