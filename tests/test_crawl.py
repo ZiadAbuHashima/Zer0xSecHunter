@@ -117,11 +117,18 @@ def test_url_buckets():
     assert split.out_of_scope == ["https://evil.test/x"]
 
 
-def test_duplicates_and_trailing_slash_collapse():
-    urls = ["https://app.example.com/a/", "https://app.example.com/a", "https://app.example.com/a#x"]
+def test_only_exact_duplicates_collapse_never_similar_urls():
+    # Operator rule (intentional change): remove only completely
+    # identical duplicate links, never similar ones. Trailing-slash
+    # and fragment variants can be different endpoints and are kept;
+    # only the byte-identical repeat is a duplicate.
+    urls = ["https://app.example.com/a/", "https://app.example.com/a",
+            "https://app.example.com/a#x", "https://app.example.com/a"]
     split = split_urls(urls, host="app.example.com")
-    assert len(split.pages) == 1
-    assert split.duplicates == 2
+    assert split.pages == [
+        "https://app.example.com/a/", "https://app.example.com/a",
+        "https://app.example.com/a#x"]
+    assert split.duplicates == 1
 
 
 def test_query_string_is_kept_in_the_bucket_url():

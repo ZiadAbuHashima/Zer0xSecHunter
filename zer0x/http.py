@@ -245,6 +245,18 @@ class GovernedClient:
                 self.records.append(
                     RequestRecord(url=url, host=host, purpose=purpose, status=response.status, bytes=response.bytes)
                 )
+            # Adaptive rate (reconFTW-style): 429/503 halves this
+            # host's rate via the limiter, success recovers it x1.2.
+            # Only 429/503 are wired here - a plain 403 is often a
+            # real app answer, not a rate signal, and hard-blocking
+            # on it would lose coverage. Events are recorded on the
+            # limiter and surfaced in the report.
+            if self.limiter is not None and response.status in (429, 503):
+                self.limiter.note_response(
+                    host, response.status,
+                    retry_after=response.headers.get("retry-after"))
+            elif self.limiter is not None and 200 <= response.status < 400:
+                self.limiter.note_response(host, response.status)
             if (
                 self.respect_retry_after
                 and attempt < self.retry_after_retries

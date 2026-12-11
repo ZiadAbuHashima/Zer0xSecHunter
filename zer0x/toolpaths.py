@@ -183,6 +183,20 @@ def resolve_all(overrides: dict | None = None) -> dict[str, dict]:
             for name in RESOLVED_TOOLS}
 
 
+def resolved_maps(overrides: dict | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    """(binary paths, versions) from ONE resolution pass.
+
+    The manifest records the version of every tool a stage invoked;
+    resolving twice would probe `-version` twice for the same fact.
+    """
+    statuses = resolve_all(overrides)
+    paths = {name: (status["path"] if status["ok"] else "")
+             for name, status in statuses.items()}
+    versions = {name: status["version"] for name, status in statuses.items()
+                if status["ok"] and status["version"]}
+    return paths, versions
+
+
 def binary_map(overrides: dict | None = None) -> dict[str, str]:
     """logical tool -> verified binary path, or "" when missing/unverified.
 

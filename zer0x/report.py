@@ -90,6 +90,19 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
             "error": run.error,
             "path": state.tool_paths.get(run.stage.value, ToolPath.NONE.value),
             "notes": run.notes,
+            # Per-stage manifest (zer0x/manifest.py): completeness
+            # verdict + reason, counts in/out, "X of Y checked", and
+            # the tools invoked (version + redacted command).
+            "completeness": getattr(run, "completeness", "") or "",
+            "completeness_reason": getattr(run, "completeness_reason", "") or "",
+            "input_count": getattr(run, "input_count", 0),
+            "output_count": getattr(run, "output_count", 0),
+            "counts_in": getattr(run, "counts_in", {}) or {},
+            "counts_out": getattr(run, "counts_out", {}) or {},
+            "checked_summary": getattr(run, "checked_summary", "") or "",
+            "tools": getattr(run, "tools", []) or [],
+            "started_at": run.started_at.isoformat() if run.started_at else "",
+            "finished_at": run.finished_at.isoformat() if run.finished_at else "",
         }
     order = [stage.value for stage in PipelineStage]
     stages = [by_stage[name] for name in order if name in by_stage]
@@ -179,6 +192,21 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
         "silent": [
             {"host": h.host, "state": h.state.value, "reason": h.state_reason} for h in silent
         ],
+        # Rejects kept auditable (puredns --write-wildcards / BBOT
+        # _wildcard.* rule): every host that is NOT in the answering
+        # body - wildcard suspects, filtered, NXDOMAIN, out of scope,
+        # blocked, still-discovered/unchecked - listed with its state,
+        # reason and sources. Nothing is silently deleted; a result
+        # you cannot audit is a result you cannot trust.
+        "rejects": [
+            {"host": h.host, "state": h.state.value,
+             "reason": h.state_reason, "sources": list(h.sources),
+             "ips": list(h.ips)}
+            for h in hosts if h.state not in ANSWERING_STATES
+        ],
+        "delta": dict(getattr(state, "delta", {}) or {}),
+        "adaptive_rate_events": list(
+            getattr(state, "adaptive_rate_events", []) or []),
         "findings": [
             {
                 "id": f.id,
@@ -486,8 +514,18 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     add("")
     add(
         f"- الهوستات: **{totals['hosts']}** اسم، منهم **{totals['answering']}** ردّوا على HTTP "
-        f"و**{totals['silent']}** ما ردّوش من نقطة القياس دي."
+        f"و**{totals['silent']}** ما ردّوش من نقطة القياس دي. "
+        f"({totals['answering']} of {totals['hosts']} hosts checked and answering; "
+        "the rest are listed with reasons under rejects, not deleted.)"
     )
+    delta = payload.get("delta") or {}
+    if delta.get("candidates"):
+        add(
+            f"- Delta loop: **{delta.get('checked', 0)} of "
+            f"{delta.get('candidates', 0)}** candidate(s) discovered mid-run "
+            f"checked in one bounded pass, **{delta.get('alive', 0)}** alive; "
+            "delta hosts were resolved/probed only, not crawled this run."
+        )
     add(f"- الـendpoints: **{totals['endpoints']}** · سطح API على **{totals['api_hosts']}** هوست.")
     add(
         f"- الجرد: **{totals.get('files', 0)}** ملف · **{totals.get('parameters', 0)}** بارامتر "
@@ -524,17 +562,25 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     # 2. coverage
     add("## ٢. اللي اشتغل واللي ما اشتغلش")
     add("")
-    add("| المرحلة | الحالة | العدد | المسار | ملاحظة |")
-    add("| --- | --- | --- | --- | --- |")
+    add("| المرحلة | الحالة | الاكتمال | العدد | المسار | ملاحظة |")
+    add("| --- | --- | --- | --- | --- | --- |")
     for stage in payload["coverage"]["stages"]:
         path = stage["path"]
         path_label = {"external": "الأداة الأصلية", "builtin": "المسار المدمج", "none": "—"}.get(path, path)
+        completeness = stage.get("completeness") or "—"
+        checked = stage.get("checked_summary") or ""
         add(
-            f"| `{stage['stage']}` | {stage['status']} | {stage['count']} | {path_label} | "
-            f"{(stage['error'] or '').strip() or '—'} |"
+            f"| `{stage['stage']}` | {stage['status']} | {completeness} | {stage['count']} | {path_label} | "
+            f"{checked or (stage['error'] or '').strip() or '—'} |"
         )
+        if stage.get("completeness_reason") and completeness != "complete":
+            add(f"| | | | | | ↳ {completeness}: {stage['completeness_reason']} |")
+        for tool in stage.get("tools", [])[:8]:
+            version = f" {tool['version']}" if tool.get("version") else ""
+            add(f"| | | | | | ↳ `{tool.get('command', '')}`"
+                f" ({tool.get('tool', '')}{version}, exit {tool.get('exit_code', '?')}) |")
         for note in stage.get("notes", [])[:6]:
-            add(f"| | | | | ↳ {note} |")
+            add(f"| | | | | | ↳ {note} |")
     add("")
     skipped_stages = payload["coverage"].get("skipped_stages") or []
     if skipped_stages:
@@ -604,6 +650,29 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         )
     )
     add("")
+    adaptive = payload.get("adaptive_rate_events") or []
+    if adaptive:
+        backoffs = [e for e in adaptive if e.get("action") == "backoff"]
+        add(
+            f"- Adaptive rate: **{len(backoffs)}** backoff(s) on 429/503 "
+            f"({', '.join(sorted({str(e.get('host', '')) for e in backoffs})[:5])}); "
+            "rate halved per host and recovered gradually (x1.2/success), "
+            "events in `report.json`."
+        )
+    rejects = payload.get("rejects") or []
+    if rejects:
+        add("")
+        add("**Rejects — kept auditable, never silently deleted** "
+            "(wildcard suspects, filtered, NXDOMAIN, out of scope, "
+            "blocked, unchecked):")
+        add("")
+        add("| الاسم | الحالة | السبب |")
+        add("| --- | --- | --- |")
+        for row in rejects[:60]:
+            add(f"| `{row['host']}` | {row['state']} | {row['reason'] or '—'} |")
+        if len(rejects) > 60:
+            add(f"| … | | و{len(rejects) - 60} اسم كمان في `report.json` |")
+        add("")
     if payload["silent"]:
         add("**أسماء ما ردّتش** (مسجّلة، ومش داخلة جسم التقرير، ومش متسمّية \"ميتة\"):")
         add("")

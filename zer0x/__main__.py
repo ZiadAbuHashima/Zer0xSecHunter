@@ -300,6 +300,25 @@ def _main(argv: list[str] | None = None) -> int:
                    if getattr(r.status, "value", r.status) == "skipped"]
         console.ok(f"run {state.run_id} finished in {config.workdir}"
                    + (f" (skipped: {', '.join(dict.fromkeys(skipped))})" if skipped else ""))
+        # Manifest headline: completeness per stage + checked counts,
+        # so a partial run cannot read as a complete one.
+        latest: dict[str, object] = {}
+        for row in state.stage_runs:
+            latest[row.stage.value] = row
+        incomplete = [f"{name}={getattr(row, 'completeness', '')}"
+                      for name, row in latest.items()
+                      if getattr(row, "completeness", "") in
+                      ("partial", "truncated", "failed")]
+        answering = len(state.answering_hosts())
+        console.line(f"manifest: {answering} of {len(state.hosts)} hosts "
+                     "checked and answering"
+                     + (f"; incomplete stages: {', '.join(incomplete)}"
+                        if incomplete else "; all stages complete"))
+        delta = getattr(state, "delta", {}) or {}
+        if delta.get("candidates"):
+            console.line(f"delta: {delta.get('checked', 0)} of "
+                         f"{delta.get('candidates', 0)} mid-run name(s) "
+                         f"checked, {delta.get('alive', 0)} alive")
         #: The limit message is the whole point of the resume workflow: no
         #: traceback, no silence — the run finished, these decisions are
         #: pending, and here is the exact command that finishes them.

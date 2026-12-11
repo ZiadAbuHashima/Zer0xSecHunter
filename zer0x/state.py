@@ -704,6 +704,20 @@ class StageRun(_Model):
     count: int = 0
     error: str = ""
     notes: list[str] = Field(default_factory=list)
+    #: Per-stage manifest (zer0x/manifest.py, adopted from reconFTW /
+    #: Osmedeus run records): counts in/out, a completeness verdict
+    #: (complete|partial|truncated|skipped|failed) with its reason, the
+    #: "X of Y checked" headline where the stage has a denominator, and
+    #: every tool invocation (name, version, redacted command, exit
+    #: code). Defaults keep runs saved before the manifest loadable.
+    input_count: int = 0
+    output_count: int = 0
+    counts_in: dict[str, int] = Field(default_factory=dict)
+    counts_out: dict[str, int] = Field(default_factory=dict)
+    completeness: str = ""
+    completeness_reason: str = ""
+    checked_summary: str = ""
+    tools: list[dict] = Field(default_factory=list)
 
 
 class Authorization(_Model):
@@ -951,6 +965,21 @@ class RunState(_Model):
     #: end (`runner._record_ai_usage`). A hit is a call never made.
     ai_cache_hits: int = 0
     ai_cache_misses: int = 0
+    #: Delta loop (zer0x/delta.py, adopted from BBOT/reconFTW): names
+    #: discovered mid-run (crawl other-host URLs, JS backend hosts, API
+    #: bases) that were not in the enumeration. They are recorded here
+    #: as candidates - never trusted, never silently dropped - and one
+    #: bounded pass re-enters them at resolution + liveness.
+    discovered_names: list[str] = Field(default_factory=list)
+    #: Delta pass outcome: candidates, checked, alive, skipped + reason.
+    delta: dict = Field(default_factory=dict)
+    #: Per-host crawl checkpoint: hosts whose crawl finished and was
+    #: ingested + saved. A crash mid-crawl resumes after these instead
+    #: of re-crawling completed hosts (reconFTW marker-file idea).
+    crawl_completed_hosts: list[str] = Field(default_factory=list)
+    #: Adaptive-rate events (429/503 backoff, gradual recovery), copied
+    #: from the limiter at the end of the run for the report.
+    adaptive_rate_events: list[dict] = Field(default_factory=list)
 
     def host_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}

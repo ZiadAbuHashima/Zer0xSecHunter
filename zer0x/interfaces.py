@@ -265,6 +265,11 @@ class HostRateLimiter:
         self._hosts: dict[str, _Throttle] = {}
         self._groups: dict[str, float] = {}
         self._global_next = 0.0
+        #: Adaptive-rate record (reconFTW-style: halve on 429/503,
+        #: recover x1.2 per success, bounded): every backoff/recovery
+        #: that changed a host's interval, for the report. A run that
+        #: slowed down must be able to say where and why.
+        self.adaptive_events: list[dict] = []
         #: Probes run in a thread pool now; slot reservation must be atomic
         #: or two threads take the same slot. The sleep itself happens
         #: outside the lock, so waiting hosts do not block the others.
@@ -341,7 +346,15 @@ class HostRateLimiter:
             hinted = parse_retry_after(retry_after) if retry_after else None
             backoff = min(self.base_interval * (2 ** t.consecutive_blocks), self.max_interval)
             cooldown = min(hinted if hinted is not None else backoff, self.retry_after_cap_s)
+            before = t.interval
             t.interval = min(t.interval * 2, self.max_interval)
+            if t.interval != before:
+                self.adaptive_events.append({
+                    "host": host, "status": status_code, "action": "backoff",
+                    "interval_before_s": round(before, 4),
+                    "interval_after_s": round(t.interval, 4),
+                    "cooldown_s": round(cooldown, 3),
+                })
             t.next_at = now + cooldown
             self._mark_group(group, now + cooldown)
             if t.consecutive_blocks >= self.block_after_consecutive:
@@ -351,7 +364,18 @@ class HostRateLimiter:
             return ResponseVerdict.SLOW_DOWN
 
         t.consecutive_blocks = 0
-        t.interval = self.base_interval
+        # Gradual recovery (x1.2 per success, reconFTW-style), not an
+        # instant reset: a host that just rate-limited us earns its
+        # rate back, it does not get hammered again on the next reply.
+        if t.interval > self.base_interval:
+            before = t.interval
+            t.interval = max(self.base_interval, t.interval / 1.2)
+            self.adaptive_events.append({
+                "host": host, "status": status_code, "action": "recover",
+                "interval_before_s": round(before, 4),
+                "interval_after_s": round(t.interval, 4),
+                "cooldown_s": 0.0,
+            })
         return ResponseVerdict.OK
 
     def _mark_group(self, group: str | None, until: float) -> None:
@@ -742,6 +766,12 @@ class StageContext:
     #: logical tool -> verified binary path ("" = missing/unverified, fall
     #: back). Empty in hand-built unit contexts: logical names are used.
     tool_binaries: dict = field(default_factory=dict)
+    #: Manifest recording (zer0x/manifest.py): every external tool
+    #: invocation in this run, appended by RecordingToolRunner;
+    #: PipelineRunner slices it per stage. Empty in hand-built contexts.
+    tool_invocations: list = field(default_factory=list)
+    #: logical tool -> verified version string, for the manifest.
+    tool_versions: dict = field(default_factory=dict)
 
     def kiterunner_wordlist(self) -> str:
         """The configured Kiterunner wordlist path, or "" when there is none."""
@@ -809,6 +839,29 @@ class PipelineRunner:
         if actual != expected:
             raise ValueError(f"stages out of order: {actual} vs {expected}")
 
+    def _fill_manifest(self, run: StageRun, *, counts_in: dict,
+                       invocations_from: int, summary: str = "") -> None:
+        """Manifest fields for one stage run (zer0x/manifest.py).
+
+        Counts in/out, completeness verdict + reason, the "X of Y
+        checked" headline, and the tool invocations this stage made.
+        Recording only - it never changes what the stage did.
+        """
+        from .manifest import checked_summary, completeness, snapshot_counts
+
+        run.counts_in = dict(counts_in)
+        run.counts_out = snapshot_counts(self.ctx.state)
+        run.input_count = int(counts_in.get("hosts", 0))
+        run.output_count = int(run.count)
+        verdict, reason = completeness(run.status.value, run.notes, run.error)
+        run.completeness = verdict
+        run.completeness_reason = reason
+        run.checked_summary = checked_summary(
+            run.stage.value, input_count=run.input_count,
+            output_count=run.output_count, summary=summary)
+        invocations = getattr(self.ctx, "tool_invocations", []) or []
+        run.tools = [dict(row) for row in invocations[invocations_from:]]
+
     def run(self) -> list[Artifact]:
         self._order_ok()
         state = self.ctx.state
@@ -851,11 +904,17 @@ class PipelineRunner:
                     count=len(state.hosts),
                 )
                 if self._ask(stage, ready) == "skip":
+                    from .manifest import snapshot_counts
+
                     run = StageRun(
                         stage=stage.name, status=StageStatus.SKIPPED,
                         started_at=utcnow(), finished_at=utcnow(), count=0,
                         notes=["skipped by operator at checkpoint"],
                     )
+                    self._fill_manifest(
+                        run, counts_in=snapshot_counts(state),
+                        invocations_from=len(
+                            getattr(self.ctx, "tool_invocations", []) or []))
                     self.store.record_stage(run)
                     self.ctx.state.stage_runs.append(run)
                     artifacts.append(Artifact(
@@ -865,6 +924,11 @@ class PipelineRunner:
                     if console is not None:
                         console.warn(f"[{stage.name.value}] skipped by operator")
                     continue
+            from .manifest import snapshot_counts
+
+            counts_in = snapshot_counts(state)
+            invocations_from = len(
+                getattr(self.ctx, "tool_invocations", []) or [])
             run = StageRun(stage=stage.name, status=StageStatus.RUNNING, started_at=utcnow())
             self.store.record_stage(run)
             index = list(PipelineStage).index(stage.name) + 1
@@ -881,6 +945,8 @@ class PipelineRunner:
                 run.status = StageStatus.BUDGET_EXHAUSTED
                 run.error = str(exc)
                 run.finished_at = utcnow()
+                self._fill_manifest(run, counts_in=counts_in,
+                                    invocations_from=invocations_from)
                 self.store.record_stage(run)
                 if console is not None:
                     console.stage_failed(stage.name.value,
@@ -891,6 +957,8 @@ class PipelineRunner:
                 run.status = StageStatus.FAILED
                 run.error = f"{type(exc).__name__}: {exc}"
                 run.finished_at = utcnow()
+                self._fill_manifest(run, counts_in=counts_in,
+                                    invocations_from=invocations_from)
                 self.store.record_stage(run)
                 self.ctx.state.stage_runs.append(run)
                 try:  # state saved, so a re-run resumes instead of restarting
@@ -906,6 +974,8 @@ class PipelineRunner:
                 run.status = StageStatus.FAILED
                 run.error = "stage returned an artifact it did not declare"
                 run.finished_at = utcnow()
+                self._fill_manifest(run, counts_in=counts_in,
+                                    invocations_from=invocations_from)
                 self.store.record_stage(run)
                 raise ArtifactMismatch(f"{stage.name.value} returned {artifact.kind.value}")
             run.status = StageStatus.DONE
@@ -913,6 +983,9 @@ class PipelineRunner:
             run.notes = list(artifact.notes)[:24]
             run.artifact_digest = artifact.digest
             run.finished_at = utcnow()
+            self._fill_manifest(run, counts_in=counts_in,
+                                invocations_from=invocations_from,
+                                summary=artifact.summary)
             self.store.record_stage(run)
             self.ctx.state.stage_runs.append(run)
             artifacts.append(artifact)
@@ -929,6 +1002,8 @@ class PipelineRunner:
                      if any(marker in note.lower() for marker in markers)),
                     "")
                 parts = [artifact.summary] if artifact.summary else []
+                if run.checked_summary and run.checked_summary not in parts:
+                    parts.append(run.checked_summary)
                 if warning:
                     parts.append(f"INCOMPLETE: {warning[:140]}")
                 console.stage_done(

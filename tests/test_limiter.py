@@ -66,12 +66,24 @@ def test_plain_403_is_not_a_ban_on_first_sight():
     assert not limiter.is_blocked("a.example.com")
 
 
-def test_success_resets_the_interval():
+def test_success_recovers_the_interval_gradually():
+    # Intentional change (adaptive rate, reconFTW-style): one success
+    # no longer resets the interval instantly - a host that just
+    # rate-limited us earns its rate back x1.2 per success, bounded
+    # below by the base interval. Instant reset re-hammered the host
+    # on the very next request.
     limiter, _ = make()
     limiter.note_response("a.example.com", 429, retry_after="1")
     limiter.note_response("a.example.com", 200)
     limiter.acquire("a.example.com")
+    # base 0.1 -> backoff 0.2 -> one success 0.2/1.2
+    assert limiter.acquire("a.example.com") == pytest.approx(0.2 / 1.2, abs=1e-6)
+    for _ in range(10):
+        limiter.note_response("a.example.com", 200)
+    limiter.acquire("a.example.com")
     assert limiter.acquire("a.example.com") == pytest.approx(0.1, abs=1e-6)
+    actions = [e["action"] for e in limiter.adaptive_events]
+    assert actions[0] == "backoff" and "recover" in actions
 
 
 def test_shared_edge_cooldown_applies_to_siblings():

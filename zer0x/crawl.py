@@ -236,11 +236,17 @@ def looks_like_api(url: str) -> bool:
 
 
 def _key(url: str) -> str:
-    parts = urlsplit(url)
-    path = parts.path or "/"
-    if path != "/" and path.endswith("/"):
-        path = path.rstrip("/")
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
+    """Exact-duplicate key: the URL string itself, nothing normalised.
+
+    Operator rule: remove only completely identical duplicate links,
+    never similar ones. `/users/1` and `/users/2`, `?id=1` and
+    `?id=2`, `/a` and `/a/` can be different endpoints/parameters
+    and are ALL kept. Trailing-slash / query-order / fragment
+    normalisation would merge distinct URLs, so there is none here:
+    when in doubt, keep both. (Endpoint *grouping* for the inventory
+    is `normalize.endpoint_key`, which keeps every raw URL.)
+    """
+    return (url or "").strip()
 
 
 def split_urls(urls: list[str], *, host: str, gate=None, max_per_bucket: int = 0) -> CrawlSplit:

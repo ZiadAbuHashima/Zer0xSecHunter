@@ -268,6 +268,20 @@ class CrawlStage:
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
                 continue
+            # Per-host crawl checkpoint (reconFTW marker idea): a host
+            # whose crawl finished, was ingested and saved is not
+            # re-crawled when the stage resumes after a crash. Its
+            # URLs are already in state; re-crawling would only spend
+            # the budget again and risk the same freeze twice.
+            if plan.host in (state.crawl_completed_hosts or []):
+                notes.append(
+                    f"{plan.host}: crawl already completed in this run "
+                    "(per-host checkpoint), not re-crawled")
+                collected.extend(
+                    url for url, page in state.pages.items()
+                    if page.host == plan.host and url not in collected)
+                external = True
+                continue
             console = getattr(ctx, "console", None)
             if console is not None:
                 console.progress("crawl", index, len(plans), f"hosts crawled ({plan.host})")
@@ -290,6 +304,14 @@ class CrawlStage:
             if not rows:
                 continue
             self._ingest(ctx, plan, rows, notes, collected)
+            # Checkpoint AFTER ingest: mark + save, so a crash on the
+            # next host resumes after this one.
+            if plan.host not in state.crawl_completed_hosts:
+                state.crawl_completed_hosts.append(plan.host)
+            try:
+                ctx.store.save(state)
+            except Exception:
+                pass  # checkpoint is best-effort; ingest already wrote rows
         state.tool_paths[PipelineStage.CRAWL.value] = (
             ToolPath.EXTERNAL.value if external else ToolPath.BUILTIN.value
         )
@@ -472,6 +494,12 @@ class CrawlStage:
         """Pre-crawl URLs into the inventory, bucketed like crawl output."""
         state = ctx.state
         split = split_urls(urls, host=host.split(":")[0], gate=ctx.gate)
+        for url in split.other_hosts:
+            from urllib.parse import urlsplit as _split
+
+            name = (_split(url).hostname or "").lower().rstrip(".")
+            if name and name not in state.discovered_names:
+                state.discovered_names.append(name)
         added = 0
         for url in split.pages + split.api:
             source = by_source.get(url, "robots")
@@ -647,6 +675,11 @@ class CrawlStage:
             if netloc != host_name and not netloc.endswith("." + host_name):
                 if netloc and ctx.gate is not None and ctx.gate.check(url).allowed:
                     other_hosts += 1
+                    # Delta candidate: recorded, never crawled inline
+                    # and never trusted - it re-enters at resolution +
+                    # liveness in the one bounded delta pass.
+                    if netloc not in state.discovered_names:
+                        state.discovered_names.append(netloc)
                 else:
                     out_of_scope += 1
                 continue
@@ -705,8 +738,16 @@ class CrawlStage:
                 keep(url)
         if out_of_scope:
             notes.append(f"{plan.host}: {out_of_scope} URLs refused by the scope gate")
+        if duplicates:
+            # Exact duplicates only. Similar URLs (different parameter
+            # value, path segment or query) are different endpoints
+            # and are all kept - never shape/similarity-deduped.
+            notes.append(
+                f"{plan.host}: {duplicates} exact duplicate URL(s) removed "
+                f"of {total} rows; similar URLs all kept")
         if other_hosts:
-            notes.append(f"{plan.host}: {other_hosts} URLs on other in-scope hosts")
+            notes.append(f"{plan.host}: {other_hosts} URLs on other in-scope hosts "
+                         "(names recorded for the delta pass)")
         if page_budget_hit:
             notes.append(f"{plan.host}: page budget reached, crawl truncated")
         if any(truncated.values()):

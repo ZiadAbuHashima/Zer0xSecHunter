@@ -1051,9 +1051,17 @@ def build_context(
     # Verified binary discovery (alternative names + config overrides):
     # stages invoke these paths, or fall back when "" — never a
     # wrong-identity binary like the Python httpx stub.
-    from .toolpaths import binary_map
+    from .manifest import RecordingToolRunner
+    from .toolpaths import resolved_maps
 
     overrides = dict(getattr(tool_config, "tools", {}) or {})
+    tool_binaries, tool_versions = resolved_maps(overrides)
+    # Manifest recording wraps whichever runner the run uses (real or
+    # injected): every invocation is recorded with tool, version and
+    # redacted command. The executor shares the wrapper, so retries
+    # are recorded too.
+    invocations: list = []
+    runner = RecordingToolRunner(runner, invocations, tool_versions)
     ctx = StageContext(
         state=state,
         store=store,
@@ -1069,7 +1077,9 @@ def build_context(
         single_shot=single_shot,
         tool_config=tool_config,
         console=console,
-        tool_binaries=binary_map(overrides),
+        tool_binaries=tool_binaries,
+        tool_invocations=invocations,
+        tool_versions=tool_versions,
     )
     ctx.executor = Executor(
         tools=runner, limiter=limiter, budget=budget, ai=ai,
@@ -1093,6 +1103,19 @@ def new_state(config: RunConfig) -> RunState:
     )
     state.advisory_feed = config.advisory_feed or ""
     return state
+
+
+def _run_stages(store, ctx, stages, checkpoint, console) -> None:
+    PipelineRunner(
+        store=store, ctx=ctx, stages=stages,
+        checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
+    ).run()
+
+
+def _run_delta(ctx) -> None:
+    from .delta import run_delta_pass
+
+    run_delta_pass(ctx)
 
 
 def run_pipeline(
@@ -1181,13 +1204,9 @@ def run_pipeline(
         # already-applied decisions make it a no-op (plan finds nothing
         # left to ask).
         state.ai_single_shot = True
-        runner = PipelineRunner(
-            store=store,
-            ctx=ctx,
-            stages=stages[:-1],
-            checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
-        )
-        runner.run()
+        _run_stages(store, ctx, stages[:9], checkpoint, console)
+        _run_delta(ctx)
+        _run_stages(store, ctx, stages[9:-1], checkpoint, console)
         from .singleshot import run_single_shot
 
         outcome = run_single_shot(ctx)
@@ -1200,14 +1219,17 @@ def run_pipeline(
         )
         runner.run()
     else:
-        runner = PipelineRunner(
-            store=store,
-            ctx=ctx,
-            stages=stages,
-            checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
-        )
-        runner.run()
+        # Delta loop as orchestration, not a twelfth stage: stages
+        # through API discovery, one bounded delta pass for names
+        # discovered mid-run, then correlate + report. Stage order,
+        # checkpoints and flags are unchanged.
+        _run_stages(store, ctx, stages[:9], checkpoint, console)
+        _run_delta(ctx)
+        _run_stages(store, ctx, stages[9:], checkpoint, console)
     _record_ai_usage(state, ctx, ai)
+    limiter = getattr(ctx, "limiter", None)
+    if limiter is not None and getattr(limiter, "adaptive_events", None):
+        state.adaptive_rate_events = [dict(e) for e in limiter.adaptive_events]
     # Final write-through: the report stage's own decisions (and any the
     # stages left in memory) must be in run.db, or a later `zer0x report`
     # rebuilds a poorer report than the one the run just wrote.

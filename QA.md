@@ -600,3 +600,75 @@ Tests: `tests/test_liveness_crawl_boundary.py` (9-host scenario:
 http_error; silent filtered; dnsx-without-wildcard-field; crawl
 skips dead host, moves on, no builtin retry). No time limits were
 added as a fix, per operator instruction.
+
+## Research adoption (v1.7) — BBOT / reconFTW / Osmedeus / puredns / PD
+
+Source: `research_notes/recon-tools-pipeline-techniques-20261211-1059`
+(web-derived; flags verified against codebase conventions, not assumed
+present on the operator's Kali). Adopted, lowest-risk first, without
+changing stage order, `-d`/`-s`, the y/s/n checkpoint, or the ALIVE
+definition (distinct 2xx/3xx vs the wildcard baseline):
+
+1. **Per-stage manifest** (reconFTW checkpoints + report.json, Osmedeus
+   run records): `zer0x/manifest.py`. Every stage records counts
+   in/out, completeness complete|partial|truncated|skipped|failed +
+   reason, "X of Y checked" where a denominator exists, and each tool
+   invocation (logical name, verified version, redacted command -
+   auth header values and key-shaped strings masked, exit code,
+   duration, truncated flag). Surfaced in report coverage table +
+   JSON and the CLI finish line.
+2. **Bounded delta loop** (BBOT's feedback critique, reconFTW delta
+   probes): `zer0x/delta.py`. Names discovered mid-run (crawl
+   other-host URLs, pre-crawl discovery, JS backend hosts/API bases,
+   endpoint raw URLs) re-enter ONCE at resolution + liveness between
+   api_discovery and correlate. Scope-gated in Python, exact-deduped,
+   capped at 50 and by max_hosts, excess recorded in
+   `state.delta.skipped_names`. No recursion; delta hosts are probed
+   only, not crawled/portscanned this run (stated in report). Skipped
+   entirely in `-d` scope-only mode and when the operator skipped
+   liveness. Orchestration, not a 12th stage.
+3. **Exact-duplicate-only URL removal** (operator rule, overriding the
+   research's uro shape dedup / katana `-iqp`/`-fsu`/`-pcs`): only
+   byte-identical URLs are removed, count recorded in crawl notes.
+   `crawl.split_urls` no longer normalises trailing slash/fragment/
+   case - `/a` vs `/a/`, `?id=1` vs `?id=2`, `/users/1` vs
+   `/users/2` are all kept. Endpoint grouping (`endpoint_key`) still
+   groups for the inventory but keeps every raw URL.
+4. **Per-host crawl checkpoint** (reconFTW markers):
+   `state.crawl_completed_hosts`; a host ingested + saved is not
+   re-crawled on resume. Per-host katana rate already existed
+   (`rps_per_host`); no time limits added.
+5. **Portscan on deduplicated IPs** (reconFTW/BBOT/PD): naabu targets
+   unique IPs (hostname fallback when unresolved), ports attributed
+   to every host sharing the IP with a note; nmap once per unique
+   (IP, open-port set), findings merged into all sharing hosts.
+   Cross-stage concurrency was already capped (shared ConcurrencyGate
+   + sequential stages + sequential nmap); documented, not re-capped.
+6. **Adaptive rate** (reconFTW halve/recover): GovernedClient now
+   wires 429/503 into `HostRateLimiter.note_response` (it existed
+   unwired); interval doubles on backoff, recovers x1.2 per success
+   (was instant reset - test updated intentionally), events recorded
+   on the limiter -> `state.adaptive_rate_events` -> report. Plain
+   403 is NOT wired (often a real app answer; hard-blocking loses
+   coverage). httpx now receives `-rl <global_rps>` (builder already
+   supported it).
+7. **Auditable rejects** (puredns `--write-wildcards`, BBOT
+   `_wildcard.*`): report payload `rejects` + Markdown table list
+   EVERY non-answering host (wildcard_suspect, filtered, nxdomain,
+   out_of_scope, blocked, discovered/unchecked) with state, reason,
+   sources, IPs. Previously wildcard_suspect/resolved/discovered/
+   out_of_scope/blocked appeared in neither `hosts` nor `silent`.
+
+Deliberately NOT adopted: shape/simhash dedup and katana similarity
+flags (drop distinct URLs - operator rule; also unverified on katana
+1.8.0), crawl time limits (operator rule), BBOT recursive event
+architecture / Axiom fleet (would break the workflow), LLM candidate
+generation or reporting changes (AI stays at the edges with existing
+caps), dnsx `-auto-wildcard` and other unverified flags, HackerOne
+export / diff mode (previously rejected by operator).
+
+Tests: `tests/test_research_adoption.py` (10 new). Intentional test
+updates: `test_crawl.py` trailing-slash collapse -> exact-only rule;
+`test_limiter.py` instant reset -> gradual x1.2 recovery. Full suite:
+719 passed (was 709). Untested on real Kali: delta pass against a
+real target, manifest versions from real binaries, naabu IP targets.

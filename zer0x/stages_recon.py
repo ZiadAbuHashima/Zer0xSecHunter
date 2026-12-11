@@ -581,7 +581,9 @@ class LivenessStage:
             started = time.monotonic()
             result = _run_tool(
                 ctx,
-                [binary, *httpx_args(state.profile), "-l", str(target_file)],
+                [binary, *httpx_args(state.profile,
+                                     rate=state.budgets.global_rps),
+                 "-l", str(target_file)],
                 host=targets[0].host,
             )
             notes.append(f"httpx ({binary}) took {time.monotonic() - started:.1f}s "
@@ -957,8 +959,23 @@ class PortScanStage:
         coverage_note = ""
         binary = binary_for(ctx, "naabu")
         result = None
+        # Scan deduplicated IPs, not hostnames (reconFTW/BBOT/PD
+        # practice): twelve names on one CDN/shared IP are one scan,
+        # not twelve - re-scanning the same IP per name is how a local
+        # VM gets flooded. Ports found on an IP are attributed to
+        # every host sharing it, and the sharing is noted. Hosts with
+        # no resolved IP keep their hostname as the target.
+        def _scan_key(host: Host) -> str:
+            return host.ips[0] if host.ips else host.host
+
+        ip_targets = sorted({_scan_key(h) for h in hosts})
+        if len(ip_targets) < len(hosts):
+            notes.append(
+                f"portscan targets deduplicated by IP: {len(hosts)} hosts "
+                f"-> {len(ip_targets)} unique IP/host target(s); ports are "
+                "attributed to every host sharing the IP")
         if binary:
-            target_file = _write_targets(ctx, "naabu", [h.host for h in hosts])
+            target_file = _write_targets(ctx, "naabu", ip_targets)
             result = _run_tool(
                 ctx,
                 [binary, *naabu_args(exclude_cdn=state.profile.exclude_cdn_ports), "-list", str(target_file)],
@@ -971,7 +988,7 @@ class PortScanStage:
             used = True
             for host in hosts:
                 known = {finding.port for finding in host.ports}
-                for port in naabu_ports.get(host.host, []):
+                for port in naabu_ports.get(_scan_key(host), naabu_ports.get(host.host, [])):
                     if port not in known:
                         host.ports.append(PortFinding(port=port))
                 host.ports.sort(key=lambda finding: finding.port)
@@ -990,7 +1007,7 @@ class PortScanStage:
             builtin_recheck = True
             for host in hosts:
                 known = {finding.port for finding in host.ports}
-                for port in naabu_ports.get(host.host, []):
+                for port in naabu_ports.get(_scan_key(host), naabu_ports.get(host.host, [])):
                     if port not in known:
                         host.ports.append(PortFinding(port=port))
                 ctx.store.upsert_host(host)
@@ -1081,18 +1098,38 @@ class PortScanStage:
             notes.append("nmap did not run: services are named from the HTTP answer only")
             _warn(ctx, "[portscan] nmap did not run - no service versions. "
                        "Check PATH / run zer0x doctor")
-        for done, host in enumerate(targets if nmap_binary else [], 1):
-            open_ports = sorted({finding.port for finding in host.ports})
-            _progress(ctx, "portscan", done, len(targets),
+        # One nmap call per unique (IP, open-port set): hosts sharing
+        # an IP share the fingerprint instead of re-scanning the same
+        # address per name. Findings are merged into every host in
+        # the group; a host with its own IP/ports keeps its own call.
+        nmap_groups: list[tuple[str, tuple[int, ...], list[Host]]] = []
+        _group_index: dict[tuple[str, tuple[int, ...]], int] = {}
+        for host in targets:
+            ports_key = tuple(sorted({finding.port for finding in host.ports}))
+            key = (_scan_key(host), ports_key)
+            if key in _group_index:
+                nmap_groups[_group_index[key]][2].append(host)
+            else:
+                _group_index[key] = len(nmap_groups)
+                nmap_groups.append((key[0], ports_key, [host]))
+        if len(nmap_groups) < len(targets):
+            notes.append(
+                f"nmap deduplicated by IP: {len(targets)} hosts -> "
+                f"{len(nmap_groups)} unique IP/port-set call(s)")
+        for done, (scan_target, ports_key, group_hosts) in enumerate(
+                nmap_groups if nmap_binary else [], 1):
+            host = group_hosts[0]
+            open_ports = list(ports_key)
+            _progress(ctx, "portscan", done, len(nmap_groups),
                       f"nmap hosts ({host.host}, {len(open_ports)} ports)")
-            out = ctx.workdir / f"nmap-{host.host.replace(':', '_')}.xml"
+            out = ctx.workdir / f"nmap-{scan_target.replace(':', '_')}.xml"
             try:
                 # --host-timeout is 60s; 90s of executor ceiling covers
                 # startup without letting one host hang the stage.
                 result = _run_tool(
                     ctx,
                     [nmap_binary, *nmap_service_args(open_ports),
-                     "-oX", str(out), host.host],
+                     "-oX", str(out), scan_target],
                     host=host.host,
                     timeout_s=90.0,
                 )
@@ -1123,11 +1160,14 @@ class PortScanStage:
             ]
             if findings:
                 # Merge, never drop: a port naabu/tcp_scan found open stays
-                # even if nmap did not report it back.
-                by_port = {finding.port: finding for finding in host.ports}
-                by_port.update({finding.port: finding for finding in findings})
-                host.ports = [by_port[port] for port in sorted(by_port)]
-                ctx.store.upsert_host(host)
+                # even if nmap did not report it back. Every host sharing
+                # this IP/port-set gets the same fingerprint.
+                for group_host in group_hosts:
+                    by_port = {finding.port: finding for finding in group_host.ports}
+                    by_port.update({finding.port: finding.model_copy()
+                                    for finding in findings})
+                    group_host.ports = [by_port[port] for port in sorted(by_port)]
+                    ctx.store.upsert_host(group_host)
         state.tool_paths[PipelineStage.PORTSCAN.value] = (
             ToolPath.EXTERNAL.value if (used or nmap_ran) else ToolPath.BUILTIN.value
         )
