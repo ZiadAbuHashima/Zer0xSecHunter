@@ -114,6 +114,10 @@ class Executor:
     # -- remedies ------------------------------------------------------- #
 
     def _remedy(self, result: ToolResult, *, host: str, tool: str) -> tuple[AiAction, str]:
+        if getattr(result, "truncated", False) or "output_cap" in str(result.note):
+            # Retrying a tool we just stopped for flooding output would
+            # flood again. Keep the partial result, record the cap.
+            return AiAction.STOP_TOOL, "output cap reached: partial output kept, not retried"
         known = match_known_error(result.stderr_tail)
         if known is not None:
             return known.remedy, known.note

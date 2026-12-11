@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .recon import resolve_name
+from .recon import resolve_name, resolve_status
 from .state import Confidence, TakeoverSuspect
 
 
@@ -74,18 +74,30 @@ def service_for_cname(cname: str) -> TakeoverService | None:
     return None
 
 
-def _target_resolves(target: str, *, resolve=None) -> bool:
-    """Does the CNAME target have an address? A resolver callable (for tests)
-    takes a hostname and returns (ips, cnames); the default is recon.resolve_name."""
-    fn = resolve or resolve_name
+def _target_resolves(target: str, *, resolve=None) -> bool | None:
+    """Does the CNAME target have an address? True / False / None=unknown.
+
+    Unknown matters: a temporary resolver failure is not NXDOMAIN.
+    Calling it "does not resolve" manufactures a takeover suspect out
+    of a busy resolver - a false positive. A resolver callable (for
+    tests) takes a hostname and returns (ips, cnames); an exception
+    from it is unknown, never False. The default path distinguishes
+    temporary failures via recon.resolve_status.
+    """
+    if resolve is None:
+        ips, _cnames, status = resolve_status(target)
+        if status in ("temporary", "error"):
+            return None
+        return bool(ips)
     try:
-        ips, _cnames = fn(target)
+        ips, _cnames = resolve(target)
     except Exception:
-        return False
+        return None
     return bool(ips)
 
 
-def deterministic_check(host: str, cnames: list[str], *, resolve=None) -> TakeoverSuspect | None:
+def deterministic_check(host: str, cnames: list[str], *, resolve=None,
+                        notes: list[str] | None = None) -> TakeoverSuspect | None:
     """One host, judged by DNS alone. None means "not a suspect by this rule".
 
     The rule needs all three: a CNAME, a known-takeoverable service, and a
@@ -96,7 +108,17 @@ def deterministic_check(host: str, cnames: list[str], *, resolve=None) -> Takeov
         service = service_for_cname(cname)
         if service is None:
             continue
-        if _target_resolves(cname, resolve=resolve):
+        resolves = _target_resolves(cname, resolve=resolve)
+        if resolves is None:
+            # Not checked, not a suspect, and not silent: the operator
+            # is told this CNAME still needs a manual look.
+            if notes is not None:
+                notes.append(
+                    f"takeover check inconclusive for {host} -> {cname} "
+                    f"({service.service}): resolver failure, not NXDOMAIN - "
+                    "check by hand")
+            continue
+        if resolves:
             continue
         return TakeoverSuspect(
             host=host,
@@ -114,7 +136,8 @@ def deterministic_check(host: str, cnames: list[str], *, resolve=None) -> Takeov
     return None
 
 
-def check_all(state, *, resolve=None) -> list[TakeoverSuspect]:
+def check_all(state, *, resolve=None,
+              notes: list[str] | None = None) -> list[TakeoverSuspect]:
     """The deterministic check over every discovered subdomain in the state.
 
     The apex itself is excluded: it is not a subdomain, and a CNAME on it
@@ -132,12 +155,29 @@ def check_all(state, *, resolve=None) -> list[TakeoverSuspect]:
     # ask them in parallel (bounded), keep the sorted order in the result.
     from concurrent.futures import ThreadPoolExecutor
 
+    # Per-host note lists, merged in candidate (sorted) order after the
+    # pool: workers never append to a shared list, so neither results
+    # nor notes depend on completion order. A worker that raises is
+    # recorded as inconclusive for that host, never dropped silently
+    # and never allowed to kill the other checks.
+    def _check(host):
+        host_notes: list[str] = []
+        try:
+            suspect = deterministic_check(
+                host.host, list(host.cnames), resolve=resolve, notes=host_notes)
+        except Exception as exc:  # one bad host must not lose the rest
+            host_notes.append(
+                f"takeover check failed for {host.host} "
+                f"({type(exc).__name__}): not checked, check by hand")
+            suspect = None
+        return suspect, host_notes
+
     with ThreadPoolExecutor(max_workers=min(20, len(candidates))) as pool:
-        suspects = pool.map(
-            lambda host: deterministic_check(host.host, list(host.cnames), resolve=resolve),
-            candidates,
-        )
-        return [suspect for suspect in suspects if suspect is not None]
+        results = list(pool.map(_check, candidates))
+    if notes is not None:
+        for _suspect, host_notes in results:
+            notes.extend(host_notes)
+    return [suspect for suspect, _host_notes in results if suspect is not None]
 
 
 # --------------------------------------------------------------------------- #

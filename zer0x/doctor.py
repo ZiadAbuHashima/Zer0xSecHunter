@@ -22,9 +22,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
-#: tool -> the word its own `-version` output must contain. A binary with the
-#: right name and the wrong identity is worse than a missing one: it passes a
-#: presence check and fails at run time.
+#: tool -> identity word for the table. Verification is per-tool in
+#: toolpaths._verified: subfinder's real -version banner does not say
+#: "projectdiscovery", so it is accepted by name+semver; httpx is not
+#: (Python httpx must stay rejected). A binary with the right name and
+#: the wrong identity is worse than a missing one.
 TOOLS: dict[str, tuple[str, bool]] = {
     # tool: (word its own -version output must contain, optional?)
     "httpx": ("projectdiscovery", False),

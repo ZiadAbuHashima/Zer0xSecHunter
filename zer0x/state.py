@@ -822,7 +822,17 @@ class ScanProfile(_Model):
     #: then http) per host. 9 dead hosts at 15s x 2 sequential was the
     #: ~3-minute liveness the operator reported on Kali.
     probe_timeout_s: float = 5.0
+    #: A probe that TIMED OUT at probe_timeout_s (not refused) is retried
+    #: once at this longer timeout, so a slow-but-alive host that answers
+    #: in 6-15s is not lost to the speed cut. Refused hosts are not
+    #: retried: refusal is an answer, not slowness.
+    probe_retry_timeout_s: float = 15.0
     tcp_timeout_s: float = 2.0
+    #: Same rule for ports: a connect that timed out at tcp_timeout_s is
+    #: rechecked once at this timeout (the pre-v1.6 value), so a port
+    #: answering in 3s is not a silent false negative. Refused ports
+    #: (RST) are definitive and are not rechecked.
+    tcp_recheck_timeout_s: float = 5.0
     crawl_field_scope: str = "rdn"   # katana -fs: stay inside the root domain
     known_files: bool = True         # katana -kf all
     js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to

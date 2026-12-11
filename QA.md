@@ -459,3 +459,75 @@ Kiterunner/Subzy الحقيقيين.
 `-p` بالبورتات المفتوحة بالظبط و`-Pn` و`--host-timeout`، مفيش نداء
 لهوست من غير بورتات، هوستين كل واحد بخدماته، timeout/فشل nmap
 بيكمل المرحلة والبورتات سليمة، وسقف السوكيتات متقاس بالتوازي.
+
+## الدقة مقابل السرعة — تدقيق تغييرات v1.6 والـ portscan
+
+المشغّل سأل: هل السرعة أثّرت على دقة النتائج؟ التدقيق لقى إن الإجابة
+كانت "أيوه، في أماكن" — واتصلّحت، مش اتبرّرت:
+
+| التغيير | الحكم | الإصلاح |
+|---|---|---|
+| توازي liveness/DNS/tcp/takeover | آمن بعد إصلاح | النتائج بتتطبق بترتيب الأهداف مش ترتيب الإكمال، والملاحظات كمان؛ worker بيقع = هوسته بس unchecked ومتسمّي، مش بيضيّع الباقي ولا بيتلبّس FILTERED/NXDOMAIN. اختبار parallel == sequential. |
+| probe timeout 15→5 ثواني | كان بيضيّع هوستات بطيئة | scheme عمل timeout بيُعاد مرة واحدة بـ 15 ثانية (`probe_retry_timeout_s`)؛ الرفض (RST) إجابة ومبيُعادش، فالهوستات الميتة لسه سريعة. |
+| httpx `-timeout 5` | كان بيضيّع هوستات | أي هوست httpx مردّش عليه بيُعاد فحصه بالـ builtin probe مع إعادة البطيء، بدل ما يبقى FILTERED من غير نظرة تانية. |
+| tcp timeout 5→2 ثانية | كان بيضيّع بورتات بطيئة | `tcp_probe` بيفرّق open/closed/timeout؛ اللي عمل timeout بس بيُعاد فحصه بـ 5 ثواني (`tcp_recheck_timeout_s`)، المرفوض لأ. |
+| nmap على البورتات المفتوحة بس | حد تغطية موثّق | ملاحظة التغطية أول ملاحظة في المرحلة: naabu top-100 (CDN: ‏80,443 بس) أو قايمة builtin الـ 15 بورت بالاسم؛ أي بورت برّه دول **NOT checked** صراحة، مش false negative ساكت. |
+| سقف 50 سوكيت | آمن | السقف بيأخّر الـ probes في طابور، وانتظار السيمافور برّه مهلة الـ connect، فمبيحوّلش بورت مفتوح لـ timeout. متقاس باختبار. |
+| مهلات أدوات 180/300 وSTOP بدل إعادة التعليق | كان بيضيّع نتائج جزئية | الـ stdout الجزئي بتاع الأداة اللي علّقت بيتحفظ وبيتفسّر (subfinder/dnsx/httpx/naabu/katana)، واللي متفحصش بيُعاد بالمسار المدمج أو بيُسجّل incomplete. قبل كده الـ partial output كان بيترمي. |
+| DNS مؤقت (EAI_AGAIN) | كان false negative وfalse positive | `resolve_status` بيفرّق nxdomain عن temporary/error مع إعادة واحدة؛ المؤقت بيبقى unchecked مش NXDOMAIN، وفي فحص الـ takeover بيبقى inconclusive مش suspect. |
+
+### تحذيرات صريحة بدل النجاح السريع الكاذب
+
+من تشغيلة حقيقية: enumerate خلصت `1 item in 0.0s` (الأبيكس بس،
+subfinder مش على PATH الـ root) وشكلها نجاح سريع. دلوقتي أي fallback
+أو نتيجة جزئية بيطبع سطر تحذير واضح وقت ما يحصل (`[!] [enumerate]
+subfinder did not run ... only the apex will be scanned. Check PATH /
+run zer0x doctor`)، وسطر نتيجة المرحلة بيقول `INCOMPLETE: ...`.
+نفس الشيء لـ dnsx/naabu/httpx/katana/nmap، وللـ AI لو config.yaml
+مش موجود (`AI off: ... deterministic run only`) بدل تقدير نداءات
+لموديل مش هيتنده.
+
+## تجميد Kali عند الـ crawl — حدود موارد، مش حدود وقت
+
+المشغّل قال إن الجهاز كراش عند مرحلة crawl بهوست واحد، ورفض صراحة
+حلّ حدود الوقت: موقع فيه لينكات كتير بيحتاج دقايق شرعيًا، وحد الوقت
+بيضيّع نص الشغل. فمفيش crawl-duration cap ولا تقصير مهلة كإصلاح.
+السبب الجذري كان موارد مش وقت:
+
+- `subprocess.run(capture_output=True)` كان بيحمّل stdout الأداة كله
+  في الـ RAM وبعدين يكتبه ملف؛ katana من غير سقف URL فالمخرجات
+  مفتوحة.
+- `parse_katana_jsonl` كان بيقرا الملف كله بـ `read_text` وبيحتفظ
+  بالسجلات الخام (بما فيها الـ bodies).
+- سقف الصفحات (25/150) كان بيتطبق بعد ما katana يرجع بس، وباكتات
+  JS/files/API في الـ ingest كانت من غير سقف أصلًا.
+
+الإصلاح حدود موارد مع الحفاظ على التغطية:
+
+- مخرجات كل أداة خارجية بتتستريم لملف (مش RAM) بسقف بايتات
+  (32MB افتراضيًا، katana ‏64MB)؛ عند السقف مجموعة العمليات كلها
+  بتتقتل (أطفال katana/headless مبيعيشوش بعدها)، والجزئي بيتحفظ
+  وبيتسجل `truncated` — إيقاف أمان على استنزاف موارد، مُعلن
+  بالأعداد، مش حد ساعة ساكت.
+- katana rows بتتفلطح سطر بسطر (`iter_katana_rows`) والـ raw bodies
+  بتترمي فورًا؛ الملف الخام بيُختصر بعد التفسير فمبيملّاش الديسك.
+- الـ ingest تدريجي: dedupe أثناء الوصول، سقوف باكتات، وكل URL
+  محسوب: kept أو duplicate أو out-of-scope أو truncated بعدد صريح
+  في الملاحظات. اختبار 60 ألف URL: streaming بذاكرة محدودة
+  (tracemalloc peak أقل من 30MB) و25 صفحة kept و59,975 not kept
+  مسجلين بالعدد.
+- نفس سقف المخرجات على subfinder/httpx/naabu/dnsx وغيرهم، وتفسير
+  JSONL بقى streaming بسقف صفوف.
+- rate/concurrency بتوع katana (2 و2) زي ما هما وبيتبعتوا فعلًا من
+  `katana_args`؛ مفيش flags جديدة مخترعة لkatana.
+
+### تحقق الأدوات: بانر subfinder الحقيقي
+
+من `doctor` على Kali المشغّل (root): httpz/katana/dnsx/naabu/nmap
+كلهم ok، لكن subfinder الحقيقي 2.17.0 اترفض لأن مخرجات `-version`
+بتاعته مفيهاش كلمة `projectdiscovery` — وده سبب إن enumerate لقت
+هوست واحد. التحقق بقى لكل أداة بدليل: `projectdiscovery` بيعدّي
+دايمًا، وsubfinder/katana/dnsx/naabu بيعدّوا ببانر بيذكر اسم الأداة
+مع semver. httpx مستثنى عمدًا: Python httpx بيذكر اسمه وإصداره
+برضه، ولازم يفضل مرفوض (متجرب). ثنائي غلط عشوائي تحت اسم
+subfinder بيترفض برضه (متجرب).

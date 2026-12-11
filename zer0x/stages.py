@@ -29,8 +29,8 @@ from .apidetect import (
     probe_plan,
     spec_probe_urls,
 )
-from .crawl import js_record, page_record, plan_run, split_urls
-from .inventory import collect_parameters, file_record, parameters_from_html
+from .crawl import is_js_url, js_record, looks_like_api, page_record, plan_run, split_urls
+from .inventory import collect_parameters, file_record, is_file_url, parameters_from_html
 from .simplecrawl import crawl as simple_crawl
 from .toolargs import kiterunner_args
 from .jsintel import (
@@ -57,24 +57,57 @@ from .state import (
 
 CRAWL_TIMEOUT_S = 300.0  # per host; was 900s, one hung katana stalled the stage
 
+#: Katana RESOURCE bounds - deliberately not a crawl time limit. The
+#: operator rejected time limits: a site with many links legitimately
+#: needs minutes, and a clock cap silently loses half the links. What
+#: froze the VM was unbounded resources: stdout loaded into RAM, raw
+#: JSONL parsed whole, buckets uncapped. So output streams to disk,
+#: rows are flattened one line at a time (raw bodies discarded), raw
+#: output is truncated after parsing, and only a runaway-output safety
+#: stop (rows/bytes below) can cut a crawl - reported as truncated
+#: with counts, partial results kept, never as complete.
+KATANA_MAX_ROWS = 100_000
+KATANA_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 
-def parse_katana_jsonl(path: str | Path | None) -> list[dict]:
-    """katana -jsonl: one object per URL, with the request and the response.
 
-    Empty/missing/directory path -> []: Path("") is Path("."), which
-    exists() and then crashes read_text() with IsADirectoryError.
+def parse_katana_jsonl_capped(
+        path: str | Path | None, *, max_records: int = 0) -> tuple[list[dict], bool]:
+    """Stream katana JSONL, stopping at `max_records` (0 = no row cap).
+
+    Never loads the whole file into memory: one line at a time, and a
+    line longer than 1MB is skipped rather than parsed. Returns
+    (records, truncated). Empty/missing/directory path -> ([], False):
+    Path("") is Path("."), which exists() and then crashes read_text()
+    with IsADirectoryError.
     """
-    from .recon import read_stdout_text
+    from .recon import readable_file
 
+    file = readable_file(path)
+    if file is None:
+        return [], False
     records: list[dict] = []
-    for line in read_stdout_text(path).splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            records.append(json.loads(line))
-        except ValueError:
-            continue
+    truncated = False
+    with open(file, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if len(line) > 1_000_000:
+                continue
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if max_records and len(records) >= max_records:
+                truncated = True
+                break
+            records.append(record)
+    return records, truncated
+
+
+def parse_katana_jsonl(path: str | Path | None, *, max_records: int = 0) -> list[dict]:
+    """katana -jsonl: one object per URL, with the request and the response."""
+    records, _truncated = parse_katana_jsonl_capped(path, max_records=max_records)
     return records
 
 
@@ -91,6 +124,36 @@ def katana_row(record: dict) -> dict:
         "content_type": str(content_type).split(";")[0].strip(),
         "depth": int(record.get("depth") or 0),
     }
+
+
+def iter_katana_rows(path: str | Path | None, *, max_records: int = 0):
+    """Yield flattened katana rows one line at a time.
+
+    The raw record (request/response/body) is discarded as soon as its
+    four kept facts are extracted, so memory stays bounded no matter
+    how large the crawl output is. A line over 1MB is skipped.
+    """
+    from .recon import readable_file
+
+    file = readable_file(path)
+    if file is None:
+        return
+    kept = 0
+    with open(file, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if len(line) > 1_000_000:
+                continue
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if max_records and kept >= max_records:
+                return
+            kept += 1
+            yield katana_row(record)
 
 
 def _in_scope_host(host: str, state) -> bool:
@@ -294,6 +357,11 @@ class CrawlStage:
             for url in wayback:
                 discovered.append((url, "wayback"))
             if discovered:
+                if len(discovered) > 500:
+                    notes.append(
+                        f"{host_name}: pre-crawl discovery truncated at 500 URLs "
+                        f"(cap); {len(discovered)} were found")
+                    discovered = discovered[:500]
                 urls = dedup_urls(
                     [url for url, _s in discovered],
                     existing=set(state.pages),
@@ -337,7 +405,7 @@ class CrawlStage:
             from .recon import read_stdout_text
 
             text = read_stdout_text(getattr(result, "stdout_path", None))
-            urls = parse_tool_url_list(text)
+            urls = parse_tool_url_list(text)[: limit * 2]
             if urls:
                 break
         if not urls and ctx.fetcher is not None:
@@ -397,6 +465,12 @@ class CrawlStage:
     # -- sources -------------------------------------------------------- #
 
     def _rows_from_tool(self, ctx: StageContext, plan, notes: list[str]) -> list[dict] | None:
+        console = getattr(ctx, "console", None)
+
+        def warn(message: str) -> None:
+            if console is not None:
+                console.warn(message)
+
         try:
             # The seed is the URL liveness actually reached, scheme and port
             # included. Hardcoding https made every plain-HTTP host fail the TLS
@@ -412,21 +486,58 @@ class CrawlStage:
 
             binary = binary_for(ctx, "katana")
             if not binary:
+                notes.append(f"{plan.host}: katana did not run (not found), "
+                             "falling back to the built-in crawl")
+                warn(f"[crawl] katana did not run for {plan.host} - builtin "
+                     "crawl fallback. Check PATH / run zer0x doctor")
                 return None
+            row_cap = KATANA_MAX_ROWS
+            byte_cap = KATANA_MAX_OUTPUT_BYTES
+            run_kwargs = {}
+            try:
+                import inspect
+
+                if "max_output_bytes" in inspect.signature(ctx.tools.run).parameters:
+                    run_kwargs["max_output_bytes"] = byte_cap
+            except (TypeError, ValueError):
+                pass
             result = ctx.tools.run(
                 [binary, *plan.args, "-u", seed],
                 host=plan.host,
                 timeout_s=CRAWL_TIMEOUT_S,
+                **run_kwargs,
             )
         except BudgetExhausted:
             raise
         except Exception as exc:
             notes.append(f"{plan.host}: crawl failed ({type(exc).__name__}: {exc})")
+            warn(f"[crawl] katana failed for {plan.host} ({type(exc).__name__}) - "
+                 "builtin crawl fallback")
             return None
+        rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
+        row_truncated = len(rows) >= row_cap
+        # Stream-parsed; now truncate the raw output so a large crawl
+        # cannot fill the disk. Parsed rows are what the state keeps.
+        try:
+            if result.stdout_path:
+                Path(result.stdout_path).write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        truncated = bool(getattr(result, "truncated", False)) or row_truncated
+        if truncated or result.exit_code in (124, 125):
+            reason = ("output cap" if result.exit_code == 125 or row_truncated
+                      else "timeout")
+            notes.append(
+                f"{plan.host}: crawl truncated at {len(rows)} URLs ({reason} cap); "
+                "results are partial, not a complete crawl")
+            warn(f"[crawl] {plan.host}: crawl truncated at {len(rows)} URLs "
+                 f"({reason} cap) - partial results")
+            return rows or None
         if result.exit_code != 0:
             notes.append(f"{plan.host}: katana exited {result.exit_code}, falling back to the built-in crawl")
+            warn(f"[crawl] katana exited {result.exit_code} for {plan.host} - "
+                 "builtin crawl fallback")
             return None
-        rows = [katana_row(r) for r in parse_katana_jsonl(result.stdout_path)]
         return rows or None
 
     def _rows_builtin(self, ctx: StageContext, plan, notes: list[str]) -> list[dict]:
@@ -455,67 +566,121 @@ class CrawlStage:
 
     # -- one ingest path for both sources ------------------------------- #
 
-    def _ingest(self, ctx: StageContext, plan, rows: list[dict], notes: list[str], collected: list[str]) -> None:
+    def _ingest(self, ctx: StageContext, plan, rows, notes: list[str],
+                collected: list[str]) -> None:
+        """Ingest crawl rows incrementally, deduping as they arrive.
+
+        Memory is bounded by the bucket caps, not by crawl size: rows
+        are consumed one at a time, only kept URLs enter state/SQLite,
+        and every row is accounted for - kept, duplicate, out of
+        scope, or truncated by a named cap with its count in the
+        notes. No time limit is involved; a large site is processed
+        for as long as it takes, within resource bounds.
+        """
+        from urllib.parse import urlsplit
+
         state = ctx.state
-        split = split_urls([r["url"] for r in rows], host=plan.host.split(":")[0], gate=ctx.gate)
-        by_url = {r["url"]: r for r in rows}
-        if split.out_of_scope:
-            notes.append(f"{plan.host}: {len(split.out_of_scope)} URLs refused by the scope gate")
-        if split.other_hosts:
-            notes.append(f"{plan.host}: {len(split.other_hosts)} URLs on other in-scope hosts")
-        # The plan owns the page cap: a headless pass is capped at 20 pages
-        # even when the host's crawl phase would allow 150.
-        if len(split.pages) > plan.page_cap:
-            notes.append(f"{plan.host}: {len(split.pages)} pages found, plan cap {plan.page_cap} kept")
-        for url in split.pages[: plan.page_cap]:
-            try:
-                ctx.budget.take_page(plan.host, plan.phase)
-            except BudgetExhausted:
-                notes.append(f"{plan.host}: page budget reached, crawl truncated")
-                break
-            row = by_url.get(url, {})
-            state.pages[url] = page_record(
-                url,
-                host=plan.host,
-                phase=plan.phase,
-                status_code=row.get("status", 0),
-                content_type=row.get("content_type", ""),
-                depth=row.get("depth", 0),
-                source=row.get("source", "katana" if "discovered_from" not in row else "builtin"),
-                discovered_from=row.get("discovered_from", ""),
-            )
-            ctx.store.upsert_page(state.pages[url])
-            collected.append(url)
-        js_taken = 0
-        for url in split.js:
-            asset = js_record(url, host=plan.host)
-            state.js_assets[url] = asset
-            ctx.store.upsert_js_asset(asset)
-            js_taken += 1
-            collected.append(url)
-        # Files are their own bucket: recorded in state.files, never dropped
-        # because the page cap was reached (the cap bounds pages, not files).
-        for url in split.files:
-            row = by_url.get(url, {})
-            record = file_record(
-                url, host=plan.host,
-                content_type=row.get("content_type", ""),
-                status_code=row.get("status", 0),
-                source=row.get("source", "katana"),
-            )
-            state.files[url] = record
-            ctx.store.upsert_file(record)
-            if url not in collected:
+        host_name = plan.host.split(":")[0].lower().rstrip(".")
+        bucket_cap = max(1000, plan.page_cap * 40)
+        caps = {"pages": plan.page_cap, "js": bucket_cap,
+                "files": bucket_cap, "api": bucket_cap}
+        kept = {name: 0 for name in caps}
+        truncated = {name: 0 for name in caps}
+        seen: set[str] = set()
+        collected_seen = set(collected)
+        total = duplicates = out_of_scope = other_hosts = 0
+        page_budget_hit = False
+
+        def keep(url: str) -> None:
+            if url not in collected_seen:
+                collected_seen.add(url)
                 collected.append(url)
-        for url in split.api:
-            row = by_url.get(url, {})
-            state.pages[url] = page_record(
-                url, host=plan.host, phase=plan.phase,
-                status_code=row.get("status", 0), content_type=row.get("content_type", ""),
-                depth=row.get("depth", 0), source="katana",
-            )
-            ctx.store.upsert_page(state.pages[url])
-            collected.append(url)
+
+        for row in rows:
+            total += 1
+            url = (row.get("url") or "").strip()
+            if not url or "://" not in url:
+                continue
+            if url in seen:
+                duplicates += 1
+                continue
+            seen.add(url)
+            if ctx.gate is not None and not ctx.gate.check(url).allowed:
+                out_of_scope += 1
+                continue
+            netloc = (urlsplit(url).hostname or "").lower().rstrip(".")
+            if netloc != host_name and not netloc.endswith("." + host_name):
+                if netloc and ctx.gate is not None and ctx.gate.check(url).allowed:
+                    other_hosts += 1
+                else:
+                    out_of_scope += 1
+                continue
+            buckets = []
+            if is_js_url(url):
+                buckets = ["js", "files"]
+            elif is_file_url(url):
+                buckets = ["files"]
+            elif looks_like_api(url):
+                buckets = ["api"]
+            else:
+                buckets = ["pages"]
+            for bucket in buckets:
+                if kept[bucket] >= caps[bucket] or (
+                        bucket == "pages" and page_budget_hit):
+                    truncated[bucket] += 1
+                    continue
+                if bucket == "pages":
+                    try:
+                        ctx.budget.take_page(plan.host, plan.phase)
+                    except BudgetExhausted:
+                        page_budget_hit = True
+                        truncated[bucket] += 1
+                        continue
+                    state.pages[url] = page_record(
+                        url, host=plan.host, phase=plan.phase,
+                        status_code=row.get("status", 0),
+                        content_type=row.get("content_type", ""),
+                        depth=row.get("depth", 0),
+                        source=row.get("source", "katana" if "discovered_from" not in row else "builtin"),
+                        discovered_from=row.get("discovered_from", ""),
+                    )
+                    ctx.store.upsert_page(state.pages[url])
+                elif bucket == "js":
+                    asset = js_record(url, host=plan.host)
+                    state.js_assets[url] = asset
+                    ctx.store.upsert_js_asset(asset)
+                elif bucket == "files":
+                    record = file_record(
+                        url, host=plan.host,
+                        content_type=row.get("content_type", ""),
+                        status_code=row.get("status", 0),
+                        source=row.get("source", "katana"),
+                    )
+                    state.files[url] = record
+                    ctx.store.upsert_file(record)
+                else:  # api
+                    state.pages[url] = page_record(
+                        url, host=plan.host, phase=plan.phase,
+                        status_code=row.get("status", 0),
+                        content_type=row.get("content_type", ""),
+                        depth=row.get("depth", 0), source="katana",
+                    )
+                    ctx.store.upsert_page(state.pages[url])
+                kept[bucket] += 1
+                keep(url)
+        if out_of_scope:
+            notes.append(f"{plan.host}: {out_of_scope} URLs refused by the scope gate")
+        if other_hosts:
+            notes.append(f"{plan.host}: {other_hosts} URLs on other in-scope hosts")
+        if page_budget_hit:
+            notes.append(f"{plan.host}: page budget reached, crawl truncated")
+        if any(truncated.values()):
+            notes.append(
+                f"{plan.host}: crawl truncated by resource caps: "
+                + ", ".join(f"{name} kept {kept[name]}/{caps[name]}, "
+                            f"{truncated[name]} not kept"
+                            for name in caps if truncated[name])
+                + f" ({total} rows, {duplicates} duplicates)")
 
 
 class JsAnalysisStage:

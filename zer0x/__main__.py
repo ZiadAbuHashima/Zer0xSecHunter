@@ -213,11 +213,18 @@ def _main(argv: list[str] | None = None) -> int:
         mode = "-s domain + subdomains" if args.with_subdomains else "-d domain only"
         console.banner(target=apex_early, mode=mode, version=__version__)
         ai = None
+        ai_off_reason = ""
         if not args.no_ai:
             try:
                 ai = GeminiClient(load_api_config(args.config))
             except ApiKeyError as exc:
-                console.warn(f"no model: {exc}")
+                # Loud, at the start, not buried: a run with no model
+                # is deterministic-only and its decisions stay pending.
+                ai_off_reason = str(exc)
+                console.warn(
+                    f"AI off: {exc} - deterministic run only, decisions "
+                    "will stay pending (zer0x reask). Create config.yaml "
+                    "from config.yaml.example to enable the model")
                 ai = OfflineAiClient()
         else:
             ai = OfflineAiClient()
@@ -272,6 +279,9 @@ def _main(argv: list[str] | None = None) -> int:
         if args.no_ai:
             console.info("AI: off — deterministic run, 0 model calls; pending "
                          "decisions: zer0x reask <out>/run.db")
+        elif ai_off_reason and not (args.verbose or args.estimate_only):
+            console.warn("AI: off (see above) — no model-call estimate; "
+                         "pending decisions: zer0x reask <out>/run.db")
         else:
             estimate = estimate_calls(max(1, args.expect_hosts), js_assets=args.expect_hosts,
                                       frugal=args.frugal, explain=args.explain)

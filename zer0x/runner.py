@@ -12,7 +12,9 @@ environment beyond the two variables `apikey` already owns.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 import time
 import urllib.error
@@ -49,13 +51,31 @@ from .state import (
 DEFAULT_MODEL_BASE = "https://generativelanguage.googleapis.com"
 
 
+#: Hard ceiling on one tool's stdout, for every external tool. Before
+#: this, subprocess.run(capture_output=True) loaded the tool's entire
+#: output into RAM and only then wrote it to disk - a katana crawl with
+#: no URL cap could grow output until the VM froze. Output now streams
+#: straight to a file, the file size is polled, and the process group
+#: is killed at the cap, keeping the partial result.
+DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_STDERR_BYTES = 1024 * 1024
+
+
 class SubprocessToolRunner:
-    """Runs one binary, keeps its stdout on disk, returns a typed result.
+    """Runs one binary, streams its stdout to disk under a size cap.
 
     A missing binary is not an exception: it is exit code 127 with the shell's
     own message, which the executor's known-error table already maps to
     `stop_tool`. That is what lets a stage fall back to the built-in path instead
     of the whole run dying because `naabu` is not installed.
+
+    Resource bounds, always on: stdout streams to a file (never held in
+    RAM), capped at `max_output_bytes` (default 32MB, per-call override);
+    stderr likewise capped; the whole process group is killed on cap or
+    timeout so a tool's children (katana's browser) cannot outlive it.
+    A capped/timed-out result is `truncated=True` with the partial
+    output kept - stages record the coverage limit, never present it
+    as complete.
     """
 
     def __init__(
@@ -64,11 +84,13 @@ class SubprocessToolRunner:
         *,
         default_timeout_s: float = 300.0,
         concurrency=None,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     ) -> None:
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.default_timeout_s = default_timeout_s
         self.concurrency = concurrency
+        self.max_output_bytes = max_output_bytes
         self.calls: list[list[str]] = []
 
     def run(
@@ -78,6 +100,7 @@ class SubprocessToolRunner:
         host: str | None = None,
         timeout_s: float = 0.0,
         group: str | None = None,
+        max_output_bytes: int | None = None,
     ) -> ToolResult:
         argv = [str(a) for a in argv]
         self.calls.append(argv)
@@ -91,44 +114,108 @@ class SubprocessToolRunner:
                 stderr_tail=f"command not found: {binary}",
                 note="binary_missing",
             )
-        out_path = self.workdir / f"{binary}-{len(self.calls)}.out"
+        cap = max_output_bytes or self.max_output_bytes
+        out_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.out"
+        err_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.err"
+        deadline = started + (timeout_s or self.default_timeout_s)
+        if self.concurrency is not None:
+            with self.concurrency.slot():
+                return self._run_capped(argv, out_path, err_path, cap, deadline, started)
+        return self._run_capped(argv, out_path, err_path, cap, deadline, started)
+
+    def _run_capped(self, argv, out_path, err_path, cap, deadline, started):
         try:
-            if self.concurrency is not None:
-                with self.concurrency.slot():
-                    completed = subprocess.run(
-                        argv,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_s or self.default_timeout_s,
-                    )
-            else:
-                completed = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s or self.default_timeout_s,
+            with open(out_path, "wb") as out_file, open(err_path, "wb") as err_file:
+                proc = subprocess.Popen(
+                    argv, stdout=out_file, stderr=err_file,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
                 )
-        except subprocess.TimeoutExpired:
-            out_path.write_text("", encoding="utf-8")
+                outcome = ""
+                while True:
+                    try:
+                        proc.wait(timeout=0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if out_path.stat().st_size > cap or err_path.stat().st_size > MAX_STDERR_BYTES:
+                        outcome = "output_cap"
+                        self._kill_group(proc)
+                        break
+                    if time.monotonic() >= deadline:
+                        outcome = "timeout"
+                        self._kill_group(proc)
+                        break
+        except OSError as exc:
+            return ToolResult(argv=argv, exit_code=126,
+                              stderr_tail=f"{type(exc).__name__}: {exc}")
+        output_bytes = out_path.stat().st_size if out_path.exists() else 0
+        if output_bytes > cap:
+            # Keep exactly the first `cap` bytes; parsers skip the
+            # possibly-partial last line instead of inventing a record.
+            with open(out_path, "r+b") as handle:
+                handle.truncate(cap)
+            output_bytes = cap
+            outcome = outcome or "output_cap"
+        stderr_tail = ""
+        if err_path.exists():
+            with open(err_path, "rb") as handle:
+                handle.seek(max(0, err_path.stat().st_size - 2000))
+                stderr_tail = handle.read().decode("utf-8", errors="replace")
+            err_path.unlink(missing_ok=True)
+        if outcome == "timeout":
             return ToolResult(
-                argv=argv,
-                exit_code=124,
+                argv=argv, exit_code=124,
+                duration_s=time.monotonic() - started,
+                stdout_path=str(out_path), stderr_tail="timeout",
+                note="timeout", truncated=True, output_bytes=output_bytes,
+            )
+        if outcome == "output_cap":
+            return ToolResult(
+                argv=argv, exit_code=125,
                 duration_s=time.monotonic() - started,
                 stdout_path=str(out_path),
-                stderr_tail="timeout",
-                note="timeout",
+                stderr_tail=stderr_tail or "output cap reached",
+                note=f"output_cap: stopped at {cap} bytes, partial output kept",
+                truncated=True, output_bytes=output_bytes,
             )
-        except OSError as exc:
-            return ToolResult(argv=argv, exit_code=126, stderr_tail=f"{type(exc).__name__}: {exc}")
-        out_path.write_text(completed.stdout or "", encoding="utf-8")
         return ToolResult(
             argv=argv,
-            exit_code=completed.returncode,
+            exit_code=proc.returncode if proc.returncode is not None else 1,
             duration_s=time.monotonic() - started,
             stdout_path=str(out_path),
-            stderr_tail=(completed.stderr or "")[-2000:],
-            parsed_ok=completed.returncode == 0,
+            stderr_tail=stderr_tail,
+            parsed_ok=proc.returncode == 0,
+            output_bytes=output_bytes,
         )
+
+    @staticmethod
+    def _kill_group(proc) -> None:
+        """TERM the whole process group, then KILL. Katana's headless
+        browser is a child process; killing only katana leaves it
+        running against the target and eating the VM."""
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 # --------------------------------------------------------------------------- #

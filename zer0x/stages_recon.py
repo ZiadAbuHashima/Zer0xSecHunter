@@ -18,11 +18,13 @@ import inspect
 import ipaddress
 import socket
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .interfaces import Artifact, ArtifactKind, BudgetExhausted, StageContext
 from .recon import (
+    BUILTIN_PORTS,
     fingerprint_from_response,
     parse_dnsx_jsonl,
     parse_httpx_jsonl,
@@ -32,6 +34,7 @@ from .recon import (
     product_versions,
     readable_file,
     resolve_name,
+    resolve_status,
     tcp_scan,
     wildcard_baseline,
 )
@@ -75,15 +78,64 @@ def _progress(ctx: StageContext, stage: str, done: int, total: int, label: str) 
         console.progress(stage, done, total, label)
 
 
-def _open_or_probe(address: str, port: int, state) -> tuple[int, ...]:
-    from .recon import tcp_open
+def _warn(ctx: StageContext, message: str) -> None:
+    """One loud line, at the moment a stage falls back or is partial.
 
-    return (port,) if tcp_open(address, port, timeout_s=state.profile.tcp_timeout_s) else ()
+    A report note is not enough: enumerate finishing in 0.0s with one
+    host because subfinder was not on PATH looked exactly like a fast
+    success. Fast-but-incomplete must never masquerade as complete.
+    """
+    console = console_of(ctx)
+    if console is not None:
+        console.warn(message)
+
+
+def _open_or_probe(address: str, port: int, state) -> tuple[int, ...]:
+    # Same accuracy rule as tcp_scan: a timed-out connect is rechecked
+    # at the longer timeout before the port is called closed.
+    ports = tcp_scan(
+        address, (port,), timeout_s=state.profile.tcp_timeout_s,
+        recheck_timeout_s=state.profile.tcp_recheck_timeout_s)
+    return (port,) if port in ports else ()
 
 
 def _usable(result) -> bool:
     """A tool that ran. A missing binary returns 127, and that is the fallback signal."""
     return getattr(result, "exit_code", 1) == 0
+
+
+def _timed_out(result) -> bool:
+    """The executor ceiling killed this tool: its output is partial.
+
+    Partial is not empty and not complete. Stages parse what was
+    printed, fall back for what was not checked, and say so in the
+    notes - a timed-out tool must never read as a clean full result.
+    """
+    return (
+        getattr(result, "exit_code", 0) == 124
+        or getattr(result, "note", "") == "timeout"
+        or "tool timed out" in str(getattr(result, "note", ""))
+        or str(getattr(result, "stderr_tail", "")).strip() == "timeout"
+    )
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Did this probe fail by running out of time (retry slower), as
+    opposed to refused/TLS/DNS (an answer; retrying changes nothing)?"""
+    import ssl
+    import urllib.error
+
+    if isinstance(exc, (TimeoutError, socket.timeout, ssl.SSLError)) and (
+            isinstance(exc, (TimeoutError, socket.timeout))
+            or "timed out" in str(exc).lower() or "timeout" in str(exc).lower()):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        text = str(reason or exc).lower()
+        return "timed out" in text or "timeout" in text
+    return "timed out" in str(exc).lower()
 
 
 def _write_targets(ctx: StageContext, name: str, hosts: list[str]) -> Path:
@@ -168,11 +220,30 @@ class EnumerateStage:
             result = (_run_tool(ctx, [binary, *subfinder_args(apex)], host=apex)
                       if binary else None)
             if result is None:
-                notes.append("subfinder not found (verified): enumeration used crt.sh and the apex only")
-            elif _usable(result) and readable_file(getattr(result, "stdout_path", None)):
-                for name, source in parse_subfinder_jsonl(result.stdout_path):
+                notes.append("subfinder did not run (not found): enumeration used crt.sh and the apex only")
+                _warn(ctx, "[enumerate] subfinder did not run (not found on PATH) - "
+                           "subdomain enumeration incomplete. Check PATH / run zer0x doctor")
+            elif readable_file(getattr(result, "stdout_path", None)):
+                # Parse even a timed-out tool's partial output: names it
+                # already printed are real evidence. But say plainly
+                # that enumeration is incomplete, so a missing name is
+                # a known coverage limit, not proof it does not exist.
+                rows = parse_subfinder_jsonl(result.stdout_path)
+                for name, source in rows:
                     found.setdefault(name, set()).add(f"subfinder:{source}")
-                used_external = True
+                if _usable(result):
+                    used_external = True
+                elif _timed_out(result):
+                    used_external = bool(rows)
+                    notes.append(
+                        f"subfinder timed out: kept {len(rows)} names from its "
+                        "partial output; enumeration incomplete (crt.sh + apex also used)")
+                    _warn(ctx, "[enumerate] subfinder timed out - enumeration incomplete")
+                else:
+                    notes.append(
+                        "subfinder did not run (exit "
+                        f"{getattr(result, 'exit_code', '?')}): enumeration used crt.sh and the apex only"
+                    )
             else:
                 # Never parse a stub/empty stdout_path: Path("") is
                 # Path("."), and reading it crashed the whole run with
@@ -200,6 +271,11 @@ class EnumerateStage:
             except Exception as exc:  # crt.sh is slow and often rate limited
                 notes.append(f"crt.sh unavailable ({type(exc).__name__}); names from other sources only")
 
+        if (not state.scope.fixture_mode and not state.scope.scope_only
+                and len(found) <= 1):
+            notes.append("enumeration found no subdomains: only the apex will be scanned")
+            _warn(ctx, "[enumerate] no subdomains found - only the apex will be "
+                       "scanned. If that is unexpected, check PATH / run zer0x doctor")
         kept = 0
         for name in sorted(found):
             if kept >= state.scope.max_hosts:
@@ -237,6 +313,58 @@ class WildcardStage:
         apex = state.scope.apex
         wildcard_ips: set[str] = set()
 
+        unchecked: set[str] = set()
+
+        def _resolve_parallel(names: list[str]) -> None:
+            """Builtin resolution, parallel workers, sequential application.
+
+            Workers only ask DNS questions; state writes happen here, in
+            the input order, after the pool - so results and ordering are
+            identical to a sequential run. A worker that raises, or a
+            temporary resolver failure, marks that name unchecked: it is
+            left DISCOVERED, never relabelled NXDOMAIN, and named in a
+            note. One bad name cannot lose the others.
+            """
+            def _resolve(name: str):
+                started = time.monotonic()
+                if name == apex and state.scope.fixture_mode:
+                    return name, ["127.0.0.1"], "resolved", 0.0, ""
+                try:
+                    ips, _cnames, status = resolve_status(name)
+                    return name, ips, status, time.monotonic() - started, ""
+                except Exception as exc:
+                    return name, [], "error", time.monotonic() - started, type(exc).__name__
+
+            results: dict[str, tuple] = {}
+            if names:
+                with ThreadPoolExecutor(max_workers=min(20, len(names))) as pool:
+                    futures = {pool.submit(_resolve, name): name for name in names}
+                    for done, future in enumerate(as_completed(futures), 1):
+                        name = futures[future]
+                        try:
+                            result = future.result()
+                        except Exception as exc:  # _resolve guards itself; belt and braces
+                            result = (name, [], "error", 0.0, type(exc).__name__)
+                        results[name] = result
+                        _progress(ctx, "wildcard", done, len(names),
+                                  f"names resolved ({name} {result[3]:.1f}s)")
+            timings: dict[str, float] = {}
+            for name in names:  # input order, not completion order
+                _name, ips, status, seconds, error = results[name]
+                timings[name] = seconds
+                if status in ("temporary", "error"):
+                    unchecked.add(name)
+                    notes.append(
+                        f"{name}: DNS lookup inconclusive "
+                        f"({error or 'temporary resolver failure'}), left unchecked - "
+                        "not NXDOMAIN")
+                    continue
+                state.hosts[name].ips = ips
+            if timings:
+                slowest = max(timings, key=timings.get)
+                notes.append(f"dns resolve: {len(names)} names in parallel, "
+                             f"slowest {slowest} {timings[slowest]:.1f}s")
+
         dnsx_result = None
         dnsx_binary = binary_for(ctx, "dnsx")
         if not state.scope.fixture_mode and dnsx_binary:
@@ -246,9 +374,11 @@ class WildcardStage:
                 [dnsx_binary, *dnsx_args(wildcard_threshold=state.profile.wildcard_threshold), "-l", str(target_file)],
                 host=apex,
             )
-        if dnsx_result is not None and _usable(dnsx_result):
-            rows = parse_dnsx_jsonl(dnsx_result.stdout_path)
-            for name, row in rows.items():
+        dnsx_rows = {}
+        if dnsx_result is not None and readable_file(getattr(dnsx_result, "stdout_path", None)):
+            dnsx_rows = parse_dnsx_jsonl(dnsx_result.stdout_path)
+        if dnsx_result is not None and (_usable(dnsx_result) or dnsx_rows):
+            for name, row in dnsx_rows.items():
                 host = state.hosts.get(name)
                 if host is None:
                     continue
@@ -257,33 +387,37 @@ class WildcardStage:
                 host.ips = row.get("a", [])
                 host.cnames = row.get("cname", [])
             state.tool_paths[PipelineStage.WILDCARD.value] = ToolPath.EXTERNAL.value
+            if _timed_out(dnsx_result):
+                # Partial output kept; names dnsx never reached are
+                # resolved by the builtin path instead of being read
+                # as NXDOMAIN. (A clean dnsx run omits NXDOMAIN names
+                # legitimately, so only a timeout triggers this.)
+                missing = [name for name in sorted(state.hosts) if name not in dnsx_rows]
+                notes.append(
+                    f"dnsx timed out: kept {len(dnsx_rows)} rows from partial output; "
+                    f"{len(missing)} names resolved via builtin getaddrinfo")
+                _warn(ctx, "[wildcard] dnsx timed out - partial output kept, "
+                           "missing names resolved with the builtin path")
+                if not state.scope.fixture_mode:
+                    wildcard_ips |= wildcard_baseline(
+                        apex, probes=state.profile.wildcard_threshold)
+                _resolve_parallel(missing)
+            elif not _usable(dnsx_result):
+                notes.append(
+                    f"dnsx exited {getattr(dnsx_result, 'exit_code', '?')}: "
+                    f"kept {len(dnsx_rows)} rows from its output")
         else:
             if not state.scope.fixture_mode:
                 wildcard_ips = wildcard_baseline(apex, probes=state.profile.wildcard_threshold)
-            names = list(state.hosts)
-            def _resolve(name: str):
-                started = time.monotonic()
-                if name == apex and state.scope.fixture_mode:
-                    return name, ["127.0.0.1"], 0.0
-                return name, resolve_name(name)[0], time.monotonic() - started
-            timings: dict[str, float] = {}
-            with ThreadPoolExecutor(max_workers=min(20, max(1, len(names)))) as pool:
-                futures = [pool.submit(_resolve, name) for name in names]
-                for done, future in enumerate(as_completed(futures), 1):
-                    name, ips, seconds = future.result()
-                    state.hosts[name].ips = ips
-                    timings[name] = seconds
-                    _progress(ctx, "wildcard", done, len(names),
-                              f"names resolved ({name} {seconds:.1f}s)")
-            if timings:
-                slowest = max(timings, key=timings.get)
-                notes.append(f"dns resolve: {len(names)} names in parallel, "
-                             f"slowest {slowest} {timings[slowest]:.1f}s")
+            _resolve_parallel(list(state.hosts))
             state.tool_paths[PipelineStage.WILDCARD.value] = ToolPath.BUILTIN.value
             notes.append(
                 "dnsx did not run: the wildcard baseline used "
                 f"{state.profile.wildcard_threshold} random labels via getaddrinfo"
             )
+            if not state.scope.fixture_mode:
+                _warn(ctx, "[wildcard] dnsx did not run - builtin DNS fallback "
+                           "(no CNAMEs from dnsx). Check PATH / run zer0x doctor")
 
         if wildcard_ips:
             notes.append(f"wildcard zone: {len(wildcard_ips)} address(es) answer for a name that cannot exist")
@@ -292,6 +426,8 @@ class WildcardStage:
         for name, host in list(state.hosts.items()):
             if host.state is not AssetState.DISCOVERED:
                 continue
+            if name in unchecked:
+                continue  # inconclusive lookup: not NXDOMAIN, already noted
             if not host.ips:
                 ctx.set_state(name, AssetState.NXDOMAIN, reason="no A/AAAA record")
                 continue
@@ -357,7 +493,7 @@ class ResolveStage:
         if not state.scope.fixture_mode:
             from .takeover import check_all
 
-            for suspect in check_all(state):
+            for suspect in check_all(state, notes=notes):
                 state.takeover_suspects.append(suspect)
                 ctx.store.add_takeover_suspect(suspect)
                 notes.append(
@@ -428,41 +564,108 @@ class LivenessStage:
             )
             notes.append(f"httpx ({binary}) took {time.monotonic() - started:.1f}s "
                          f"for {len(targets)} hosts")
-        if result is not None and _usable(result):
+        # httpx output is evidence even when the tool timed out partway:
+        # parse the partial file, then recheck every host it did not
+        # answer for with the builtin probe. Before this, a host httpx
+        # omitted (slow at -timeout 5, or never reached before the
+        # ceiling) was marked FILTERED with no second look - exactly
+        # the false negative a shorter timeout can create.
+        fingerprints: dict[str, HttpFingerprint] = {}
+        if result is not None and readable_file(getattr(result, "stdout_path", None)):
             fingerprints = parse_httpx_jsonl(result.stdout_path)
-            path = ToolPath.EXTERNAL
+        httpx_ran = result is not None and (_usable(result) or bool(fingerprints))
+        missing = [h for h in targets if h.host not in fingerprints]
+        if httpx_ran:
             notes.append(f"httpx returned {len(fingerprints)} fingerprints")
+            if _timed_out(result):
+                notes.append(
+                    "httpx timed out: partial output kept; hosts it did not "
+                    "reach were rechecked with the builtin probe")
+                _warn(ctx, "[liveness] httpx timed out - partial output kept, "
+                           "unanswered hosts rechecked builtin")
+            elif not _usable(result):
+                notes.append(
+                    f"httpx exited {getattr(result, 'exit_code', '?')}: "
+                    "partial output kept; unanswered hosts rechecked builtin")
         else:
-            fingerprints = {}
-            path = ToolPath.BUILTIN
-            notes.append("httpx did not run: liveness used parallel governed GETs, "
-                         f"{state.profile.probe_timeout_s:.0f}s timeout per scheme")
+            reason = "timed out with no output" if _timed_out(result) else "did not run"
+            _warn(ctx, f"[liveness] httpx {reason} - builtin probe fallback. "
+                       "Check PATH / run zer0x doctor")
+            notes.append(f"httpx {reason}: liveness used parallel governed GETs, "
+                         f"{state.profile.probe_timeout_s:.0f}s timeout per scheme, "
+                         f"timed-out schemes retried at "
+                         f"{state.profile.probe_retry_timeout_s:.0f}s")
+        path = ToolPath.EXTERNAL if fingerprints else ToolPath.BUILTIN
         state.tool_paths[PipelineStage.LIVENESS.value] = path.value
 
         # Built-in probes run in parallel: sequentially, 9 dead hosts at
         # https+http x 15s took ~3 minutes. Probing is threaded; applying
-        # results (state/store writes) stays sequential, in target order.
+        # results (state/store writes) stays sequential, in target order,
+        # and notes are merged in target order too - completion order
+        # must not leak into results. A worker that raises marks only
+        # its own host unchecked (left RESOLVED, named in a note); it
+        # cannot lose the other hosts' answers.
         probed: dict[str, HttpFingerprint | None] = {}
-        if path is ToolPath.BUILTIN:
+        unchecked: set[str] = set()
+        to_probe = missing if httpx_ran else list(targets)
+        if to_probe and ctx.fetcher is None:
+            unchecked.update(h.host for h in to_probe)
+            notes.append(
+                f"{len(to_probe)} hosts not checked (no fetcher for the "
+                "builtin recheck): left unresolved, not filtered: "
+                + ", ".join(h.host for h in to_probe))
+            to_probe = []
+        if to_probe:
+            if httpx_ran:
+                notes.append(
+                    f"{len(to_probe)} hosts httpx did not answer for were "
+                    "rechecked with the builtin probe (slow-host retry included)")
+
             def _probe_host(host: Host):
                 started = time.monotonic()
                 host_notes: list[str] = []
-                fingerprint = self._builtin_probe(ctx, host, host_notes)
-                return host.host, fingerprint, host_notes, time.monotonic() - started
-            with ThreadPoolExecutor(max_workers=min(20, len(targets))) as pool:
-                futures = [pool.submit(_probe_host, host) for host in targets]
+                try:
+                    fingerprint = self._builtin_probe(ctx, host, host_notes)
+                    error = ""
+                except Exception as exc:
+                    fingerprint = None
+                    error = type(exc).__name__
+                    host_notes.append(
+                        f"{host.host}: liveness probe could not run "
+                        f"({error}); left unchecked, not filtered")
+                return host.host, fingerprint, host_notes, error, time.monotonic() - started
+
+            collected: dict[str, tuple] = {}
+            with ThreadPoolExecutor(max_workers=min(20, len(to_probe))) as pool:
+                futures = {pool.submit(_probe_host, host): host for host in to_probe}
                 for done, future in enumerate(as_completed(futures), 1):
-                    name, fingerprint, host_notes, seconds = future.result()
-                    probed[name] = fingerprint
-                    notes.extend(host_notes)
-                    _progress(ctx, "liveness", done, len(targets),
-                              f"hosts checked ({name} {seconds:.1f}s)")
+                    host = futures[future]
+                    try:
+                        outcome = future.result()
+                    except Exception as exc:  # worker guards itself; belt and braces
+                        outcome = (host.host, None,
+                                   [f"{host.host}: liveness probe could not run "
+                                    f"({type(exc).__name__}); left unchecked, not filtered"],
+                                   type(exc).__name__, 0.0)
+                    collected[host.host] = outcome
+                    _progress(ctx, "liveness", done, len(to_probe),
+                              f"hosts checked ({host.host} {outcome[4]:.1f}s)")
+            for host in to_probe:  # target order, not completion order
+                _name, fingerprint, host_notes, error, _seconds = collected[host.host]
+                probed[host.host] = fingerprint
+                notes.extend(host_notes)
+                if error:
+                    unchecked.add(host.host)
 
         for host in targets:
             fingerprint = fingerprints.get(host.host)
-            if fingerprint is None and path is ToolPath.BUILTIN:
-                fingerprint = probed.get(host.host)
+            source_path = ToolPath.EXTERNAL
             if fingerprint is None:
+                fingerprint = probed.get(host.host)
+                source_path = ToolPath.BUILTIN
+            if fingerprint is None:
+                if host.host in unchecked:
+                    continue  # not checked: state and reason stay honest
                 if host.state is AssetState.WILDCARD_SUSPECT:
                     notes.append(f"{host.host}: wildcard suspect did not answer, left out of the body")
                     continue
@@ -471,13 +674,14 @@ class LivenessStage:
                         host.host,
                         AssetState.FILTERED,
                         reason=(
-                            "httpx returned no answer for this host"
-                            if path is ToolPath.EXTERNAL
-                            else "no HTTP answer on the probed ports"
+                            "no HTTP answer on https/http "
+                            f"({state.profile.probe_timeout_s:.0f}s probe, "
+                            "timed-out schemes retried at "
+                            f"{state.profile.probe_retry_timeout_s:.0f}s)"
                         ),
                     )
                 continue
-            self._apply(ctx, host, fingerprint, path)
+            self._apply(ctx, host, fingerprint, source_path)
 
         # The widened AI surface starts here: host kind and crawl depth are
         # judgement calls, and both are cheap compared with a wrong crawl.
@@ -500,16 +704,48 @@ class LivenessStage:
     # -- helpers -------------------------------------------------------- #
 
     def _builtin_probe(self, ctx: StageContext, host: Host, notes: list[str]) -> HttpFingerprint | None:
+        """https then http at the short probe timeout, with one accuracy
+        rule: a scheme that TIMED OUT is retried once at the longer
+        retry timeout, so a slow-but-alive host answering in 6-15s is
+        recovered instead of filtered. A refused scheme is an answer
+        and is never retried - that is what keeps dead hosts fast."""
+        profile = ctx.state.profile
+        probe_timeout = getattr(profile, "probe_timeout_s", 5.0)
+        retry_timeout = profile.probe_retry_timeout_s
+        timed_out: list[str] = []
         for scheme in ("https", "http"):
             url = f"{scheme}://{host.host}"
             try:
                 status, headers, content_type, body = _probe(ctx, url)
             except BudgetExhausted:
                 raise
-            except Exception as exc:
-                notes.append(f"{host.host}: {scheme} probe failed ({type(exc).__name__})")
+            except (urllib.error.URLError, OSError) as exc:
+                if _is_timeout_error(exc):
+                    timed_out.append(scheme)
+                    notes.append(
+                        f"{host.host}: {scheme} probe timed out at "
+                        f"{probe_timeout:.0f}s, retrying at {retry_timeout:.0f}s")
+                else:
+                    notes.append(f"{host.host}: {scheme} probe failed ({type(exc).__name__})")
                 continue
             return fingerprint_from_response(url, status, headers, content_type, body)
+        if timed_out and retry_timeout > probe_timeout:
+            for scheme in timed_out:
+                url = f"{scheme}://{host.host}"
+                try:
+                    status, headers, content_type, body = _probe(
+                        ctx, url, timeout_s=retry_timeout)
+                except BudgetExhausted:
+                    raise
+                except (urllib.error.URLError, OSError) as exc:
+                    notes.append(
+                        f"{host.host}: {scheme} slow retry also failed "
+                        f"({type(exc).__name__})")
+                    continue
+                notes.append(
+                    f"{host.host}: slow host recovered on {scheme} retry "
+                    f"at {retry_timeout:.0f}s timeout")
+                return fingerprint_from_response(url, status, headers, content_type, body)
         return None
 
     def _apply(self, ctx: StageContext, host: Host, fingerprint: HttpFingerprint, path: ToolPath) -> None:
@@ -585,6 +821,8 @@ class PortScanStage:
             return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, [], ["no answering host to scan"])
 
         used = False
+        builtin_recheck = False
+        coverage_note = ""
         binary = binary_for(ctx, "naabu")
         result = None
         if binary:
@@ -594,44 +832,103 @@ class PortScanStage:
                 [binary, *naabu_args(exclude_cdn=state.profile.exclude_cdn_ports), "-list", str(target_file)],
                 host=hosts[0].host,
             )
+        naabu_ports: dict[str, list[int]] = {}
+        if result is not None and readable_file(getattr(result, "stdout_path", None)):
+            naabu_ports = parse_naabu_jsonl(result.stdout_path)
         if result is not None and _usable(result):
-            open_ports = parse_naabu_jsonl(result.stdout_path)
             used = True
             for host in hosts:
-                for port in open_ports.get(host.host, []):
-                    host.ports.append(PortFinding(port=port))
+                known = {finding.port for finding in host.ports}
+                for port in naabu_ports.get(host.host, []):
+                    if port not in known:
+                        host.ports.append(PortFinding(port=port))
+                host.ports.sort(key=lambda finding: finding.port)
                 ctx.store.upsert_host(host)
+            coverage_note = (
+                "port coverage: naabu top-100 ports per host"
+                + (" (CDN-fronted hosts: 80,443 only, -exclude-cdn)"
+                   if state.profile.exclude_cdn_ports else "")
+                + "; nmap fingerprinted only ports found open, so a port "
+                "outside the top-100, or missed by discovery, was NOT checked")
+        elif naabu_ports or _timed_out(result):
+            # Partial discovery is kept, never presented as complete:
+            # every host is rechecked with the builtin short list and
+            # the results merged, and the note names the limit.
+            used = bool(naabu_ports)
+            builtin_recheck = True
+            for host in hosts:
+                known = {finding.port for finding in host.ports}
+                for port in naabu_ports.get(host.host, []):
+                    if port not in known:
+                        host.ports.append(PortFinding(port=port))
+                ctx.store.upsert_host(host)
+            _warn(ctx, "[portscan] naabu "
+                       f"{'timed out' if _timed_out(result) else 'failed'} - "
+                       "partial ports kept, builtin recheck for all hosts")
+            notes.append(
+                f"naabu {'timed out' if _timed_out(result) else 'failed'}: "
+                f"kept partial ports for {len(naabu_ports)} hosts; "
+                "all hosts rechecked with the builtin connect scan")
+            coverage_note = (
+                "port coverage INCOMPLETE: naabu did not finish (top-100 "
+                "partial) plus builtin ports "
+                + ",".join(str(port) for port in BUILTIN_PORTS)
+                + " per host; any other port was NOT checked")
         else:
             notes.append("naabu did not run: ports came from a connect scan on a short list")
+            _warn(ctx, "[portscan] naabu did not run - builtin connect scan on "
+                       f"{len(BUILTIN_PORTS)} ports only. Check PATH / run zer0x doctor")
+            coverage_note = (
+                "port coverage: builtin connect scan only, ports "
+                + ",".join(str(port) for port in BUILTIN_PORTS)
+                + " per host; any other port was NOT checked")
 
-        if not used:
-            todo = [host for host in hosts if not host.ports]
+        if not used or builtin_recheck:
+            todo = list(hosts) if builtin_recheck else [h for h in hosts if not h.ports]
             def _scan(host: Host):
                 started = time.monotonic()
                 address = host.ips[0] if host.ips else host.host
                 if state.scope.fixture_mode:
                     address = host.host.split(":")[0]
-                ports = tcp_scan(address, timeout_s=state.profile.tcp_timeout_s)
-                if ":" in host.host:
-                    try:
-                        explicit = int(host.host.rsplit(":", 1)[1])
-                    except ValueError:
-                        explicit = 0
-                    if explicit and explicit not in ports and explicit in _open_or_probe(address, explicit, state):
-                        ports.append(explicit)
-                return host, ports, time.monotonic() - started
-            scanned: dict[str, list[int]] = {}
+                try:
+                    ports = tcp_scan(
+                        address, timeout_s=state.profile.tcp_timeout_s,
+                        recheck_timeout_s=state.profile.tcp_recheck_timeout_s)
+                    if ":" in host.host:
+                        try:
+                            explicit = int(host.host.rsplit(":", 1)[1])
+                        except ValueError:
+                            explicit = 0
+                        if explicit and explicit not in ports and explicit in _open_or_probe(address, explicit, state):
+                            ports.append(explicit)
+                    return host, sorted(ports), "", time.monotonic() - started
+                except Exception as exc:
+                    return host, [], type(exc).__name__, time.monotonic() - started
+            scanned: dict[str, tuple] = {}
             if todo:
                 with ThreadPoolExecutor(max_workers=min(10, len(todo))) as pool:
-                    futures = [pool.submit(_scan, host) for host in todo]
+                    futures = {pool.submit(_scan, host): host for host in todo}
                     for done, future in enumerate(as_completed(futures), 1):
-                        host, ports, seconds = future.result()
-                        scanned[host.host] = ports
+                        host = futures[future]
+                        try:
+                            outcome = future.result()
+                        except Exception as exc:  # worker guards itself
+                            outcome = (host, [], type(exc).__name__, 0.0)
+                        scanned[host.host] = outcome
                         _progress(ctx, "portscan", done, len(todo),
-                                  f"hosts scanned ({host.host} {seconds:.1f}s)")
-            for host in todo:
-                for port in scanned.get(host.host, []):
-                    host.ports.append(PortFinding(port=port))
+                                  f"hosts scanned ({host.host} {outcome[3]:.1f}s)")
+            for host in todo:  # input order, not completion order
+                _host, ports, error, _seconds = scanned[host.host]
+                if error:
+                    notes.append(
+                        f"{host.host}: builtin port scan could not run "
+                        f"({error}); its ports are unchecked, not closed")
+                    continue
+                known = {finding.port for finding in host.ports}
+                for port in ports:
+                    if port not in known:
+                        host.ports.append(PortFinding(port=port))
+                host.ports.sort(key=lambda finding: finding.port)
                 ctx.store.upsert_host(host)
 
         # Service versions: nmap when present, otherwise the banner the HTTP
@@ -650,6 +947,8 @@ class PortScanStage:
         nmap_ran = False
         if targets and not nmap_binary:
             notes.append("nmap did not run: services are named from the HTTP answer only")
+            _warn(ctx, "[portscan] nmap did not run - no service versions. "
+                       "Check PATH / run zer0x doctor")
         for done, host in enumerate(targets if nmap_binary else [], 1):
             open_ports = sorted({finding.port for finding in host.ports})
             _progress(ctx, "portscan", done, len(targets),
@@ -700,4 +999,8 @@ class PortScanStage:
         state.tool_paths[PipelineStage.PORTSCAN.value] = (
             ToolPath.EXTERNAL.value if (used or nmap_ran) else ToolPath.BUILTIN.value
         )
+        if coverage_note:
+            # First note, so it survives note truncation in the report:
+            # which ports were actually checked is a coverage fact.
+            notes.insert(0, coverage_note)
         return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, hosts, notes)

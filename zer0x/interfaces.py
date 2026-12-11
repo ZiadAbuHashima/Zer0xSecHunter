@@ -599,6 +599,10 @@ class ToolResult(BaseModel):
     stderr_tail: str = ""
     parsed_ok: bool = False
     note: str = ""
+    #: True when the output ceiling or the timeout cut the tool off:
+    #: stdout_path holds a partial result, never a complete one.
+    truncated: bool = False
+    output_bytes: int = 0
 
 
 @runtime_checkable
@@ -616,6 +620,7 @@ class ToolRunner(Protocol):
         host: str | None = None,
         timeout_s: float = 120.0,
         group: str | None = None,
+        max_output_bytes: int | None = None,
     ) -> ToolResult: ...
 
 
@@ -907,8 +912,21 @@ class PipelineRunner:
             self.ctx.state.stage_runs.append(run)
             artifacts.append(artifact)
             if console is not None:
-                console.stage_done(stage.name.value, count=artifact.count,
-                                   seconds=time.monotonic() - started)
+                # A fast-but-incomplete stage must not read as
+                # fast-and-complete: if its notes record a fallback,
+                # timeout, truncation or unchecked items, the result
+                # line says INCOMPLETE with the first such note.
+                markers = ("did not run", "timed out", "incomplete",
+                           "truncated", "not checked", "unchecked",
+                           "only the apex", "falling back", "fallback")
+                warning = next(
+                    (note for note in artifact.notes
+                     if any(marker in note.lower() for marker in markers)),
+                    "")
+                console.stage_done(
+                    stage.name.value, count=artifact.count,
+                    seconds=time.monotonic() - started,
+                    note=f"INCOMPLETE: {warning[:140]}" if warning else "")
         # A finished run always leaves a clean JSON behind, next to the report.
         export_run_json(state, self.ctx.workdir / f"run-{state.run_id}.json")
         return artifacts

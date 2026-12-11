@@ -123,7 +123,9 @@ def test_cli_verbose_and_estimate_only_show_the_table(monkeypatch, tmp_path, cap
     assert cli.main(base) == 0
     out = capsys.readouterr().out
     assert "| kind |" not in out
-    assert "model calls expected" in out
+    # Config missing: AI is off and says so loudly, instead of printing
+    # a model-call estimate for a model that will never be called.
+    assert "AI off" in out and "model calls expected" not in out
     assert cli.main([*base, "--estimate-only"]) == 0
     assert "| kind |" in capsys.readouterr().out
 
@@ -304,16 +306,19 @@ def test_liveness_nine_dead_hosts_in_parallel(tmp_path):
     # Sequential would be 9 hosts x 2 schemes x 0.5s = 9s; parallel is ~1s.
     assert elapsed < 4.0
     assert all(h.state is AssetState.FILTERED for h in state.hosts.values())
-    # The short probe timeout reaches the fetcher, not the 15s crawl one.
-    assert seen_timeouts and set(seen_timeouts) == {ScanProfile().probe_timeout_s}
+    # First pass uses the short probe timeout; timed-out schemes are
+    # then retried once at the longer retry timeout (accuracy rule),
+    # so both values reach the fetcher - and nothing else.
+    assert set(seen_timeouts) == {ScanProfile().probe_timeout_s,
+                                  ScanProfile().probe_retry_timeout_s}
     assert ScanProfile().probe_timeout_s <= 5.0
 
 
 def test_tcp_scan_ports_in_parallel(monkeypatch):
     import zer0x.recon as recon
 
-    monkeypatch.setattr(recon, "tcp_open",
-                        lambda h, p, timeout_s=2.0: (time.sleep(0.2), False)[1])
+    monkeypatch.setattr(recon, "tcp_probe",
+                        lambda h, p, timeout_s=2.0: (time.sleep(0.2), "closed")[1])
     started = time.monotonic()
     assert recon.tcp_scan("203.0.113.10", timeout_s=0.2) == []
     assert time.monotonic() - started < 1.5  # sequential: 15 x 0.2 = 3s

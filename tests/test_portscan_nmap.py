@@ -231,7 +231,7 @@ def test_tcp_scan_total_sockets_capped_across_hosts(monkeypatch):
     current = 0
     peak = 0
 
-    def fake_open(host, port, timeout_s=2.0):
+    def fake_probe(host, port, timeout_s=2.0):
         nonlocal current, peak
         with lock:
             current += 1
@@ -239,9 +239,9 @@ def test_tcp_scan_total_sockets_capped_across_hosts(monkeypatch):
         time.sleep(0.05)
         with lock:
             current -= 1
-        return False
+        return "closed"
 
-    monkeypatch.setattr(recon, "tcp_open", fake_open)
+    monkeypatch.setattr(recon, "tcp_probe", fake_probe)
     # 10 hosts x 15 ports would be 150 simultaneous sockets uncapped.
     with ThreadPoolExecutor(max_workers=10) as pool:
         results = list(pool.map(

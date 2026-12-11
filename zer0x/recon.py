@@ -78,21 +78,33 @@ def read_stdout_text(path: str | Path | None) -> str:
         return ""
 
 
+#: Parser-side row ceiling for tool JSONL. The runner already caps
+#: output bytes (32MB default); this caps parsed rows so a flood of
+#: tiny lines cannot grow state without bound either.
+MAX_JSONL_ROWS = 100_000
+
+
 def _jsonl(path: str | Path | None) -> list[dict]:
+    """Stream tool JSONL one line at a time; never load the file whole."""
     file = readable_file(path)
     if file is None:
         return []
     out: list[dict] = []
-    for line in read_stdout_text(file).splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(payload, dict):
-            out.append(payload)
+    with open(file, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if len(line) > 1_000_000:
+                continue
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                out.append(payload)
+                if len(out) >= MAX_JSONL_ROWS:
+                    break
     return out
 
 
@@ -234,22 +246,49 @@ def parse_nmap_xml(path: str | Path | None) -> dict[str, list[PortFinding]]:
 # --------------------------------------------------------------------------- #
 
 
+#: getaddrinfo errnos that mean "ask again", not "this name does not
+#: exist". Treating a temporary resolver failure as NXDOMAIN is a false
+#: negative (host dropped) and, in the takeover check, a false positive
+#: (a live CNAME target looks dangling). They must stay distinct.
+_EAI_AGAIN = -3
+_EAI_FAIL = -4
+
+
+def resolve_status(host: str) -> tuple[list[str], list[str], str]:
+    """(ips, cnames, status): status is resolved | nxdomain | temporary | error.
+
+    One retry on a temporary failure, because parallel resolution makes
+    a burst of DNS questions and a busy resolver answers some of them
+    with EAI_AGAIN. Thread-safe: never touches `socket.setdefaulttimeout`
+    (process global), which parallel threads would race on.
+    """
+    for attempt in range(2):
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror as exc:
+            if exc.errno in (_EAI_AGAIN, _EAI_FAIL):
+                if attempt == 0:
+                    continue
+                return [], [], "temporary"
+            return [], [], "nxdomain"
+        except (socket.herror, OSError):
+            return [], [], "error"
+        ips = sorted({info[4][0] for info in infos})
+        return ips, [], "resolved" if ips else "nxdomain"
+    return [], [], "temporary"  # pragma: no cover - loop always returns
+
+
 def resolve_name(host: str, *, timeout_s: float = 3.0) -> tuple[list[str], list[str]]:
     """A/AAAA addresses for one name, standard library only.
 
-    Thread-safe: it must not touch `socket.setdefaulttimeout` (process
-    global), because resolution now runs in a thread pool and threads
-    restoring each other's timeout is a race. `timeout_s` is kept for
-    callers that pass it; the system resolver's own timeout governs
-    `getaddrinfo`, which takes no timeout argument.
+    `timeout_s` is kept for callers that pass it; the system resolver's
+    own timeout governs `getaddrinfo`, which takes no timeout argument.
+    Callers that must tell NXDOMAIN from a temporary failure use
+    `resolve_status` instead.
     """
     del timeout_s
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except (socket.gaierror, socket.herror, OSError):
-        return [], []
-    ips = sorted({info[4][0] for info in infos})
-    return ips, []
+    ips, cnames, _status = resolve_status(host)
+    return ips, cnames
 
 
 def wildcard_baseline(apex: str, *, probes: int = 5, seed: int = 0) -> set[str]:
@@ -271,17 +310,42 @@ def wildcard_baseline(apex: str, *, probes: int = 5, seed: int = 0) -> set[str]:
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=min(5, len(labels))) as pool:
-        for found, _cnames in pool.map(lambda label: resolve_name(f"{label}.{apex}"), labels):
+        results = list(pool.map(
+            lambda label: resolve_status(f"{label}.{apex}"), labels))
+    for found, _cnames, _status in results:
+        ips.update(found)
+    # A label whose lookup failed temporarily proves nothing about the
+    # wildcard; ask those once more (sequentially, there are at most 5)
+    # rather than risk missing the wildcard set and calling every
+    # guessed name alive.
+    for label, (_found, _cnames, status) in zip(labels, results):
+        if status in ("temporary", "error"):
+            found, _cnames, _status = resolve_status(f"{label}.{apex}")
             ips.update(found)
     return ips
 
 
-def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
+def tcp_probe(host: str, port: int, *, timeout_s: float = 2.0) -> str:
+    """One connect, classified: open | closed | timeout | error.
+
+    The distinction is the accuracy point: `closed` (RST/refused) is a
+    definitive answer, `timeout` only means "no answer within the
+    budget" - a slow or filtered port. Collapsing both into False is
+    how a shorter timeout silently becomes a false negative.
+    """
     try:
         with socket.create_connection((host, port), timeout=timeout_s):
-            return True
+            return "open"
+    except (TimeoutError, socket.timeout):
+        return "timeout"
+    except ConnectionRefusedError:
+        return "closed"
     except OSError:
-        return False
+        return "error"
+
+
+def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
+    return tcp_probe(host, port, timeout_s=timeout_s) == "open"
 
 
 #: Hard cap on simultaneous connect() sockets across ALL tcp_scan calls.
@@ -289,34 +353,54 @@ def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
 #: parallel, so without a shared cap a 200-host run multiplies out to
 #: hosts x ports sockets and exhausts file descriptors (a freeze of its
 #: own on a small VM). 50 concurrent connects is plenty for a short list.
+#: The cap only queues probes - the semaphore wait is outside the
+#: connect timeout - so it cannot turn an open port into a timeout.
 TCP_SCAN_MAX_SOCKETS = 50
 _tcp_scan_slots = threading.BoundedSemaphore(TCP_SCAN_MAX_SOCKETS)
 
 
-def _tcp_open_capped(host: str, port: int, *, timeout_s: float) -> bool:
+def _tcp_probe_capped(host: str, port: int, *, timeout_s: float) -> str:
     with _tcp_scan_slots:
-        return tcp_open(host, port, timeout_s=timeout_s)
+        return tcp_probe(host, port, timeout_s=timeout_s)
 
 
-def tcp_scan(host: str, ports: tuple[int, ...] = BUILTIN_PORTS, *, timeout_s: float = 2.0) -> list[int]:
+def _tcp_open_capped(host: str, port: int, *, timeout_s: float) -> bool:
+    return _tcp_probe_capped(host, port, timeout_s=timeout_s) == "open"
+
+
+def tcp_scan(host: str, ports: tuple[int, ...] = BUILTIN_PORTS, *,
+             timeout_s: float = 2.0,
+             recheck_timeout_s: float | None = 5.0) -> list[int]:
     """A connect scan. Slower and louder than naabu, and honest about both.
 
-    Ports are probed in parallel (bounded): sequential probing paid the
-    full timeout for every filtered port — 15 ports x 5s was 75s for one
-    dead host before the portscan stage even moved to the next host.
-    Total sockets across every concurrent tcp_scan are capped by
-    `_tcp_scan_slots`, so parallel hosts cannot multiply into an
-    file-descriptor exhaustion.
+    Ports are probed in parallel (bounded). Accuracy rule: a port that
+    TIMED OUT at `timeout_s` is rechecked once at `recheck_timeout_s`
+    (the pre-v1.6 5s), in parallel and under the same socket cap, so
+    cutting the first-pass timeout to 2s cannot lose a port that
+    answers in 3s. Refused ports are not rechecked - RST is an answer.
+    Pass `recheck_timeout_s=None` (or <= timeout_s) to disable.
+    Result is sorted, so parallel completion order never leaks out.
     """
     from concurrent.futures import ThreadPoolExecutor
 
     if not ports:
         return []
     with ThreadPoolExecutor(max_workers=min(20, len(ports))) as pool:
-        results = pool.map(
-            lambda port: _tcp_open_capped(host, port, timeout_s=timeout_s), ports
-        )
-        return sorted(port for port, is_open in zip(ports, results) if is_open)
+        first = list(pool.map(
+            lambda port: _tcp_probe_capped(host, port, timeout_s=timeout_s), ports
+        ))
+    open_ports = {port for port, status in zip(ports, first) if status == "open"}
+    timed_out = [port for port, status in zip(ports, first) if status == "timeout"]
+    if timed_out and recheck_timeout_s and recheck_timeout_s > timeout_s:
+        with ThreadPoolExecutor(max_workers=min(20, len(timed_out))) as pool:
+            second = list(pool.map(
+                lambda port: _tcp_probe_capped(
+                    host, port, timeout_s=recheck_timeout_s),
+                timed_out,
+            ))
+        open_ports.update(
+            port for port, status in zip(timed_out, second) if status == "open")
+    return sorted(open_ports)
 
 
 def title_of(html: str) -> str:

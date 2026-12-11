@@ -730,8 +730,9 @@ def test_takeover_resolve_stage_checks_every_discovered_subdomain(tmp_path, monk
     import zer0x.takeover as takeover_mod
 
     monkeypatch.setattr(
-        takeover_mod, "resolve_name",
-        lambda target: ([], []) if "herokuapp.com" in target else (["93.184.216.34"], []),
+        takeover_mod, "resolve_status",
+        lambda target: ([], [], "nxdomain") if "herokuapp.com" in target
+        else (["93.184.216.34"], [], "resolved"),
     )
     dangling = Host(host="old.example.com", state=AssetState.RESOLVED, state_reason="1 address",
                     ips=[], cnames=["abandoned-app.herokuapp.com"])

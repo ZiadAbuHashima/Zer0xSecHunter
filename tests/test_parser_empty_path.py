@@ -92,7 +92,7 @@ def test_enumerate_without_subfinder_completes_with_apex(tmp_path):
     )
     artifact = EnumerateStage().run(ctx)
     assert list(ctx.state.hosts) == ["example.com"]
-    assert any("subfinder not found" in note for note in artifact.notes)
+    assert any("subfinder did not run" in note for note in artifact.notes)
     assert any("crt.sh and the apex only" in note for note in artifact.notes)
 
 

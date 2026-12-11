@@ -9,9 +9,11 @@ misses the real tool *and* risks invoking the wrong one. Discovery here:
   z names: ``httpx``/``httpz``, ``subfinder``/``subfinderz``/``subfindz``,
   ``dnsx``/``dnsxz``/``dnsz``, ``katana``/``katanaz``, ``naabu``/``naabuz``),
   resolved through PATH only - never an assumed ~/go/bin,
-* verifies every candidate by its ``-version`` output containing
-  ``projectdiscovery`` before it may be used — a same-named stranger is
-  never invoked,
+* verifies every candidate by its ``-version`` output before it may
+  be used (``projectdiscovery``, or for subfinder/katana/dnsx/naabu a
+  banner naming the tool with a semver - subfinder's real banner has
+  no "projectdiscovery" in it; httpx still requires it, so the Python
+  httpx stub is rejected) — a same-named stranger is never invoked,
 * honours a config.json override (``tools.httpx = "httpxz"`` or a full
   path) so the operator can point at his exact binary; an override is
   verified the same way and is never silently replaced by a different
@@ -48,6 +50,10 @@ ALTERNATIVES: dict[str, tuple[str, ...]] = {
 }
 
 #: logical tool -> word its -version output must contain ("" = presence only).
+#: Kept for the doctor table; verification itself is _verified() below,
+#: because not every real banner says "projectdiscovery": subfinder
+#: 2.17.0 on the operator's Kali answers `-version` without that word,
+#: and rejecting it silently reduced enumeration to the apex alone.
 EXPECTED: dict[str, str] = {
     "httpx": "projectdiscovery",
     "katana": "projectdiscovery",
@@ -56,6 +62,31 @@ EXPECTED: dict[str, str] = {
     "naabu": "projectdiscovery",
     "nmap": "nmap",
 }
+
+#: Tools whose real -version banner may name only themselves (with a
+#: semver) instead of ProjectDiscovery. httpx is deliberately NOT in
+#: this set: the Python httpx CLI also names itself with a version,
+#: and accepting that is exactly the wrong-binary failure discovery
+#: exists to prevent. httpx still requires "projectdiscovery".
+_SELF_NAMING_TOOLS = frozenset({"subfinder", "katana", "dnsx", "naabu"})
+
+
+def _verified(logical: str, blob: str) -> bool:
+    """Is this -version output really `logical`?
+
+    Evidence-based per tool: "projectdiscovery" always passes; for
+    subfinder/katana/dnsx/naabu a banner naming the tool itself with a
+    semver also passes (their real banners vary by release). A random
+    wrong binary - no projectdiscovery, no tool name, no semver -
+    never passes, and Python httpx never passes for httpx.
+    """
+    lowered = blob.lower()
+    if "projectdiscovery" in lowered:
+        return True
+    if logical in _SELF_NAMING_TOOLS:
+        return logical in lowered and bool(VERSION_RE.search(blob))
+    expected = EXPECTED.get(logical, "")
+    return expected.lower() in lowered if expected else bool(blob)
 
 VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+[\w.\-]*)")
 
@@ -92,11 +123,11 @@ def _check_candidate(logical: str, candidate: str, *, which, runner) -> dict | N
     blob = _version_output(path, runner)
     found = VERSION_RE.search(blob)
     version = found.group(1) if found else ""
-    expected = EXPECTED.get(logical, "")
-    ok = expected.lower() in blob.lower() if expected else bool(blob)
+    ok = _verified(logical, blob)
     note = "" if ok else (
-        f"{path} is not {logical} (its -version output never says {expected!r})"
-        if expected else f"{path} did not answer -version"
+        f"{path} is not {logical} (its -version output does not identify "
+        f"it as {logical}/projectdiscovery)"
+        if blob else f"{path} did not answer -version"
     )
     return {"binary": Path(path).name, "path": path, "version": version,
             "ok": ok, "note": note}
