@@ -30,6 +30,7 @@ from .recon import (
     parse_nmap_xml,
     parse_subfinder_jsonl,
     product_versions,
+    readable_file,
     resolve_name,
     tcp_scan,
     wildcard_baseline,
@@ -168,11 +169,14 @@ class EnumerateStage:
                       if binary else None)
             if result is None:
                 notes.append("subfinder not found (verified): enumeration used crt.sh and the apex only")
-                result = type("R", (), {"stdout_path": "", "exit_code": 127})()
-            for name, source in parse_subfinder_jsonl(result.stdout_path):
-                found.setdefault(name, set()).add(f"subfinder:{source}")
-            used_external = _usable(result)
-            if not used_external:
+            elif _usable(result) and readable_file(getattr(result, "stdout_path", None)):
+                for name, source in parse_subfinder_jsonl(result.stdout_path):
+                    found.setdefault(name, set()).add(f"subfinder:{source}")
+                used_external = True
+            else:
+                # Never parse a stub/empty stdout_path: Path("") is
+                # Path("."), and reading it crashed the whole run with
+                # IsADirectoryError. Fall back to crt.sh + apex.
                 notes.append(
                     "subfinder did not run (exit "
                     f"{getattr(result, 'exit_code', '?')}): enumeration used crt.sh and the apex only"
@@ -679,7 +683,7 @@ class PortScanStage:
                 continue
             nmap_ran = True
             # The XML is the -oX file; stdout_path is nmap's text output.
-            parsed = parse_nmap_xml(out if out.exists() else (result.stdout_path or out))
+            parsed = parse_nmap_xml(out if out.is_file() else None)
             findings = [
                 finding
                 for host_findings in parsed.values()

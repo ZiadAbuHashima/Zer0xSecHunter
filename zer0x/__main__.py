@@ -493,6 +493,12 @@ def main(argv: list[str] | None = None) -> int:
     except (ApiKeyError, PermissionError, ValueError, LookupError, FileNotFoundError, sqlite3.DatabaseError) as exc:
         print(f"zer0x: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:  # noqa: BLE001 - a stage failure is one line, not a traceback
+        print(f"zer0x: run stopped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("zer0x: state was saved in the run folder; fix the cause and "
+              "re-run the same command to resume, or check it with "
+              "`zer0x doctor`.", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

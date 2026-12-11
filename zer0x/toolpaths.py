@@ -1,13 +1,14 @@
 """Finding the real external binaries, whatever they are called on this box.
 
-On the operator's Kali the ProjectDiscovery httpx is installed under a
-different name (``httpx`` + z, exact name unconfirmed) while plain ``httpx``
-is the Python library's CLI stub. Looking only for ``httpx`` therefore both
+On the operator's Kali the tools are his own PATH symlinks, several
+with a z suffix (ProjectDiscovery httpx is ``httpz``, subfinder a
+z-name too), while plain ``httpx`` is the Python library's CLI stub. Looking only for ``httpx`` therefore both
 misses the real tool *and* risks invoking the wrong one. Discovery here:
 
-* tries alternative names for each ProjectDiscovery tool
-  (``httpx``, ``httpxz``, ``httpx-pd``, ``pd-httpx``, and the same pattern
-  for katana/subfinder/dnsx/naabu),
+* tries alternative names for each tool (plain, z-suffix and shortened
+  z names: ``httpx``/``httpz``, ``subfinder``/``subfinderz``/``subfindz``,
+  ``dnsx``/``dnsxz``/``dnsz``, ``katana``/``katanaz``, ``naabu``/``naabuz``),
+  resolved through PATH only - never an assumed ~/go/bin,
 * verifies every candidate by its ``-version`` output containing
   ``projectdiscovery`` before it may be used — a same-named stranger is
   never invoked,
@@ -26,18 +27,24 @@ from functools import lru_cache
 from pathlib import Path
 
 #: logical tool -> candidate binary names, in preference order.
+# The operator symlinks his tools on PATH himself, several with a z
+# suffix (httpx is `httpz`, subfinder a z-name too): "just type the
+# name and it works". Discovery therefore only ever asks PATH
+# (shutil.which) - it never assumes ~/go/bin or any install directory -
+# and tries the plain name, the z-suffix name, and the shortened
+# httpz-style name for every tool.
 ALTERNATIVES: dict[str, tuple[str, ...]] = {
     "httpx": ("httpx", "httpz", "httpxz", "httpx-pd", "pd-httpx"),
     "katana": ("katana", "katanaz", "katana-pd", "pd-katana"),
-    "subfinder": ("subfinder", "subfinderz", "subfinder-pd", "pd-subfinder"),
-    "dnsx": ("dnsx", "dnsxz", "dnsx-pd", "pd-dnsx"),
+    "subfinder": ("subfinder", "subfinderz", "subfindz", "subfinder-pd", "pd-subfinder"),
+    "dnsx": ("dnsx", "dnsxz", "dnsz", "dnsx-pd", "pd-dnsx"),
     "naabu": ("naabu", "naabuz", "naabu-pd", "pd-naabu"),
-    "nmap": ("nmap",),
-    "kr": ("kr", "kiterunner"),
+    "nmap": ("nmap", "nmapz"),
+    "kr": ("kr", "krz", "kiterunner", "kiterunnerz"),
     "subzy": ("subzy",),
-    "waybackurls": ("waybackurls",),
-    "gau": ("gau",),
-    "searchsploit": ("searchsploit",),
+    "waybackurls": ("waybackurls", "waybackurlz"),
+    "gau": ("gau", "gauz"),
+    "searchsploit": ("searchsploit", "searchsploitz"),
 }
 
 #: logical tool -> word its -version output must contain ("" = presence only).

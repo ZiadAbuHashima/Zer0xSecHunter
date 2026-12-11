@@ -58,13 +58,16 @@ from .state import (
 CRAWL_TIMEOUT_S = 300.0  # per host; was 900s, one hung katana stalled the stage
 
 
-def parse_katana_jsonl(path: str | Path) -> list[dict]:
-    """katana -jsonl: one object per URL, with the request and the response."""
+def parse_katana_jsonl(path: str | Path | None) -> list[dict]:
+    """katana -jsonl: one object per URL, with the request and the response.
+
+    Empty/missing/directory path -> []: Path("") is Path("."), which
+    exists() and then crashes read_text() with IsADirectoryError.
+    """
+    from .recon import read_stdout_text
+
     records: list[dict] = []
-    file = Path(path)
-    if not file.exists():
-        return records
-    for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in read_stdout_text(path).splitlines():
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -331,12 +334,9 @@ class CrawlStage:
                 continue
             if getattr(result, "exit_code", 1) != 0:
                 continue
-            text = ""
-            if getattr(result, "stdout_path", None):
-                try:
-                    text = Path(result.stdout_path).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    text = ""
+            from .recon import read_stdout_text
+
+            text = read_stdout_text(getattr(result, "stdout_path", None))
             urls = parse_tool_url_list(text)
             if urls:
                 break
@@ -715,7 +715,9 @@ class ApiDiscoveryStage:
         if result.exit_code != 0:
             notes.append(f"{base}: kiterunner exited {result.exit_code}, no endpoints from it")
             return []
-        text = Path(result.stdout_path).read_text(encoding="utf-8", errors="replace") if result.stdout_path else ""
+        from .recon import read_stdout_text
+
+        text = read_stdout_text(getattr(result, "stdout_path", None))
         found = parse_kiterunner_output(text)
         if found:
             notes.append(f"{base}: kiterunner found {len(found)} endpoint(s) ({estimate} requests charged)")

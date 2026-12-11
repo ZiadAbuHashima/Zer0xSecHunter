@@ -485,14 +485,9 @@ class CorrelateStage:
                     continue
                 if getattr(result, "exit_code", 1) != 0:
                     continue
-                text = ""
-                if getattr(result, "stdout_path", None):
-                    try:
-                        from pathlib import Path
+                from .recon import read_stdout_text
 
-                        text = Path(result.stdout_path).read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        text = ""
+                text = read_stdout_text(getattr(result, "stdout_path", None))
                 hits = parse_searchsploit_output(text)
                 added += cve_mod.apply_searchsploit_hits(
                     state, host=host, component=version.name, version=version, hits=hits

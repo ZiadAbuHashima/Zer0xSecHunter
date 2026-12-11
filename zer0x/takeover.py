@@ -244,12 +244,9 @@ def run_subzy_check(ctx, hosts: list[str]) -> list[TakeoverSuspect]:
                    "deterministic DNS check is the fallback",
         )
         return []
-    text = ""
-    if result.stdout_path:
-        try:
-            text = Path(result.stdout_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+    from .recon import read_stdout_text
+
+    text = read_stdout_text(getattr(result, "stdout_path", None))
     suspects: list[TakeoverSuspect] = []
     seen = {s.host for s in state.takeover_suspects}
     for row in parse_subzy_output(text):

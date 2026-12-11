@@ -882,6 +882,11 @@ class PipelineRunner:
                 run.error = f"{type(exc).__name__}: {exc}"
                 run.finished_at = utcnow()
                 self.store.record_stage(run)
+                self.ctx.state.stage_runs.append(run)
+                try:  # state saved, so a re-run resumes instead of restarting
+                    self.store.save(state)
+                except Exception:
+                    pass
                 if console is not None:
                     console.stage_failed(stage.name.value,
                                          seconds=time.monotonic() - started,

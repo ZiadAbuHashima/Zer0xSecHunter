@@ -53,12 +53,37 @@ BUILTIN_PORTS = (80, 443, 8080, 8443, 8000, 3000, 5000, 9000, 22, 21, 25, 3306, 
 # --------------------------------------------------------------------------- #
 
 
-def _jsonl(path: str | Path) -> list[dict]:
+def readable_file(path: str | Path | None) -> Path | None:
+    """The path as a Path only if it names a real file, else None.
+
+    Path("") is Path("."), which exists() - so an empty stdout_path from
+    a missing tool used to pass an exists() check and then crash the
+    whole run in read_text() with IsADirectoryError. Every parser and
+    every stdout_path read goes through here.
+    """
+    if path is None or (isinstance(path, str) and not path.strip()):
+        return None
     file = Path(path)
-    if not file.exists():
+    return file if file.is_file() else None
+
+
+def read_stdout_text(path: str | Path | None) -> str:
+    """Tool stdout as text; "" for an empty/missing/directory path."""
+    file = readable_file(path)
+    if file is None:
+        return ""
+    try:
+        return file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _jsonl(path: str | Path | None) -> list[dict]:
+    file = readable_file(path)
+    if file is None:
         return []
     out: list[dict] = []
-    for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in read_stdout_text(file).splitlines():
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -71,7 +96,7 @@ def _jsonl(path: str | Path) -> list[dict]:
     return out
 
 
-def parse_subfinder_jsonl(path: str | Path) -> list[tuple[str, str]]:
+def parse_subfinder_jsonl(path: str | Path | None) -> list[tuple[str, str]]:
     """subfinder -json: one object per name, with the source that produced it."""
     names: list[tuple[str, str]] = []
     for row in _jsonl(path):
@@ -82,7 +107,7 @@ def parse_subfinder_jsonl(path: str | Path) -> list[tuple[str, str]]:
     return names
 
 
-def parse_dnsx_jsonl(path: str | Path) -> dict[str, dict]:
+def parse_dnsx_jsonl(path: str | Path | None) -> dict[str, dict]:
     """dnsx -json -a -cname: name -> {a: [...], cname: [...], wildcard: bool}."""
     found: dict[str, dict] = {}
     for row in _jsonl(path):
@@ -99,7 +124,7 @@ def parse_dnsx_jsonl(path: str | Path) -> dict[str, dict]:
     return found
 
 
-def parse_httpx_jsonl(path: str | Path) -> dict[str, HttpFingerprint]:
+def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
     """httpx -json: the whole fingerprint from one request."""
     out: dict[str, HttpFingerprint] = {}
     for row in _jsonl(path):
@@ -139,7 +164,7 @@ def parse_httpx_jsonl(path: str | Path) -> dict[str, HttpFingerprint]:
     return out
 
 
-def parse_naabu_jsonl(path: str | Path) -> dict[str, list[int]]:
+def parse_naabu_jsonl(path: str | Path | None) -> dict[str, list[int]]:
     """naabu -json: one object per open port."""
     out: dict[str, list[int]] = {}
     for row in _jsonl(path):
@@ -154,18 +179,18 @@ def parse_naabu_jsonl(path: str | Path) -> dict[str, list[int]]:
     return {host: sorted(set(ports)) for host, ports in out.items()}
 
 
-def parse_nmap_xml(path: str | Path) -> dict[str, list[PortFinding]]:
+def parse_nmap_xml(path: str | Path | None) -> dict[str, list[PortFinding]]:
     """nmap -oX: state, service, product and version per open port.
 
     `--script vuln` output is deliberately not parsed: the vuln profile is a flag
     the operator turns on, and its NSE output is not a finding this tool writes.
     """
-    file = Path(path)
-    if not file.exists():
+    file = readable_file(path)
+    if file is None:
         return {}
     try:
         tree = ElementTree.parse(file)
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, OSError):
         return {}
     out: dict[str, list[PortFinding]] = {}
     for host_el in tree.findall("host"):
