@@ -354,7 +354,13 @@ def test_from_html_extracts_form_input_names():
         '<select name="role"><option>user</option></select>'
         '<textarea name="bio"></textarea></form>'
     )
-    endpoints = from_html(html, host="a.example.com", page_url="https://a.example.com/login")
+    # A normal page form (/login) is a site page, NOT an API endpoint;
+    # its inputs still enter the site parameter inventory.
+    assert from_html(html, host="a.example.com",
+                     page_url="https://a.example.com/login") == []
+    api_html = html.replace('action="/login"', 'action="/api/auth/login"')
+    endpoints = from_html(api_html, host="a.example.com",
+                          page_url="https://a.example.com/login")
     assert len(endpoints) == 1
     assert set(endpoints[0].params) == {"username", "password", "role", "bio"}
     forms = extract_form_params(html)

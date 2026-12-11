@@ -254,12 +254,12 @@ def test_crawl_skips_dead_host_and_moves_on(tmp_path):
     assert "dead.example.com" not in called
     assert "gone.example.com" not in called
     assert "shop.example.com" in called  # moved on after the failure
-    # Bounded builtin fallback may touch the proven-alive host's
-    # homepage only - no retry storm, no dead hosts.
+    # Seeded known pages + bounded builtin fallback may touch the
+    # proven-alive host (bounded wordlist) - but never dead hosts.
+    assert not any("dead.example.com" in u or "gone.example.com" in u
+                   for u in fetched), fetched
     bad_fetches = [u for u in fetched if "bad.example.com" in u]
-    assert all(u.rstrip("/").endswith(("bad.example.com", "robots.txt",
-                                       "sitemap.xml"))
-               or "web.archive.org" in u for u in bad_fetches), bad_fetches
+    assert len(bad_fetches) < 80, bad_fetches  # bounded, no retry storm
     assert any("bad.example.com" in n and "fallback" in n
                for n in artifact.notes)
     assert "excluded" in artifact.summary

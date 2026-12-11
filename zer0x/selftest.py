@@ -62,7 +62,12 @@ def run_self_test(workdir: str | Path, *, keep_servers: bool = False,
             workdir=workdir / "run",
             profile=ScanProfile(ai_single_shot=ai_single_shot, explain_enabled=True),
             ai_single_shot=ai_single_shot,
-            budgets=Budgets(max_ai_calls=20, max_ai_tokens=200_000, shallow_pages_per_host=25),
+            # Loopback fixture: no politeness rate limit needed (real runs keep
+            # the 2 rps/host default); seeded-page + builtin-crawl requests
+            # would otherwise make the proof take a minute of sleeping.
+            budgets=Budgets(max_ai_calls=20, max_ai_tokens=200_000,
+                            shallow_pages_per_host=25,
+                            rps_per_host=50.0, global_rps=200.0),
             scope=TargetScope(
                 apex=f"127.0.0.1:{site_port}",
                 allowed_domains=[f"127.0.0.1:{site_port}"],

@@ -1,8 +1,8 @@
 """python -m zer0x export run.db -o run.json [--include-secret-values]
 
-Secret values are masked by default in every report/export. `run.db` itself
-still holds the full values and must never be shared or committed; neither
-must `config.yaml` (see .gitignore).
+Secret values are shown in full by default in report/export (with a
+do-not-share warning, mode 0600); `--mask-secrets` is opt-in masking.
+`run.db` and `config.yaml` must never be shared or committed.
 """
 
 from __future__ import annotations
@@ -27,14 +27,14 @@ def _main(argv: list[str] | None = None) -> int:
         "--mask-secrets",
         action="store_true",
         dest="mask_secrets",
-        default=True,
-        help="mask secret values (the default; kept for compatibility)",
+        default=False,
+        help="mask secret values (opt-in; default shows them in full)",
     )
     export.add_argument(
         "--include-secret-values",
         action="store_false",
         dest="mask_secrets",
-        help="print secret values in full — operator's own copy only; the file is then mode 0600",
+        help="print secret values in full (the default; kept for compatibility)",
     )
 
     summary = sub.add_parser("summary", help="print host counts for a run")
@@ -43,10 +43,10 @@ def _main(argv: list[str] | None = None) -> int:
     scan = sub.add_parser("scan-js", help="scan a local JS file or bundle for secrets")
     scan.add_argument("file")
     scan.add_argument("--host", default="", help="host to record on each hit")
-    scan.add_argument("--mask", action="store_true", dest="mask", default=True,
-                      help="print masked values (the default)")
+    scan.add_argument("--mask", action="store_true", dest="mask", default=False,
+                      help="print masked values (opt-in; default shows full values)")
     scan.add_argument("--show-values", action="store_false", dest="mask",
-                      help="print secret values in full — operator's terminal only")
+                      help="print secret values in full (the default)")
 
     plan = sub.add_parser("crawl-plan", help="print the crawl decision for every host in a run")
     plan.add_argument("db")
@@ -144,7 +144,12 @@ def _main(argv: list[str] | None = None) -> int:
     report.add_argument(
         "--include-secret-values",
         action="store_true",
-        help="print secret values in full — operator's own copy only",
+        help="print secret values in full (the default; kept for compatibility)",
+    )
+    report.add_argument(
+        "--mask-secrets",
+        action="store_true",
+        help="mask secret values for a shareable copy (opt-in)",
     )
 
     journal = sub.add_parser(
@@ -354,7 +359,7 @@ def _main(argv: list[str] | None = None) -> int:
         with StateStore(args.db, read_only=True) as store:
             state = store.load()
         out = args.out or str(Path(args.db).parent)
-        md_path, json_path = write_report(state, out, mask_secrets=not args.include_secret_values)
+        md_path, json_path = write_report(state, out, mask_secrets=args.mask_secrets)
         print(md_path)
         print(json_path)
         return 0

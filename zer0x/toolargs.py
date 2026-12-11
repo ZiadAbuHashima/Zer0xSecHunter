@@ -84,11 +84,16 @@ def katana_args(
     katana requires depth >= 3 for `-kf` to be reliable, so that is enforced here
     rather than discovered later on a live target.
 
-    `-jsl` (JS crawl) and `-jc` (jsluice parsing) are ALWAYS on, not an option:
-    katana runs in JS-aware mode on every crawl, so it fetches JS files and
-    follows the links found inside them. A bundle that lists `/api/v1/x` is
-    worthless if nothing follows the link. The `js_crawl` parameter is kept
-    for callers that pass it, but it no longer turns JS crawling off.
+    JS handling is split for memory: `-jc` (endpoint parsing in JS) stays
+    on, but `-jsl` (jsluice) is OFF - ProjectDiscovery documents it as
+    memory intensive, and it OOM-killed katana (exit -9) on a large
+    Next.js site even with bodies omitted. Our own JS stage reads every
+    bundle streaming/bounded and extracts endpoints/secrets/backend, so
+    coverage does not depend on jsluice. `-mrs` caps each response read
+    at 1MiB (verified katana flag) and `-retry 0` stops re-fetching.
+    Known-files (`-kf`) is off in the pipeline plan: pre-crawl already
+    ingests robots/sitemap, and katana re-crawling a 232-URL sitemap at
+    depth 3 was part of the memory blow-up.
     `extra_headers` adds one `-H "Name: value"` per header (authenticated
     crawling, from config only — the values are passed to katana as
     arguments, so they are visible in the local process list while it runs).
@@ -110,8 +115,10 @@ def katana_args(
         # and full bodies made output (and katana RAM, with -jsl) explode
         # on a large site until the kernel OOM-killed katana (exit -9).
         "-ob", "-or",
+        "-mrs", "1048576",
+        "-retry", "0",
         "-xhr-extraction",
-        "-jsl", "-jc",
+        "-jc",
     ]
     if known_files:
         args += ["-kf", "all"]
@@ -146,7 +153,9 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
         "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
         "-ob", "-or",
-        "-jsl", "-jc",
+        "-mrs", "1048576",
+        "-retry", "0",
+        "-jc",
     ]
     for name, value in (extra_headers or {}).items():
         args += ["-H", f"{name}: {value}"]

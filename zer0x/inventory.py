@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .apidetect import API_PATH_RE, extract_form_params, from_openapi
+from .apidetect import API_PATH_RE, extract_form_params, from_openapi, is_api_endpoint
 from .state import CrawlFile, Endpoint, Parameter
 
 FILE_KINDS: dict[str, str] = {
@@ -109,17 +109,15 @@ def params_from_url(url: str) -> list[str]:
 
 
 def _is_api_endpoint(endpoint: Endpoint) -> bool:
-    if endpoint.origin == "external":
-        return True
-    if endpoint.discovery.value in {"openapi", "kiterunner", "observed"}:
-        return True
-    return bool(API_PATH_RE.search(endpoint.key))
+    return is_api_endpoint(endpoint)
 
 
 def _param(name: str, *, host: str, origin: str, source: str,
            endpoint_key: str = "", url: str = "", method: str = "") -> Parameter | None:
     name = (name or "").strip()
-    if not name or len(name) > 120:
+    # Real names only: `encodeURIComponent(e)`, `adSlug)` and other
+    # minified-code fragments are not parameter names.
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]{0,60}", name):
         return None
     return Parameter(name=name, host=host, origin=origin, source=source,
                      endpoint_key=endpoint_key, url=url, method=method)
@@ -251,6 +249,8 @@ def inventory_summary(state) -> dict:
         "files": len(state.files),
         "files_by_kind": dict(sorted(files_by_kind.items())),
         "endpoints": len(state.endpoints),
+        "api_endpoints": sum(1 for e in state.endpoints.values() if is_api_endpoint(e)),
+        "site_endpoints": sum(1 for e in state.endpoints.values() if not is_api_endpoint(e)),
         "parameters": len(state.parameters),
         "parameters_site": len(params["site"]),
         "parameters_api": len(params["api"]),

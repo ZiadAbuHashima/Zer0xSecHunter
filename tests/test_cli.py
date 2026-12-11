@@ -108,17 +108,17 @@ def test_config_check_with_a_key_still_reports_the_wordlists(tmp_path):
 # -- scan-js ---------------------------------------------------------------- #
 
 
-def test_scan_js_finds_a_key_and_masks_it_by_default(tmp_path):
+def test_scan_js_finds_a_key_and_shows_it_by_default(tmp_path):
     target = tmp_path / "bundle.js"
     target.write_text('var k = "AKIAQZ7XK2LMN4P3RTUV"; var url = "postgres://u:p@db.example/x";\n', encoding="utf-8")
-    masked = run_cli("scan-js", str(target))
-    assert masked.returncode == 0, masked.stderr
-    assert "AKIAQZ7XK2LMN4P3RTUV" not in masked.stdout
-    assert "hits" in masked.stdout
-
-    plain = run_cli("scan-js", str(target), "--show-values")
+    plain = run_cli("scan-js", str(target))
     assert plain.returncode == 0, plain.stderr
-    assert "AKIAQZ7XK2LMN4P3RTUV" in plain.stdout
+    assert "hits" in plain.stdout
+    assert "…" not in plain.stdout
+
+    masked = run_cli("scan-js", str(target), "--mask")
+    assert masked.returncode == 0, masked.stderr
+    assert "AKIA" not in masked.stdout.replace("AKIA…", "")
 
 
 def test_scan_js_on_a_missing_file_is_a_clean_error(tmp_path):

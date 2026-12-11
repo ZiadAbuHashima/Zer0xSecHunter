@@ -264,6 +264,11 @@ class CrawlStage:
         # robots/sitemap/Wayback/header fetches to dead hosts are the
         # same unvalidated-input bug one step earlier.
         self._pre_crawl(ctx, [h for h in order if h in set(crawlable)], notes)
+        # Human judgement, encoded: visit the pages a researcher would
+        # open by name (admin/auth/settings/wallet...) so their JS
+        # bundles - where auth/wallet/admin API endpoints live - are
+        # harvested even when katana dies on the homepage crawl.
+        self._seed_known_pages(ctx, [h for h in order if h in set(crawlable)], notes)
         for index, plan in enumerate(plans, 1):
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
@@ -293,6 +298,36 @@ class CrawlStage:
                 notes.append(f"{plan.host}: headless browser attempt "
                              "(1 per host, run-wide cap)")
             rows = self._rows_from_tool(ctx, plan, notes)
+            if plan.mode != "headless" and (
+                    rows is None or len(rows) < 10
+                    or any("truncated" in n or "exited -9" in n
+                           for n in notes if n.startswith(plan.host))):
+                # Fallback tier before giving up on katana: lighter
+                # settings (-d 2 -c 1 -p 1, no JS endpoint parsing),
+                # seeded from the known pages + sitemap chunk, so a
+                # large site is crawled in bounded pieces instead of
+                # one full-site expansion that OOMs. Never silently
+                # return 1 URL as "the crawl".
+                light = self._rows_from_tool(ctx, plan, notes, light=True)
+                if light:
+                    notes.append(
+                        f"{plan.host}: lighter katana retry (-d 2 -c 1 -p 1) "
+                        f"kept {len(light)} URL(s)")
+                    rows = list(rows or []) + light
+            if rows is not None and plan.mode != "headless" and (
+                    len(rows) < 10
+                    or any("truncated" in n or "exited -9" in n
+                           for n in notes if n.startswith(plan.host))):
+                # Katana died/truncated (or found almost nothing) on a
+                # proven-alive host: augment with the bounded builtin
+                # streaming crawler instead of accepting 1 URL as the
+                # crawl. Exact duplicates are removed at ingest.
+                extra = self._rows_builtin(ctx, plan, notes)
+                if extra:
+                    notes.append(
+                        f"{plan.host}: builtin crawl augmented katana "
+                        f"({len(rows)} katana row(s) + {len(extra)} builtin row(s))")
+                    rows = list(rows) + extra
             if rows is None:
                 # None means katana produced nothing (missing binary,
                 # failed/killed with zero rows): bounded builtin
@@ -429,6 +464,125 @@ class CrawlStage:
                         f"({len([u for u in urls if by_source.get(u) == 'wayback'])} wayback)"
                     )
 
+    #: Pages a human opens by name. Their bundles carry the auth /
+    #: wallet / admin API surface the homepage bundle never mentions.
+    SEED_PATHS = (
+        "/admin", "/admin/login", "/login", "/auth", "/auth/login",
+        "/settings", "/settings/payment", "/wallet", "/account", "/me",
+        "/dashboard", "/profile", "/register", "/signup",
+        "/api-docs", "/swagger", "/.well-known/security.txt",
+    )
+    _LOCALES = {"ar", "en", "fr", "de", "es", "tr", "ur", "fa", "pt",
+                "it", "nl", "ru", "zh", "ja", "ko", "hi", "id", "ms"}
+    SEED_WORDS = {"admin", "auth", "login", "settings", "wallet",
+                  "account", "dashboard", "profile", "kyc", "commission",
+                  "commissions", "payment", "otp"}
+
+    def _seed_known_pages(self, ctx: StageContext, order: list[str],
+                          notes: list[str]) -> None:
+        """Fetch seeded app pages on proven-alive hosts; harvest JS.
+
+        Scope-checked, recorded as source="seeded", bounded per host.
+        Locale prefixes (/ar/, /en/) are used only when the site
+        itself uses them (seen in collected pages). Seed-like URLs
+        already discovered in sitemap/JS are visited too. A 404 seed
+        is not ingested as a page; a 401/403 login page with bundles
+        is - that is exactly where auth endpoints hide.
+        """
+        from urllib.parse import urlsplit as _split
+
+        from .simplecrawl import extract_links
+
+        state = ctx.state
+        if ctx.fetcher is None:
+            return
+        for host_name in order:
+            host = state.hosts.get(host_name)
+            if host is None or host.http is None:
+                continue
+            seed = host.http.url or f"https://{host_name}"
+            scheme = seed.split("://", 1)[0] if "://" in seed else "https"
+            base = f"{scheme}://{host_name}"
+            locales = {
+                _split(p.url).path.split("/")[1]
+                for p in state.pages.values() if p.host == host_name
+                and len(_split(p.url).path.split("/")) > 2
+                and _split(p.url).path.split("/")[1] in self._LOCALES
+            }
+            # hreflang alternates on the homepage name every locale the
+            # site itself declares (/ar, /en, /fr...): multiply seeds.
+            try:
+                _st, _h, _c, home = _fetch(ctx.fetcher, seed, kind="probe",
+                                           max_bytes=300_000)
+                import re as _re
+                for loc in _re.findall(
+                        r'hreflang=["\']([a-z]{2})(?:-[A-Za-z]{2})?["\']',
+                        home or "", _re.I):
+                    if loc.lower() in self._LOCALES:
+                        locales.add(loc.lower())
+            except Exception:
+                pass
+            locales = sorted(locales)
+            urls: list[str] = [base + path for path in self.SEED_PATHS]
+            # Locale variants only for the app/auth core paths: the
+            # full wordlist x every locale at 2 rps/host would add
+            # minutes per host for mostly-404 guesses.
+            locale_paths = ("/admin/login", "/auth/login", "/login",
+                            "/settings", "/account", "/wallet",
+                            "/dashboard", "/register")
+            for loc in locales:
+                urls.extend(base + f"/{loc}" + path for path in locale_paths)
+            # Discovered seed-like URLs (sitemap/robots/JS mentions).
+            for page in list(state.pages.values()):
+                if page.host != host_name:
+                    continue
+                segments = {seg.lower() for seg in _split(page.url).path.split("/") if seg}
+                if segments & self.SEED_WORDS and page.url not in urls:
+                    urls.append(page.url)
+            visited = found = bundles = 0
+            for url in urls[:90]:
+                if url in state.pages and state.pages[url].source == "seeded":
+                    continue
+                if ctx.gate is not None and not ctx.gate.check(url).allowed:
+                    continue
+                try:
+                    # probe, not page: the bounded seed wordlist is its
+                    # own cap; it must not eat the crawl page budget.
+                    status, _h, ctype, body = _fetch(
+                        ctx.fetcher, url, kind="probe", max_bytes=500_000)
+                except BudgetExhausted:
+                    notes.append(f"{host_name}: seeded-page budget reached")
+                    break
+                except Exception:
+                    continue
+                visited += 1
+                if status in (404, 410) or not body:
+                    continue
+                scripts = [link for link in extract_links(body, url)
+                           if is_js_url(link)]
+                if status >= 400 and status not in (401, 403) and not scripts:
+                    continue
+                found += 1
+                if url not in state.pages:
+                    state.pages[url] = page_record(
+                        url, host=host_name, phase=CrawlPhase.SHALLOW,
+                        status_code=status, content_type=ctype,
+                        source="seeded", discovered_from="seeded")
+                    ctx.store.upsert_page(state.pages[url])
+                for link in scripts:
+                    if link in state.js_assets:
+                        continue
+                    if ctx.gate is not None and not ctx.gate.check(link).allowed:
+                        continue
+                    state.js_assets[link] = js_record(link, host=host_name)
+                    ctx.store.upsert_js_asset(state.js_assets[link])
+                    bundles += 1
+            if visited:
+                notes.append(
+                    f"{host_name}: seeded {visited} known page(s) "
+                    f"(admin/auth/settings/wallet/...), {found} answered, "
+                    f"{bundles} new JS bundle(s) harvested")
+
     def _fetch_sitemap(self, ctx: StageContext, url: str) -> list[tuple[str, str]]:
         """Fetch one sitemap URL (from a robots.txt Sitemap line) and parse it."""
         from urllib.parse import urljoin as _urljoin
@@ -533,7 +687,8 @@ class CrawlStage:
 
     # -- sources -------------------------------------------------------- #
 
-    def _rows_from_tool(self, ctx: StageContext, plan, notes: list[str]) -> list[dict] | None:
+    def _rows_from_tool(self, ctx: StageContext, plan, notes: list[str],
+                        light: bool = False) -> list[dict] | None:
         console = getattr(ctx, "console", None)
 
         def warn(message: str) -> None:
@@ -555,6 +710,8 @@ class CrawlStage:
 
             binary = binary_for(ctx, "katana")
             if not binary:
+                if light:
+                    return None  # already noted on the first attempt
                 notes.append(f"{plan.host}: katana did not run (not found), "
                              "falling back to the built-in crawl")
                 warn(f"[crawl] katana did not run for {plan.host} - builtin "
@@ -570,8 +727,23 @@ class CrawlStage:
                     run_kwargs["max_output_bytes"] = byte_cap
             except (TypeError, ValueError):
                 pass
+            args = list(plan.args)
+            seeds = [seed]
+            if light:
+                # -d 2, drop JS parsing/xhr (memory), chunked seeds:
+                # homepage + seeded pages + sitemap URLs, max 50.
+                if "-d" in args:
+                    args[args.index("-d") + 1] = "2"
+                args = [a for a in args if a not in {"-jc", "-xhr-extraction"}]
+                chunk = [p.url for p in ctx.state.pages.values()
+                         if p.host == plan.host
+                         and p.source in {"seeded", "sitemap", "robots"}]
+                seeds = [seed] + [u for u in chunk if u != seed][:49]
+            argv = [binary, *args]
+            for one_seed in seeds:
+                argv += ["-u", one_seed]
             result = ctx.tools.run(
-                [binary, *plan.args, "-u", seed],
+                argv,
                 host=plan.host,
                 timeout_s=CRAWL_TIMEOUT_S,
                 **run_kwargs,
@@ -584,6 +756,13 @@ class CrawlStage:
             warn(f"[crawl] katana failed for {plan.host} ({type(exc).__name__}) - "
                  "builtin fallback")
             return None
+        try:  # peak child RSS, so an OOM kill is measurable, not guessed
+            import resource
+            rss_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+            notes.append(f"{plan.host}: katana peak child RSS ~{rss_mb:.0f} MiB"
+                         + (" (lighter retry)" if light else ""))
+        except Exception:
+            pass
         rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
         row_truncated = len(rows) >= row_cap
         # Stream-parsed; now truncate the raw output so a large crawl
@@ -632,13 +811,19 @@ class CrawlStage:
             return []
         host = ctx.state.hosts.get(plan.host)
         start = host.http.url if host is not None and host.http else f"http://{plan.host}"
+        seeded = [p.url for p in ctx.state.pages.values()
+                  if p.host == plan.host and p.source == "seeded"]
         try:
             rows = simple_crawl(
-                [start],
+                [start, *seeded],
                 lambda url: _fetch(ctx.fetcher, url, kind="page", max_bytes=500_000),
                 gate=ctx.gate,
-                max_pages=plan.page_cap,
-                max_depth=3 if plan.phase is CrawlPhase.DEEP else 2,
+                # Streaming BFS, one page in memory at a time: the cap
+                # is a resource bound, and ingest/budget accounting
+                # records anything not kept. A large site must not
+                # stop at the shallow 25-page plan cap when katana died.
+                max_pages=max(plan.page_cap, 100),
+                max_depth=3,
                 host=plan.host.split(":")[0],
             )
         except BudgetExhausted:
@@ -805,8 +990,10 @@ class JsAnalysisStage:
                 continue
             seed = (host.http.url if host.http and host.http.url
                     else f"https://{host.host}/")
-            pages = [seed] + [p.url for p in state.pages.values()
-                              if p.host == host.host and p.url != seed][:20]
+            host_pages = [p for p in state.pages.values()
+                          if p.host == host.host and p.url != seed]
+            host_pages.sort(key=lambda p: (p.source != "seeded", p.url))
+            pages = [seed] + [p.url for p in host_pages][:40]
             for page_url in pages:
                 try:
                     status, _h, _c, body = _fetch(
@@ -885,11 +1072,14 @@ class JsAnalysisStage:
             asset.backend_hosts = backend["backend_hosts"]
             asset.websocket_urls = backend["websocket_urls"]
             ctx.store.upsert_js_asset(asset)
-            seen_weak = {(w.file, w.kind, w.line) for w in state.js_weaknesses}
+            seen_weak = {(w.kind, w.file.rsplit("/", 1)[-1], w.evidence[:120])
+                         for w in state.js_weaknesses}
             for weakness in find_weaknesses(body, host=asset.host, file=url):
-                if (weakness.file, weakness.kind, weakness.line) in seen_weak:
+                weak_key = (weakness.kind, weakness.file.rsplit("/", 1)[-1],
+                            weakness.evidence[:120])
+                if weak_key in seen_weak:
                     continue
-                seen_weak.add((weakness.file, weakness.kind, weakness.line))
+                seen_weak.add(weak_key)
                 state.js_weaknesses.append(weakness)
                 ctx.store.add_js_weakness(weakness)
 
@@ -1071,7 +1261,8 @@ class ApiDiscoveryStage:
         html_docs: list[tuple[str, str, str]] = []
         if ctx.fetcher is not None:
             per_host: dict[str, int] = {}
-            for page in list(state.pages.values()):
+            for page in sorted(state.pages.values(),
+                               key=lambda p: (p.source != "seeded", p.url)):
                 if page.content_type and "html" not in page.content_type:
                     continue
                 if per_host.get(page.host, 0) >= state.profile.max_form_pages_per_host:

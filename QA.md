@@ -700,3 +700,40 @@ cve_candidates 20, pages 236, js_assets 2, parameters 7 (4 site,
 section. Katana-killed simulation in
 tests/test_major_fix_e2e.py: exit -9 with 3 partial rows -> all 3
 kept, truncated note recorded.
+
+## v1.9 critique-fix round (live run_f81ca8c57d8d) + E2E proof
+
+Adopted from the user's engineering plan: lean katana (no -jsl
+jsluice, -jc only, -mrs 1MiB, -retry 0, -c 1 -p 1, -kf off in plan),
+lighter katana retry tier (-d 2 -c 1 -p 1, no JS parsing, chunked
+seeds <=50) before builtin streaming augment (100 pages), peak child
+RSS recorded; explicit seed wordlist always on proven-alive hosts
+(admin/auth/settings/payment/wallet/account/me/dashboard/profile/
+register/signup/api-docs/swagger/.well-known + hreflang locale
+variants of core paths), bundles harvested even from 401/403;
+dangerous_sink framework exclusion + medium only with user-input
+nearby else info + apex/www dedupe; secret minified-fragment filters,
+unknown entropy >=4.2/len>=20, headline confirmed+likely only,
+unknown candidates separate WITH full values; template-aware endpoint
+extraction, {param}{param} to needs-manual-recheck; real parameter
+names only; backend hosts real only; pages are not API endpoints.
+Secret values VISIBLE in full by default in report/export/scan-js
+(operator rule: judge real-or-garbage at once), do-not-share warning,
+mode 0600, --mask-secrets opt-in.
+Rejected: --cookie/--auth-header CLI flags (process list + shell
+history leak); auth stays config.json-only, masked in notes/manifest,
+never in run.db. AST parser rejected (heavy dependency; template-
+aware extractor covers the observed failures). Entropy 4.5-5 for all
+candidates rejected (hex keys max ~4.0; applied to unknown only).
+
+E2E: `python -m zer0x self-test --out /tmp/zer0x-e2e-v19` ->
+hosts 1, answering 1, endpoints 11 (api_endpoints 11, site 0,
+recheck 0) incl. seeded /api/admin/auth/login, /api/auth/login,
+/api/auth/otp/verify, /api/wallet/balance,
+/api/settings/payment/methods, /api/me/kyc, /api/commissions;
+findings 9 (no framework dangerous_sink), secrets 3 (confirmed 1,
+likely 2, unknown candidates 1 separate), pages 246, js_assets 4,
+seeded 33 known pages / 9 answered / 1 new bundle, builtin crawl
+completed (katana absent here). Full suite: 733 passed.
+Untested: real katana on Kali against the large site (lighter tier +
+no-jsl is the OOM fix; needs his retest), authenticated crawl live.

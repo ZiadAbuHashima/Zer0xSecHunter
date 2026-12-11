@@ -40,6 +40,7 @@ INDEX_HTML = """<!doctype html>
   <link rel="stylesheet" href="/static/site.css">
   <script src="/static/jquery-3.4.1.min.js"></script>
   <script src="/static/app.js" defer></script>
+  <script src="/static/framework.js" defer></script>
 </head>
 <body>
   <h1>Orders console</h1>
@@ -62,6 +63,9 @@ APP_JS = """(function () {
   function load() {
     fetch(API_BASE + "/admin/export", { headers: { Authorization: "Bearer %(bearer)s" } });
   }
+  var x = {ty: {body: 1}}, windowItem = x.ty.body;
+  var frag = "x.ty.bodyLongFragmentHere";
+  var doc = document.currentScript;
   load();
 })();
 """ % FIXTURE_SECRETS
@@ -70,6 +74,31 @@ JQUERY_JS = """/*! jQuery v3.4.1 | (c) JS Foundation and other contributors | jq
 !function(a,b){"use strict";var c=[],d=document,e=Object.getPrototypeOf,f=c.slice,g=c.concat;
 var jqVersion="3.4.1";b.jQuery=b.$=a}(window,function(a,b){return {}});
 """
+
+ADMIN_JS = """(function () {
+  fetch("/api/admin/auth/login", {method: "POST"});
+  fetch("/api/auth/login", {method: "POST"});
+  fetch("/api/auth/otp/verify", {method: "POST"});
+  fetch("/api/wallet/balance");
+  fetch("/api/settings/payment/methods");
+  fetch("/api/me/kyc");
+  fetch("/api/commissions");
+  fetch(`/api/ads/${encodeURIComponent(e)}/negotiation`);
+  var stripe = "sk_test_51H7exampleStripeKey123456";
+})();
+"""
+
+FRAMEWORK_JS = """/* React/Next framework chunk (fixture) */
+var current = document.currentScript;
+function render(el, html) { el.innerHTML = html; }
+throw new Error("Minified React error #418; visit https://react.dev/errors/418");
+"""
+
+SEEDED_PAGES = {
+    "/admin/login": "admin", "/auth/login": "admin", "/auth": "admin",
+    "/settings": "admin", "/wallet": "admin", "/account": "admin",
+    "/dashboard": "admin", "/profile": "admin",
+}
 
 OPENAPI_JSON = {
     "openapi": "3.0.1",
@@ -91,6 +120,8 @@ SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
   <url><loc>/api/v1/users</loc></url>
   <url><loc>/api/v1/orders</loc></url>
   <url><loc>/docs</loc></url>
+  <url><loc>/ar/services</loc></url>
+  <url><loc>/en/services/pay-commission</loc></url>
 </urlset>
 """
 
@@ -102,6 +133,8 @@ def write_site(directory: str | Path) -> Path:
     (root / "index.html").write_text(INDEX_HTML, encoding="utf-8")
     (root / "static" / "app.js").write_text(APP_JS, encoding="utf-8")
     (root / "static" / "jquery-3.4.1.min.js").write_text(JQUERY_JS, encoding="utf-8")
+    (root / "static" / "admin.js").write_text(ADMIN_JS, encoding="utf-8")
+    (root / "static" / "framework.js").write_text(FRAMEWORK_JS, encoding="utf-8")
     (root / "static" / "site.css").write_text("body{font-family:sans-serif}\n", encoding="utf-8")
     (root / "openapi.json").write_text(json.dumps(OPENAPI_JSON, indent=1), encoding="utf-8")
     (root / "robots.txt").write_text(ROBOTS_TXT, encoding="utf-8")
@@ -128,8 +161,17 @@ class _SiteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
+        if path in SEEDED_PAGES:
+            self._send(200, "text/html",
+                       "<html><title>App</title><head>"
+                       "<script src=\"/static/admin.js\"></script></head>"
+                       "<body>seeded app page</body></html>")
+            return
         if path.startswith("/admin"):
-            self._send(401, "text/html", "<html><title>Sign in</title><body>auth required</body></html>")
+            self._send(401, "text/html",
+                       "<html><title>Sign in</title><head>"
+                       "<script src=\"/static/admin.js\"></script></head>"
+                       "<body>auth required</body></html>")
             return
         if path == "/login":
             self._send(405, "text/plain", "method not allowed")

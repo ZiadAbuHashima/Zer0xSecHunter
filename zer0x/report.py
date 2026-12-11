@@ -29,6 +29,7 @@ from .actions import DecisionKind
 from .decide import run_decisions
 from .export import mask_secret
 from .interfaces import Artifact, ArtifactKind, StageContext
+from .apidetect import is_api_endpoint, needs_recheck
 from .correlate import CANDIDATE_CATEGORIES
 from .state import (
     ANSWERING_STATES,
@@ -61,12 +62,12 @@ def _counts_by(values) -> dict[str, int]:
     return dict(sorted(out.items()))
 
 
-def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
+def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
     """Everything the report says, as data. Built from state only.
 
-    Secret values are masked by default (first 4 + last 4 characters): the
-    report is the file most likely to be shared. Pass
-    `mask_secrets=False` only for the operator's own copy.
+    Secret values are shown in full by default so the operator can judge
+    a candidate immediately; the report carries a do-not-share warning.
+    `mask_secrets=True` (`--mask-secrets`) is the opt-in for a shared copy.
     """
     hosts = sorted(state.hosts.values(), key=lambda h: h.host)
     answering = [h for h in hosts if h.state in ANSWERING_STATES]
@@ -143,11 +144,28 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
             "answering": len(answering),
             "silent": len(silent),
             "endpoints": len(state.endpoints),
+            "api_endpoints": sum(1 for e in state.endpoints.values()
+                                 if is_api_endpoint(e)),
+            "site_endpoints": sum(1 for e in state.endpoints.values()
+                                  if not is_api_endpoint(e) and not needs_recheck(e)),
+            "endpoints_needs_recheck": sum(1 for e in state.endpoints.values()
+                                           if needs_recheck(e)),
             "findings": len(findings),
             "findings_confirmed": sum(1 for f in findings if f.confidence is Confidence.CONFIRMED),
             "findings_inferred": sum(1 for f in findings if f.confidence is Confidence.INFERRED),
             "findings_unknown": sum(1 for f in findings if f.confidence is Confidence.UNKNOWN),
-            "secrets": len(state.secrets),
+            # Headline secrets = confirmed + likely (inferred) only.
+            # Unknown demoted candidates are auditable below, never
+            # headlined as "Secrets: 60" when they are minified noise.
+            "secrets": sum(1 for s in state.secrets
+                           if s.confidence is not Confidence.UNKNOWN),
+            "secrets_confirmed": sum(1 for s in state.secrets
+                                     if s.confidence is Confidence.CONFIRMED),
+            "secrets_likely": sum(1 for s in state.secrets
+                                  if s.confidence is Confidence.INFERRED),
+            "secret_candidates_unknown": sum(
+                1 for s in state.secrets if s.confidence is Confidence.UNKNOWN),
+            "secret_candidates_pending": len(state.js_candidates),
             "cve_candidates": sum(len(h.cves) for h in hosts),
             "advisory_leads": sum(len(h.advisory_leads) for h in hosts),
             "pages": len(state.pages),
@@ -221,6 +239,7 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
             }
             for f in findings
         ],
+        "secret_values_visible": not mask_secrets,
         "secrets": [
             {
                 "host": s.host,
@@ -243,7 +262,9 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
                 "auth_schemes": a.auth_schemes,
                 "active_tested": a.active_tested,
                 "evidence": a.evidence.value,
-                "endpoints": a.endpoint_keys,
+                "endpoints": [k for k in a.endpoint_keys
+                              if k in state.endpoints
+                              and is_api_endpoint(state.endpoints[k])],
             }
             for a in sorted(state.api_surfaces.values(), key=lambda a: a.host)
         ],
@@ -471,6 +492,8 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     )
     add(">")
     add("> Everything in this report is built from the state file; nothing is written from memory.")
+    if payload.get("secret_values_visible", True):
+        add("> **WARNING: this report contains full secret values. Do not share or upload it.**")
     coverage = payload["coverage"]
     model_name = coverage["ai_model"] or "not configured"
     by_rule = len(coverage.get("skipped_items") or [])
@@ -527,7 +550,10 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             f"checked in one bounded pass, **{delta.get('alive', 0)}** alive; "
             "delta hosts were resolved/probed only, not crawled this run."
         )
-    add(f"- Endpoints: **{totals['endpoints']}** - API surface on **{totals['api_hosts']}** host(s).")
+    add(f"- API endpoints: **{totals.get('api_endpoints', totals['endpoints'])}** "
+        f"(site pages/endpoints: **{totals.get('site_endpoints', 0)}**, counted separately, "
+        f"not inflated into the API number; needs-manual-recheck: "
+        f"{totals.get('endpoints_needs_recheck', 0)}) - API surface on **{totals['api_hosts']}** host(s).")
     add(
         f"- Inventory: **{totals.get('files', 0)}** file(s) - **{totals.get('parameters', 0)}** parameter(s) "
         f"({totals.get('parameters_site', 0)} site - {totals.get('parameters_api', 0)} API) · "
@@ -538,7 +564,11 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         f"(confirmed {totals['findings_confirmed']} - inferred {totals['findings_inferred']})."
     )
     add(
-        f"- Secrets: **{totals['secrets']}** - candidate advisory matches: **{totals['cve_candidates']}**"
+        f"- Secrets: **{totals['secrets']}** "
+        f"(confirmed {totals.get('secrets_confirmed', 0)} · likely {totals.get('secrets_likely', 0)}; "
+        f"unknown candidates needing review: {totals.get('secret_candidates_unknown', 0)}"
+        f" + {totals.get('secret_candidates_pending', 0)} pending triage, not counted as secrets)"
+        f" - candidate advisory matches: **{totals['cve_candidates']}**"
         + (
             f" (advisory data dated **{fetched}**"
             + (f", age {age} days - **review before relying on matches**" if age and age > ADVISORY_STALE_DAYS else "")
@@ -631,7 +661,8 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     cache_misses = payload["coverage"].get("ai_cache_misses") or 0
     if skipped or cache_hits or cache_misses:
         add(
-            "- Deterministic rules before the model: "
+            "- Settled without a model call (duplicates / provider-confirmed / "
+            "already-known - NOT unreviewed items): "
             + (
                 ", ".join(f"`{k}`: {v}" for k, v in sorted(skipped.items()))
                 if skipped else "no items settled by rules"
@@ -733,7 +764,8 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             f"JS bundles: **{totals['js_assets']}**"
         )
         add(
-            f"- Endpoints found: **{totals['endpoints']}** - components with a known version: **{totals['versions']}**"
+            f"- API endpoints found: **{totals.get('api_endpoints', totals['endpoints'])}** "
+            f"(site: {totals.get('site_endpoints', 0)}) - components with a known version: **{totals['versions']}**"
         )
         add(
             "- A finding needs evidence: an unauthenticated API endpoint, a version inside an advisory "
@@ -778,14 +810,27 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         "`zer0x report --include-secret-values`."
     )
     add("")
-    if not payload["secrets"]:
+    _known_secrets = [s for s in payload["secrets"] if s["confidence"] != "unknown"]
+    _unknown_candidates = [s for s in payload["secrets"] if s["confidence"] == "unknown"]
+    if _unknown_candidates:
+        add(f"Unknown secret candidates needing review: **{len(_unknown_candidates)}** "
+            "(demoted/unreviewed strings, shown in full below so each can be "
+            "judged real-or-garbage at once; not counted in the Secrets headline).")
+        add("")
+        lines.extend(_table(
+            ["Host", "File", "Line", "Kind", "Pattern", "Value"],
+            [[f"`{s['host']}`", f"`{s['file']}`", str(s["line"] or "—"),
+              s["kind"], s["pattern"], f"`{s['value']}`"]
+             for s in _unknown_candidates[:60]]))
+        add("")
+    if not _known_secrets:
         add(
             f"**No confirmed secrets.** JS bundles read: **{totals['js_assets']}** · "
             f"pages read: **{totals['pages']}**. "
             "Secrets come from JS bundles and API responses, each with file, line and rule."
         )
         add("")
-    if payload["secrets"]:
+    if _known_secrets:
         lines.extend(
         _table(
             ["Host", "File", "Line", "Kind", "Pattern", "Confidence", "Value"],
@@ -799,7 +844,7 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
                     s["confidence"],
                     f"`{s['value']}`",
                 ]
-                for s in payload["secrets"]
+                for s in _known_secrets
             ],
         )
         )
@@ -955,7 +1000,7 @@ class ReportStage:
 
         _record_ai_usage(state, ctx, ctx.ai)
 
-        payload = build_payload(state, mask_secrets=True)
+        payload = build_payload(state, mask_secrets=False)
         markdown = render_markdown(state, payload)
         ctx.workdir.mkdir(parents=True, exist_ok=True)
         md_path = ctx.workdir / f"report-{state.run_id}.md"
@@ -964,6 +1009,12 @@ class ReportStage:
         json_path.write_text(
             __import__("json").dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        import os
+        for _path in (md_path, json_path):  # full secret values inside
+            try:
+                os.chmod(_path, 0o600)
+            except OSError:
+                pass
         ctx.store.append_event("report_written", reason=f"{md_path.name} ({len(markdown)} chars)")
         notes.append(f"report at {md_path}")
         notes.append(f"payload at {json_path}")
@@ -975,11 +1026,11 @@ class ReportStage:
         )
 
 
-def write_report(state: RunState, workdir: str | Path, *, mask_secrets: bool = True) -> tuple[Path, Path]:
+def write_report(state: RunState, workdir: str | Path, *, mask_secrets: bool = False) -> tuple[Path, Path]:
     """Build both files without a stage context. Used by `zer0x report`.
 
-    Secret values are masked by default; pass `mask_secrets=False` only for
-    the operator's own copy (`zer0x report --include-secret-values`).
+    Secret values are shown in full by default (with a do-not-share
+    warning, files mode 0600); `mask_secrets=True` masks them.
     """
     directory = Path(workdir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -987,7 +1038,13 @@ def write_report(state: RunState, workdir: str | Path, *, mask_secrets: bool = T
     md_path = directory / f"report-{state.run_id}.md"
     json_path = directory / f"report-{state.run_id}.json"
     md_path.write_text(render_markdown(state, payload), encoding="utf-8")
-    import json
+    import json, os
 
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not mask_secrets:
+        for path in (md_path, json_path):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
     return md_path, json_path

@@ -191,15 +191,16 @@ def test_a_candidate_is_never_printed_as_confirmed():
     assert candidate["confidence"] == "inferred"
 
 
-def test_the_secret_value_is_masked_by_default():
+def test_the_secret_value_is_visible_by_default_with_warning():
     markdown = render_markdown(make_state(), build_payload(make_state()))
+    assert "a8f5f167f44f4964e6c998dee827110c" in markdown
+    assert "contains full secret values" in markdown
+
+
+def test_the_secret_value_is_masked_only_when_opted_in():
+    markdown = render_markdown(make_state(), build_payload(make_state(), mask_secrets=True))
     assert "a8f5f167f44f4964e6c998dee827110c" not in markdown
     assert "a8f5…110c" in markdown
-
-
-def test_the_secret_value_is_printed_only_when_opted_in():
-    markdown = render_markdown(make_state(), build_payload(make_state(), mask_secrets=False))
-    assert "a8f5f167f44f4964e6c998dee827110c" in markdown
 
 
 def test_the_coverage_section_names_the_path_and_the_notes():

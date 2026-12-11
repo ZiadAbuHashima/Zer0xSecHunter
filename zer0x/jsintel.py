@@ -42,8 +42,8 @@ MAX_CANDIDATES_PER_HOST = 60
 MAX_CANDIDATES_TOTAL = 150
 MAX_WINDOW_CHARS = 400
 WINDOW_LINES = 2
-MIN_ENTROPY = 3.5
-MIN_TOKEN_LEN = 16
+MIN_ENTROPY = 4.2  # unknown candidates only; named assignments use their own rules
+MIN_TOKEN_LEN = 20
 
 #: A string that looks like it carries credentials rather than data.
 CONNECTION_RE = re.compile(
@@ -58,6 +58,12 @@ ASSIGN_RE = re.compile(
     r"""client[_\-]?secret|auth|credential)s?\s*[:=]\s*["'`]([^"'`\s]{6,200})["'`]"""
 )
 TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_\-\.]{16,200}")
+#: Unknown candidates must be quoted string literals. A bare token in
+#: minified code is an identifier/property chain (`x.ty...body`,
+#: `window.somethingItem`), not a secret - those 60 fragments were the
+#: live report's misleading "Secrets: 60".
+_QUOTED_TOKEN_RE = re.compile(r"""["'`]([A-Za-z0-9+/=_\-\.]{16,200})["'`]""")
+_DOTTED_CHAIN_RE = re.compile(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$")
 
 #: Things that look random but are not secrets. A bare 32+ hex string is a hash
 #: far more often than a key; a prefixed key (sk_, AKIA, SK…) never reaches here
@@ -137,6 +143,32 @@ _WEAKNESS_SEVERITY = {
 }
 
 
+#: Hosts that appear in bundles as documentation/code links, never as
+#: this app's backend. Recording them as backend hosts (and feeding
+#: them to the delta loop) was pure noise in the live report.
+_NON_BACKEND_HOSTS = {
+    "github.com", "www.github.com", "react.dev", "www.w3.org", "w3.org",
+    "schema.org", "www.schema.org", "fonts.googleapis.com",
+    "fonts.gstatic.com", "developer.mozilla.org", "example.com",
+    "www.example.com", "localhost",
+}
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,63}$")
+
+
+def _real_backend_host(hostname: str | None) -> str:
+    """A real hostname or ''. Minified fragments (`a`, `n`, `x` from
+    protocol-relative-looking code) and documentation hosts are not
+    backend hosts."""
+    host = (hostname or "").lower().rstrip(".")
+    if not host or host in _NON_BACKEND_HOSTS:
+        return ""
+    if not _HOSTNAME_RE.match(host):
+        return ""
+    return host
+
+
 def extract_backend_info(text: str) -> dict[str, list[str]]:
     """API bases, backend hostnames and websocket URLs mentioned in a bundle.
 
@@ -159,8 +191,9 @@ def extract_backend_info(text: str) -> dict[str, list[str]]:
     for match in _API_URL_RE.finditer(text or ""):
         url = match.group("url")
         parts = urlsplit(url if "://" in url else f"https:{url}")
-        if parts.hostname:
-            backend_hosts.add(parts.hostname.lower())
+        real = _real_backend_host(parts.hostname)
+        if real:
+            backend_hosts.add(real)
         if parts.path and API_PATH_RE.search(parts.path):
             # The base is scheme://host + /api (or /api/vN when versioned).
             segments = [s for s in parts.path.split("/") if s]
@@ -174,8 +207,9 @@ def extract_backend_info(text: str) -> dict[str, list[str]]:
         url = match.group("url")
         websockets.add(url[:200])
         parts = urlsplit(url)
-        if parts.hostname:
-            backend_hosts.add(parts.hostname.lower())
+        real = _real_backend_host(parts.hostname)
+        if real:
+            backend_hosts.add(real)
     return {
         "api_bases": sorted(api_bases)[:50],
         "backend_hosts": sorted(backend_hosts)[:50],
@@ -195,18 +229,22 @@ def find_weaknesses(text: str, *, host: str, file: str) -> list[JsWeakness]:
         return []
     lines = _lines(text)
     found: list[JsWeakness] = []
-    seen: set[tuple[str, int]] = set()
+    seen: set[tuple[str, str]] = set()
 
-    def add(kind: str, line_no: int, detail: str, evidence: str = "") -> None:
-        key = (kind, line_no)
+    def add(kind: str, line_no: int, detail: str, evidence: str = "",
+            severity: str = "") -> None:
+        snippet = evidence or (lines[line_no - 1] if 0 < line_no <= len(lines) else "")
+        snippet = re.sub(r"\S{60,}", "[long-token]", snippet.strip())[:200]
+        # Dedupe by kind+evidence, not line: minified bundles put
+        # everything on line 1, and the same chunk served from apex
+        # and www produced duplicate findings.
+        key = (kind, snippet[:120])
         if key in seen:
             return
         seen.add(key)
-        snippet = evidence or (lines[line_no - 1] if 0 < line_no <= len(lines) else "")
-        snippet = re.sub(r"\S{60,}", "[long-token]", snippet.strip())[:200]
         found.append(JsWeakness(
             host=host, file=file, line=line_no, kind=kind,
-            severity=_WEAKNESS_SEVERITY.get(kind, "low"),
+            severity=severity or _WEAKNESS_SEVERITY.get(kind, "low"),
             evidence=snippet, detail=detail,
         ))
 
@@ -222,10 +260,22 @@ def find_weaknesses(text: str, *, host: str, file: str) -> list[JsWeakness]:
                 f"hardcoded crypto key material ({len(value)} chars) in the bundle: "
                 "anyone who reads the bundle has the key",
                 evidence=re.sub(re.escape(value), "[key-redacted]", line))
-        if _DANGEROUS_SINK_RE.search(line):
-            add("dangerous_sink", index,
-                "dangerous sink (eval / new Function / innerHTML / document.write): "
-                "a sink that ever receives attacker-controlled data is code execution")
+        sink = _DANGEROUS_SINK_RE.search(line)
+        if sink:
+            window = line[max(0, sink.start() - 300): sink.start() + 300]
+            user_input = bool(_USER_INPUT_NEAR_SINK.search(window))
+            framework = _framework_sink(text, line, sink.start()) or bool(
+                _FRAMEWORK_FILE_RE.search(file.rsplit("/", 1)[-1]))
+            if framework and not user_input:
+                pass  # React/Next internals: not a finding
+            else:
+                # Medium only with attacker-controlled input nearby;
+                # a bare sink is info, not a medium finding.
+                add("dangerous_sink", index,
+                    "dangerous sink (eval / new Function / innerHTML / document.write)"
+                    + (" with user-input data nearby" if user_input
+                       else ": no user-input source seen near it"),
+                    severity="medium" if user_input else "info")
         if _TOKEN_STORAGE_RE.search(line):
             add("token_in_storage", index,
                 "token kept in localStorage/sessionStorage: readable by any script "
@@ -238,6 +288,35 @@ def find_weaknesses(text: str, *, host: str, file: str) -> list[JsWeakness]:
                 "websocket URL carries a token in the query string: tokens in URLs "
                 "are logged and replayable")
     return found
+
+
+_FRAMEWORK_MARKERS = (
+    "React error #", "document.currentScript", "react-dom",
+    "__NEXT_DATA__", "next/dist", "webpackChunk", "__webpack_require__",
+    "Minified React error",
+)
+_USER_INPUT_NEAR_SINK = re.compile(
+    r"location\.(?:hash|search|href)|document\.(?:URL|referrer|cookie)"
+    r"|postMessage|URLSearchParams|\.hash\b|router\.query|searchParams"
+    r"|props\.|dangerouslySetInnerHTML", re.I)
+_FRAMEWORK_FILE_RE = re.compile(
+    r"(?:framework|react|react-dom|vendor|polyfill|webpack)[^/]*\.js", re.I)
+
+
+def _framework_sink(text: str, line: str, offset: int) -> bool:
+    """True when a dangerous sink is framework internals, not app code.
+
+    React/Next chunks contain innerHTML/eval machinery and
+    `document.currentScript` boilerplate; reporting those as medium
+    findings was 4/5 of the live report's findings, all noise. A sink
+    with user-input data nearby (location.hash, document.URL,
+    postMessage...) is app-relevant even in a framework-looking file
+    and is always kept.
+    """
+    window = line[max(0, offset - 300): offset + 300]
+    if _USER_INPUT_NEAR_SINK.search(window):
+        return False
+    return any(marker in text for marker in _FRAMEWORK_MARKERS)
 
 
 def _lines(text: str) -> list[str]:
@@ -333,6 +412,10 @@ def find_candidates(
         value = value.strip().strip("'\"`,;")
         if len(value) < 6 or value in seen or _is_noise(value):
             return
+        if hint in {"unknown", "key", "token"} and _DOTTED_CHAIN_RE.match(value) \
+                and not (value.startswith("eyJ") and value.count(".") == 2
+                         or value.startswith("SG.") and value.count(".") == 2):
+            return  # minified property chain, not a value (JWT/SendGrid exempt)
         seen.add(value)
         raw.append((value, hint, offset))
 
@@ -342,11 +425,18 @@ def find_candidates(
         add(match.group(1), "token", match.start(1))
     for match in ASSIGN_RE.finditer(text):
         add(match.group(2), "password" if "pass" in match.group(1).lower() else "key", match.start(2))
-    for match in TOKEN_RE.finditer(text):
-        token = match.group(0)
-        if len(token) < MIN_TOKEN_LEN or shannon(token) < MIN_ENTROPY:
+    for match in _QUOTED_TOKEN_RE.finditer(text):
+        token = match.group(1)
+        if (len(token) < MIN_TOKEN_LEN or shannon(token) < MIN_ENTROPY) \
+                and not _confirmed_pattern(token):
             continue
-        add(token, "unknown", match.start())
+        if _DOTTED_CHAIN_RE.match(token):
+            continue  # object property access, not a credential
+        if token.isalpha():
+            continue  # a word/camelCase identifier, however long
+        if not (any(c.isdigit() for c in token) and any(c.isalpha() for c in token)):
+            continue  # real key material mixes classes
+        add(token, "unknown", match.start(1))
 
     confirmed = _confirmed_values(text)
     values = [value for value, _hint, _offset in raw]

@@ -320,12 +320,15 @@ def test_correlate_groups_without_any_model_call(tmp_path):
 # -- 5. Headless: always JS-aware, one attempt, run-wide cap ------------------ #
 
 
-def test_katana_is_always_js_aware():
-    assert "-jsl" in katana_args()
+def test_katana_is_js_aware_without_jsluice():
+    # -jc stays; -jsl (jsluice, documented memory-intensive) is OFF:
+    # it OOM-killed katana on a large Next.js site. Our JS stage reads
+    # every bundle itself, so coverage does not depend on jsluice.
+    assert "-jsl" not in katana_args()
     assert "-jc" in katana_args()
-    assert "-jsl" in katana_args(js_crawl=False)  # the flag no longer turns it off
+    assert "-jsl" not in katana_args(js_crawl=False)
     assert "-jc" in katana_args(js_crawl=False)
-    assert "-jsl" in katana_headless_args()
+    assert "-jsl" not in katana_headless_args()
     assert "-jc" in katana_headless_args()
 
 

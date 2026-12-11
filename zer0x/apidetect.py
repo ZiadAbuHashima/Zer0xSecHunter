@@ -28,7 +28,7 @@ from .state import Confidence, DiscoveryMethod, Endpoint, Indicator, IndicatorCl
 
 #: Path shapes worth treating as API even when nothing else says so.
 API_PATH_RE = re.compile(
-    r"/(?:api|apis|rest|graphql|gql|rpc|service|services|odata|v\d+(?:\.\d+)?)(?:/|$)",
+    r"/(?:api|apis|rest|graphql|gql|rpc|odata|v\d+(?:\.\d+)?)(?:/|$)",
     re.I,
 )
 
@@ -47,11 +47,15 @@ def _is_static(path: str) -> bool:
 #: `fetch("/api/x")`, `axios.post("/api/x")`, `$.ajax({url:"/api/x", method:"post"})`
 _JS_CALL_RE = re.compile(
     r"""(?:fetch|axios(?:\.(?P<axios_method>get|post|put|patch|delete|head|options))?|\.open)"""
-    r"""\s*\(\s*(?P<quote>["'`])(?P<path>[^"'`\s]{1,200})(?P=quote)""",
+    r"""\s*\(\s*(?:"(?P<path_d>[^"\s]{1,240})"|'(?P<path_s>[^'\s]{1,240})'"""
+    r"""|`(?P<path_t>(?:[^`\\]|\\.|\$\{[^}]*\}){1,300})`)""",
     re.I,
 )
 #: Any quoted literal that looks like an API path.
-_JS_LITERAL_RE = re.compile(r"""["'`](?P<path>/(?:api|rest|graphql|gql|rpc|v\d+)[^"'`\s]{0,180})["'`]""", re.I)
+_JS_LITERAL_RE = re.compile(
+    r"""["'](?P<path>/(?:api|rest|graphql|gql|rpc|v\d+)[^"'\s]{0,180})["']"""
+    r"""|`(?P<path_t>/(?:api|rest|graphql|gql|rpc|v\d+)(?:[^`\\]|\\.|\$\{[^}]*\}){0,240})`""",
+    re.I)
 _JS_METHOD_RE = re.compile(r"""method\s*:\s*["'](?P<method>get|post|put|patch|delete|head|options)["']""", re.I)
 _TEMPLATE_PARAM_RE = re.compile(r"\$\{[^}]+\}")
 
@@ -72,14 +76,58 @@ def _indicator(klass: IndicatorClass, name: str, value: str, ref: str) -> Indica
     return Indicator(klass=klass, name=name, value=value, ref=ref)
 
 
+def _param_name(inner: str) -> str:
+    """A real parameter name, or the honest generic `param`.
+
+    Minified templates carry code, not names: `${encodeURIComponent(e)}`
+    and `${e}` became inventory parameters literally named
+    `encodeURIComponent(e)` in the live report. Only a plain identifier
+    or property chain with a meaningful last segment is a name.
+    """
+    inner = (inner or "").strip()
+    if re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", inner):
+        last = inner.split(".")[-1]
+        if len(last) > 1 or last in {"q", "v"}:
+            return last
+    return "param"
+
+
 def _clean_path(path: str) -> tuple[str, list[str]]:
     """Template literals become parameters, not identifiers."""
-    params: list[str] = []
-    for found in _TEMPLATE_PARAM_RE.findall(path):
-        inner = found[2:-1].strip()
-        params.append(inner.split(".")[-1] or "param")
+    params = [_param_name(found[2:-1]) for found in _TEMPLATE_PARAM_RE.findall(path)]
     cleaned = _TEMPLATE_PARAM_RE.sub("{param}", path)
     return cleaned, params
+
+
+def needs_recheck(endpoint) -> bool:
+    """Template extraction could not resolve this path (`{param}{param}`,
+    a bare `/api/${...}`): manual-recheck queue, not the main list."""
+    key = getattr(endpoint, "key", "") or ""
+    return "{param}{param}" in key or key.rstrip().endswith("/api/{param}")
+
+
+def is_api_endpoint(endpoint) -> bool:
+    """API endpoint vs normal site page - the headline distinction.
+
+    A normal page (`/ar/services`, a login form action) is not an API
+    endpoint and must not inflate the count. API requires evidence:
+    an API-shaped path, a spec/Kiterunner discovery, or a JSON
+    response actually observed.
+    """
+    path = ""
+    if getattr(endpoint, "raw_urls", None):
+        path = urlsplit(endpoint.raw_urls[0]).path
+    if not path and getattr(endpoint, "key", ""):
+        path = endpoint.key.split(" ", 1)[-1]
+    if needs_recheck(endpoint):
+        return False
+    if API_PATH_RE.search(path or ""):
+        return True
+    discovery = getattr(getattr(endpoint, "discovery", None), "value", "")
+    if discovery in {"openapi", "kiterunner"}:
+        return True
+    shape = getattr(endpoint, "response_shape", {}) or {}
+    return "json" in str(shape.get("content_type", "")).lower()
 
 
 def _endpoint(
@@ -128,10 +176,11 @@ def from_js(text: str, *, host: str, file: str, origin: str = "in_scope") -> lis
     for match in _JS_CALL_RE.finditer(text):
         method = (match.group("axios_method") or "").lower()
         if not method:
-            window = text[match.end(): match.end() + 240]
+            window = text[match.end(): match.end() + 240].split(";")[0]
             stated = _JS_METHOD_RE.search(window)
             method = stated.group("method").lower() if stated else "get"
-        path = match.group("path")
+        path = (match.group("path_d") or match.group("path_s")
+                or match.group("path_t") or "").replace(" ", "")
         target_host = host
         if "://" in path:
             parts = urlsplit(path)
@@ -141,7 +190,10 @@ def from_js(text: str, *, host: str, file: str, origin: str = "in_scope") -> lis
             path = parts.path + (f"?{parts.query}" if parts.query else "")
         if _is_static(path):
             continue
-        if not (path.startswith("/") or API_PATH_RE.search(path)):
+        # A fetch() to a normal page route is navigation, not an API
+        # endpoint. Only API-shaped paths count here; page routes are
+        # already in the page inventory.
+        if not API_PATH_RE.search(path):
             continue
         found.append(
             _endpoint(
@@ -152,10 +204,11 @@ def from_js(text: str, *, host: str, file: str, origin: str = "in_scope") -> lis
             )
         )
     for match in _JS_LITERAL_RE.finditer(text):
-        path = match.group("path")
+        path = (match.group("path") or match.group("path_t") or "").replace(" ", "")
         if _is_static(path):
             continue
-        if any(path in e.raw_urls[0] for e in found):
+        cleaned, _ = _clean_path(path)
+        if any(cleaned in e.key or path in e.raw_urls[0] for e in found):
             continue
         found.append(
             _endpoint(
@@ -221,6 +274,11 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
             continue
         method = form.get("method") or "get"
         path = urlsplit(action).path or "/"
+        if not API_PATH_RE.search(path):
+            # A normal page form (login/search) is a site page; its
+            # inputs still enter the site parameter inventory via
+            # inventory.parameters_from_html. It is not an API endpoint.
+            continue
         found.append(
             _endpoint(
                 host=host, path=path, method=method,

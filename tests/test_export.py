@@ -20,15 +20,22 @@ def make_state():
     return state
 
 
-def test_secrets_are_masked_by_default(tmp_path):
+def test_secrets_are_visible_by_default_masking_opt_in(tmp_path):
+    # Operator rule: full values by default (judge real-or-garbage at
+    # once), warning field present; masking is opt-in.
     state = make_state()
     path = export_run_json(state, tmp_path / "run.json")
     payload = json.loads(path.read_text())
-    assert payload["secrets"][0]["value"] == "AKIA…MPLE"
-    assert payload["summary"]["secrets_masked"] is True
+    assert payload["secrets"][0]["value"] == "AKIAIOSFODNN7EXAMPLE"
+    assert payload["summary"]["secrets_masked"] is False
+    assert "do not share" in payload["summary"]["warning"]
+    masked = export_run_json(state, tmp_path / "masked.json", mask_secrets=True)
+    mpayload = json.loads(masked.read_text())
+    assert mpayload["secrets"][0]["value"] == "AKIA…MPLE"
+    assert mpayload["summary"]["secrets_masked"] is True
 
 
-def test_full_values_are_opt_in_only(tmp_path):
+def test_full_values_explicit(tmp_path):
     state = make_state()
     path = export_run_json(state, tmp_path / "run.json", mask_secrets=False)
     payload = json.loads(path.read_text())

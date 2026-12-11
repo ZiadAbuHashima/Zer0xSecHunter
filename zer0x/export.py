@@ -39,7 +39,7 @@ def _secret_row(secret: Secret, *, mask: bool) -> dict:
     }
 
 
-def build_export(state: RunState, *, mask_secrets: bool = True) -> dict:
+def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
     from .inventory import inventory_summary, split_parameters
 
     hosts = sorted(state.hosts.values(), key=lambda h: h.host)
@@ -73,6 +73,8 @@ def build_export(state: RunState, *, mask_secrets: bool = True) -> dict:
             "versions": sum(len(h.versions) for h in hosts),
             "cve_candidates": sum(len(h.cves) for h in hosts),
             "secrets_masked": mask_secrets,
+            "warning": ("" if mask_secrets else
+                        "contains full secret values - do not share or upload"),
             "inventory": inventory_summary(state),
             "takeover_suspects": len(state.takeover_suspects),
         },
@@ -220,7 +222,7 @@ def export_run_json(
     state: RunState,
     path: str | Path,
     *,
-    mask_secrets: bool = True,
+    mask_secrets: bool = False,
 ) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -46,22 +46,20 @@ def test_the_fixture_host_answered_and_was_analysed(result):
     assert totals["hosts"] == 1
     assert totals["answering"] == 1
     assert totals["pages"] >= 3
-    assert totals["js_assets"] == 2
+    assert totals["js_assets"] == 4  # app + framework + seeded admin + jquery
     assert totals["endpoints"] >= 3, "the spec and the page both list endpoints"
 
 
-def test_the_secrets_in_the_bundle_were_found_masked(result):
-    # The report masks secret values by default; the fixture secrets are
-    # fake, but the report must still prove it found them — by their masked
-    # form (first 4 + last 4 characters), never in full.
-    from zer0x.export import mask_secret
-
+def test_the_secrets_in_the_bundle_were_found_visible(result):
+    # Operator rule: secret values are shown IN FULL by default so each
+    # candidate can be judged real-or-garbage at once; the report warns
+    # it must not be shared. Masking is opt-in (--mask-secrets).
     payload = json.loads(result.payload_path.read_text(encoding="utf-8"))
     values = {s["value"] for s in payload["secrets"]}
-    assert mask_secret(FIXTURE_SECRETS["connection"]) in values
-    assert mask_secret(FIXTURE_SECRETS["bearer"]) in values
-    assert FIXTURE_SECRETS["connection"] not in values
-    assert FIXTURE_SECRETS["bearer"] not in values
+    assert FIXTURE_SECRETS["connection"] in values
+    assert FIXTURE_SECRETS["bearer"] in values
+    assert payload["secret_values_visible"] is True
+    assert "contains full secret values" in result.report_path.read_text(encoding="utf-8")
     assert payload["totals"]["secrets"] >= 3
 
 

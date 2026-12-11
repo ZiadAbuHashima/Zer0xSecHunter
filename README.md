@@ -1,4 +1,4 @@
-# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.8)
+# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.9)
 
 أداة سطر أوامر لفحص الاستطلاع (recon) على هدف **مصرّح به**، من أول
 التفويض لحد التقرير. بتشتغل على Kali Linux، وبتستخدم Gemini عشان تفرز
@@ -254,8 +254,8 @@ Kali هو بتاع بايثون). الأداة بتجرب `httpx`/`httpxz`/`http
 | --- | --- | --- |
 | `db` (موضعي) | مسار `run.db` | — |
 | `-o OUT` / `--out OUT` | مسار ملف الإخراج | جنب الـ db |
-| `--mask-secrets` | اخفِ قيم الأسرار (الافتراضي؛ موجود للتوافق) | شغال |
-| `--include-secret-values` | اطبع قيم الأسرار كاملة — نسختك إنت بس؛ الملف بيتكتب بصلاحية 0600 | مطفي |
+| `--mask-secrets` | اخفِ قيم الأسرار (اختياري؛ الافتراضي القيم ظاهرة كاملة) | مطفي |
+| `--include-secret-values` | اطبع قيم الأسرار كاملة (الافتراضي؛ موجود للتوافق)؛ الملف 0600 | شغال |
 
 ### `zer0x summary` — عدّاد هوستات التشغيلة
 
@@ -272,8 +272,8 @@ Kali هو بتاع بايثون). الأداة بتجرب `httpx`/`httpxz`/`http
 | --- | --- | --- |
 | `file` (موضعي) | ملف الـ JS أو الـ bundle | — |
 | `--host HOST` | الهوست اللي يتسجل على كل نتيجة | فاضي |
-| `--mask` | اطبع القيم مخفية (الافتراضي) | شغال |
-| `--show-values` | اطبع قيم الأسرار كاملة — على شاشتك إنت بس | مطفي |
+| `--mask` | اطبع القيم مخفية (اختياري؛ الافتراضي ظاهرة كاملة) | مطفي |
+| `--show-values` | اطبع قيم الأسرار كاملة (الافتراضي) | شغال |
 
 ### `zer0x crawl-plan` — قرار الزحف لكل هوست
 
@@ -713,3 +713,40 @@ python -m zer0x summary zer0x-run/run.db
   الهوست المثبت حي، وتحليل JS واكتشاف API بيجمعوا من الصفحة
   الرئيسية والروابط وملفات الـ spec حتى لو الزحف فشل.
 - crt.sh وWayback CDX مسموحين كمصادر passive (مش بيلمسوا الهدف).
+
+
+## الجديد في v1.9 — إصلاح نقد التشغيلة الحية (67 endpoint / 60 secret)
+
+- **katana أخف**: `-jsl` (jsluice، موثّق إنه بياكل ذاكرة) اتشال،
+  `-jc` بس + `-mrs 1048576` + `-retry 0` + `-c 1 -p 1`، و`-kf` مطفي
+  في الخطة (الـpre-crawl بيجيب robots/sitemap بنفسه). لو katana
+  اتقتل/اتقطع/جاب أقل من 10: إعادة أخف (`-d 2 -c 1 -p 1` من غير
+  JS parsing، بذور chunked لحد 50 URL من الصفحات المزروعة والـ
+  sitemap)، وبعدها الزاحف المدمج الـstreaming بيكمّل — مفيش
+  "URL واحد" بيعدّي كزحف كامل في صمت. ذروة RSS بتتسجل في الـnotes.
+- **صفحات مزروعة بالاسم دايمًا** على الهوستات المثبتة حية:
+  `/admin`، `/admin/login`، `/login`، `/auth`، `/auth/login`،
+  `/settings`، `/settings/payment`، `/wallet`، `/account`، `/me`،
+  `/dashboard`، `/profile`، `/register`، `/signup`، `/api-docs`،
+  `/swagger`، `/.well-known/security.txt` + نسخ locale للمسارات
+  الأساسية حسب hreflang/روابط الموقع نفسه (`/ar/...`، `/en/...`).
+  الـbundles بتاعتها بتتجمع (حتى من 401/403) فتظهر endpoints
+  الـauth/wallet/admin اللي bundle الصفحة الرئيسية ميعرفهاش.
+- **عدّ صادق**: الصفحات العادية مش API endpoints؛ العنوان بيفرّق
+  API endpoints عن site pages وعن needs-manual-recheck
+  (`{param}{param}`). أسماء الـparameters حقيقية بس
+  (`encodeURIComponent(e)` بقت `param`)، وbackend hosts حقيقية بس
+  (مفيش `a`/`n` ولا react.dev/w3.org).
+- **الأسرار**: فلاتر minified (property chains، quoted fragments)
+  قبل العدّ، entropy أعلى للـunknown، والعنوان confirmed+likely
+  بس؛ الـunknown candidates في قسم لوحدهم **بقيمهم كاملة** عشان
+  تحكم بنفسك حقيقي ولا garbage. القيم ظاهرة كاملة افتراضيًا في
+  التقرير والـexport مع تحذير "متشاركش الملف" وصلاحية 0600؛
+  `--mask-secrets` اختياري لنسخة قابلة للمشاركة.
+- **dangerous_sink**: chunks الـReact/Next بتتجاهل إلا لو فيه
+  user-input جنب الـsink؛ medium بس مع user-input، غير كده info؛
+  نفس الـbundle على apex/www مبيتكررش.
+- **المصادقة من config بس** (`config.json` → `auth`): مفيش
+  `--cookie` في الـCLI عمدًا — قيم الـCLI بتظهر في process list
+  وshell history. القيم مبتتخزنش في run.db ولا التقرير (masked
+  بس)، والـmanifest بيخفيها من الأوامر المسجلة.

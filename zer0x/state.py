@@ -848,7 +848,7 @@ class ScanProfile(_Model):
     #: (RST) are definitive and are not rechecked.
     tcp_recheck_timeout_s: float = 5.0
     crawl_field_scope: str = "fqdn"  # katana -fs: exact host only, per-host plans
-    known_files: bool = True         # katana -kf all
+    known_files: bool = False        # katana -kf all: off (pre-crawl ingests robots/sitemap; -kf fed OOM)
     js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to
     wildcard_threshold: int = 5      # dnsx -wt
     exclude_cdn_ports: bool = True   # naabu -exclude-cdn

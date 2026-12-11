@@ -114,7 +114,7 @@ def plan_host(
             return CrawlPlan(
                 host.host, MODE_HTTP, phase, profile.headless_page_cap,
                 tuple(katana_args(depth=2, rate=1, field_scope=field_scope,
-                                  known_files=profile.known_files, js_crawl=profile.js_crawl,
+                                  known_files=False, js_crawl=profile.js_crawl,
                                   concurrency=1, extra_headers=extra_headers)),
                 "browser pass already cleared the interstitial",
             )
@@ -122,7 +122,7 @@ def plan_host(
             return CrawlPlan(
                 host.host, MODE_HTTP, phase, profile.headless_page_cap,
                 tuple(katana_args(depth=2, rate=1, field_scope=field_scope,
-                                  known_files=profile.known_files, js_crawl=profile.js_crawl,
+                                  known_files=False, js_crawl=profile.js_crawl,
                                   concurrency=1, extra_headers=extra_headers)),
                 "operator cookie in use",
             )
@@ -149,8 +149,13 @@ def plan_host(
         host.host, MODE_HTTP, phase, page_cap,
         tuple(katana_args(depth=3, rate=max(1, int(limits.rps_per_host)),
                           field_scope=field_scope,
+                          # Pre-crawl ingests robots/sitemap itself; katana
+                          # -kf re-crawling them fed the OOM. Concurrency 1:
+                          # parallel JS-heavy pages are RAM, not speed, on
+                          # a VM - coverage is unchanged, it just takes
+                          # the time the site needs (no time limit).
                           known_files=profile.known_files, js_crawl=profile.js_crawl,
-                          concurrency=2, extra_headers=extra_headers)),
+                          concurrency=1, extra_headers=extra_headers)),
         f"{phase.value} crawl of an answering host",
     )
 
