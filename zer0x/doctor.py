@@ -38,40 +38,28 @@ TOOLS: dict[str, tuple[str, bool]] = {
 VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+[\w.\-]*)")
 
 
-def tool_status(name: str, expected: str, optional: bool = False) -> dict:
+def tool_status(name: str, expected: str, optional: bool = False, override: str = "") -> dict:
     """Present, and the right binary. A same-named stranger is a hard failure.
 
-    ProjectDiscovery tools print a banner before the version line, so the whole
-    output is searched rather than its first line.
+    Alternative names are tried (httpxz, httpx-pd, ...) and every candidate
+    is verified by its -version output; a config override wins and is
+    verified the same way. See toolpaths.py.
     """
-    path = shutil.which(name)
-    if not path:
-        note = f"{name} not found on PATH"
+    from .toolpaths import resolve_tool
+
+    status = resolve_tool(name, override, which=shutil.which, runner=subprocess.run)
+    if status["missing"] and not override:
+        note = status["note"]
         note += " (optional: the run falls back)" if optional else ": install it before a real run"
-        return {"name": name, "path": "", "version": "", "ok": optional, "optional": optional,
-                "missing": True, "note": note}
-    try:
-        proc = subprocess.run([path, "-version"], capture_output=True, text=True, timeout=25)
-        blob = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    except Exception as exc:
-        return {"name": name, "path": path, "version": "", "ok": False, "optional": optional,
-                "missing": False, "note": f"{name} did not answer -version ({type(exc).__name__})"}
-    found = VERSION_RE.search(blob)
-    version = found.group(1) if found else ""
-    low = blob.lower()
-    # ProjectDiscovery tools name themselves and print a version; the version
-    # banner is the identity, so accept either the vendor word or the tool's own
-    # name next to a version string.
-    ok = expected.lower() in low or (name.lower() in low and bool(version))
-    return {
-        "name": name, "path": path, "version": version, "ok": ok, "optional": optional,
-        "missing": False,
-        "note": "" if ok else f"{path} is not {name} (its -version output never says {expected!r})",
-    }
+        status = {**status, "note": note}
+    return {**status, "ok": bool(status["ok"] or (optional and status["missing"])),
+            "optional": optional}
 
 
-def check_tools() -> list[dict]:
-    return [tool_status(name, expected, optional) for name, (expected, optional) in TOOLS.items()]
+def check_tools(overrides: dict | None = None) -> list[dict]:
+    overrides = overrides or {}
+    return [tool_status(name, expected, optional, str(overrides.get(name, "") or ""))
+            for name, (expected, optional) in TOOLS.items()]
 
 
 INSTALL_HINTS: dict[str, str] = {
@@ -313,7 +301,10 @@ def render(report: dict) -> list[str]:
             mark = "skip"
         else:
             mark = "ok  " if tool["ok"] else "FAIL"
-        lines.append(f"{mark}   : {tool['name']:<10} {tool['version'] or '—'}")
+        where = ""
+        if tool.get("path"):
+            where = f" ({tool.get('binary') or tool['name']} at {tool['path']})"
+        lines.append(f"{mark}   : {tool['name']:<10} {tool['version'] or '—'}{where}")
         if tool["note"]:
             lines.append(f"         {tool['note']}")
     config = report["config"]
@@ -367,10 +358,18 @@ def run_doctor(*, api_config: str | Path = "config.yaml", config: str | Path = "
                   "note": "no second probe call was made: the model answers, and Google "
                           "publishes no per-model free-tier RPM/RPD — the allowance is "
                           "only visible in AI Studio"}
+    overrides: dict = {}
+    try:
+        from .config import ToolConfig
+
+        if Path(config).is_file():
+            overrides = ToolConfig.load(config).tools
+    except Exception:
+        overrides = {}
     report = {
         "api": api,
         "limits": limits,
-        "tools": check_tools(),
+        "tools": check_tools(overrides),
         "config": check_config(config),
         "call_log": check_call_log(),
         "probe_calls": probe_calls,

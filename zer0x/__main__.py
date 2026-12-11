@@ -103,6 +103,10 @@ def _main(argv: list[str] | None = None) -> int:
                      help="how many hosts to expect, for the pre-run call estimate (default 50)")
     run.add_argument("--estimate-only", action="store_true",
                      help="print the expected model calls and stop before touching the target")
+    run.add_argument("--verbose", action="store_true",
+                     help="full estimate table and extra detail (default: one-line summary)")
+    run.add_argument("--no-color", action="store_true",
+                     help="disable ANSI colours (also honoured: NO_COLOR env, non-TTY output)")
 
     inventory = sub.add_parser("inventory", help="show the file/endpoint/parameter inventory of a run")
     inventory.add_argument("db", help="path to run.db")
@@ -160,7 +164,10 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "self-test":
         from .selftest import run_self_test
 
-        result = run_self_test(args.out, ai_single_shot=args.ai_single_shot)
+        from .console import Console
+
+        result = run_self_test(args.out, ai_single_shot=args.ai_single_shot,
+                               console=None if args.quiet else Console())
         if not args.quiet:
             for note in result.notes:
                 print(note)
@@ -197,13 +204,20 @@ def _main(argv: list[str] | None = None) -> int:
                          "or -s <domain> to include its subdomains")
         if len(given) > 1:
             parser.error(f"give exactly one target: {', '.join(given)} were given")
-        print("Scan only targets you are authorised to test.")
+        from . import __version__
+        from .console import Console
+
+        console = Console(verbose=args.verbose,
+                          color=False if args.no_color else None)
+        apex_early = args.domain_only or args.with_subdomains or args.apex
+        mode = "-s domain + subdomains" if args.with_subdomains else "-d domain only"
+        console.banner(target=apex_early, mode=mode, version=__version__)
         ai = None
         if not args.no_ai:
             try:
                 ai = GeminiClient(load_api_config(args.config))
             except ApiKeyError as exc:
-                print(f"no model: {exc}", file=sys.stderr)
+                console.warn(f"no model: {exc}")
                 ai = OfflineAiClient()
         else:
             ai = OfflineAiClient()
@@ -215,7 +229,7 @@ def _main(argv: list[str] | None = None) -> int:
             scope_text=f"{apex} (operator-confirmed scope)",
             issued_on=date.today(),
         )
-        from .estimate import estimate_calls, render as render_estimate
+        from .estimate import estimate_calls, render as render_estimate, render_short
 
         # config.json (wordlists + Kiterunner) was never loaded by `run`
         # before: Kiterunner settings could never reach a run. Load it when
@@ -229,12 +243,11 @@ def _main(argv: list[str] | None = None) -> int:
             try:
                 tool_config = ToolConfig.load(scan_config_path)
             except Exception as exc:
-                print(f"zer0x: cannot read {scan_config_path}: {exc}", file=sys.stderr)
+                console.error(f"cannot read {scan_config_path}: {exc}")
                 return 1
             if tool_config.kiterunner.enabled:
                 budgets.max_kiterunner_requests = tool_config.kiterunner.max_requests
-                print(f"kiterunner: enabled, cap {budgets.max_kiterunner_requests} requests, "
-                      f"wordlist {tool_config.wordlists.path_for('kiterunner') or '(not set)'}")
+                console.info(f"kiterunner enabled, cap {budgets.max_kiterunner_requests} requests")
 
         profile = ScanProfile(frugal=args.frugal, ai_single_shot=args.ai_single_shot,
                               explain_enabled=args.explain)
@@ -257,39 +270,37 @@ def _main(argv: list[str] | None = None) -> int:
         # With --no-ai there is no model to cost: the estimate would be a lie,
         # so the run says it is offline instead.
         if args.no_ai:
-            print("AI: off (--no-ai / --offline) — the whole pipeline runs deterministically, "
-                  "0 model calls; decisions the offline client cannot answer are recorded "
-                  "as pending, ask them later with `zer0x reask <out>/run.db`.")
+            console.info("AI: off — deterministic run, 0 model calls; pending "
+                         "decisions: zer0x reask <out>/run.db")
         else:
             estimate = estimate_calls(max(1, args.expect_hosts), js_assets=args.expect_hosts,
                                       frugal=args.frugal, explain=args.explain)
-            for line in render_estimate(estimate):
-                print(line)
+            if args.verbose or args.estimate_only:
+                for line in render_estimate(estimate):
+                    print(line)
+            else:
+                console.line(render_short(estimate))
         if args.ai_single_shot:
-            print("AI: single-shot — every decision above is deferred to one "
-                  "end-of-run conversation (chunked only if the merged prompt "
-                  "would not fit in one call); no model calls during the stages.")
+            console.info("AI: single-shot — decisions deferred to one end-of-run call")
         if args.estimate_only:
             return 0
-        checkpoint = AutoCheckpoint() if args.yes else ManualCheckpoint()
-        state, ctx = run_pipeline(config, ai=ai, checkpoint=checkpoint)
-        print(f"run {state.run_id} finished in {config.workdir}")
+        checkpoint = AutoCheckpoint() if args.yes else ManualCheckpoint(console=console)
+        state, ctx = run_pipeline(config, ai=ai, checkpoint=checkpoint, console=console)
+        skipped = [r.stage.value for r in state.stage_runs
+                   if getattr(r.status, "value", r.status) == "skipped"]
+        console.ok(f"run {state.run_id} finished in {config.workdir}"
+                   + (f" (skipped: {', '.join(dict.fromkeys(skipped))})" if skipped else ""))
         #: The limit message is the whole point of the resume workflow: no
         #: traceback, no silence — the run finished, these decisions are
         #: pending, and here is the exact command that finishes them.
         limit_pending = [row for row in state.skipped_decisions
                          if row.reason.startswith("ai_limit_exhausted")]
         if limit_pending:
-            print(
-                f"AI limit exhausted (429/quota): the run finished deterministically; "
-                f"{len(limit_pending)} decision(s) still pending AI. "
-                f"When the quota is back, run: zer0x reask {config.workdir}/run.db"
-            )
+            console.warn(f"AI limit exhausted: {len(limit_pending)} decision(s) pending — "
+                         f"zer0x reask {config.workdir}/run.db")
         elif args.no_ai and state.skipped_decisions:
-            print(
-                f"AI was off: {len(state.skipped_decisions)} decision(s) are pending AI "
-                f"(see the report). To ask them later: zer0x reask {config.workdir}/run.db"
-            )
+            console.warn(f"{len(state.skipped_decisions)} decision(s) pending AI — "
+                         f"zer0x reask {config.workdir}/run.db")
         return 0
 
     if args.command in ("reask", "resume"):

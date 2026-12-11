@@ -49,7 +49,7 @@ def httpx_args(profile: ScanProfile, *, rate: float | None = None) -> list[str]:
         "-status-code", "-title", "-tech-detect", "-web-server",
         "-cdn", "-hash", "sha256", "-favicon", "-cname",
         "-threads", "50",
-        "-timeout", str(max(1, int(profile.http_timeout_s))),
+        "-timeout", str(max(1, int(profile.probe_timeout_s))),
     ]
     if rate:
         args += ["-rl", str(int(rate))]

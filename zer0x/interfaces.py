@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -259,42 +260,48 @@ class HostRateLimiter:
         self._hosts: dict[str, _Throttle] = {}
         self._groups: dict[str, float] = {}
         self._global_next = 0.0
+        #: Probes run in a thread pool now; slot reservation must be atomic
+        #: or two threads take the same slot. The sleep itself happens
+        #: outside the lock, so waiting hosts do not block the others.
+        self._lock = threading.Lock()
 
     def _throttle(self, host: str) -> _Throttle:
         return self._hosts.setdefault(host, _Throttle(interval=self.base_interval))
 
     def acquire(self, host: str, *, group: str | None = None) -> float:
-        """Block until this host may be hit. Returns seconds waited."""
-        t = self._throttle(host)
-        if t.hard_blocked:
-            raise HostBlocked(host, t.reason)
-        waited = 0.0
-        while True:
+        """Block until this host may be hit. Returns seconds waited.
+
+        The slot is reserved under the lock (next_at moves before the
+        sleep), so parallel probes queue behind each other instead of
+        all waking at the same instant.
+        """
+        with self._lock:
+            t = self._throttle(host)
+            if t.hard_blocked:
+                raise HostBlocked(host, t.reason)
             now = self._clock()
-            ready_at = t.next_at
+            ready_at = max(now, t.next_at)
             if group and group in self._groups:
                 ready_at = max(ready_at, self._groups[group])
             if self.global_interval:
                 ready_at = max(ready_at, self._global_next)
-            if ready_at <= now:
-                break
-            delay = ready_at - now
-            self._sleep(delay)
-            waited += delay
-        now = self._clock()
-        t.next_at = now + t.interval
-        if self.global_interval:
-            self._global_next = now + self.global_interval
+            t.next_at = ready_at + t.interval
+            if self.global_interval:
+                self._global_next = ready_at + self.global_interval
+            waited = ready_at - now
+        if waited > 0:
+            self._sleep(waited)
         return waited
 
     def allow_tool_call(self, host: str, tool: str) -> bool:
         """Max N attempts per (host, tool), so a broken tool cannot loop forever."""
-        t = self._throttle(host)
-        used = t.tool_calls.get(tool, 0)
-        if used >= self.max_retries_per_tool:
-            return False
-        t.tool_calls[tool] = used + 1
-        return True
+        with self._lock:
+            t = self._throttle(host)
+            used = t.tool_calls.get(tool, 0)
+            if used >= self.max_retries_per_tool:
+                return False
+            t.tool_calls[tool] = used + 1
+            return True
 
     def note_response(
         self,
@@ -307,6 +314,13 @@ class HostRateLimiter:
     ) -> ResponseVerdict:
         """A fixed rule, not a model decision: 429/503 back off, 403 only counts
         as a block when the response is a challenge or it keeps happening."""
+        with self._lock:
+            return self._note_response_locked(host, status_code,
+                                              retry_after=retry_after,
+                                              challenge=challenge, group=group)
+
+    def _note_response_locked(self, host, status_code, *, retry_after=None,
+                              challenge=False, group=None) -> ResponseVerdict:
         t = self._throttle(host)
         now = self._clock()
 
@@ -340,7 +354,8 @@ class HostRateLimiter:
             self._groups[group] = max(self._groups.get(group, 0.0), until)
 
     def is_blocked(self, host: str) -> bool:
-        return self._hosts.get(host, _Throttle(self.base_interval)).hard_blocked
+        with self._lock:
+            return self._hosts.get(host, _Throttle(self.base_interval)).hard_blocked
 
 
 # --------------------------------------------------------------------------- #
@@ -387,6 +402,19 @@ class ConcurrencyGate:
             self._sem.release()
 
 
+def _locked(fn):
+    """Budget counters are charged from probe threads now: make each
+    charge atomic so two threads cannot both pass the same cap check."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Budget:
     def __init__(self, limits: Budgets, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.limits = limits
@@ -399,17 +427,20 @@ class Budget:
         self.ai_tokens = 0
         self._api_probes = 0
         self._kiterunner = 0
+        self._lock = threading.Lock()
 
     def check(self) -> None:
         if self._clock() - self._started > self.limits.max_wall_clock_s:
             raise BudgetExhausted("wall clock limit reached")
 
+    @_locked
     def take_host(self) -> None:
         self.check()
         if self.hosts >= self.limits.max_hosts_crawl:
             raise BudgetExhausted(f"host limit {self.limits.max_hosts_crawl} reached")
         self.hosts += 1
 
+    @_locked
     def take_page(self, host: str, phase: CrawlPhase = CrawlPhase.SHALLOW) -> None:
         self.check()
         cap = (
@@ -426,17 +457,20 @@ class Budget:
     def pages_used(self, host: str) -> int:
         return sum(n for (h, _), n in self.pages.items() if h == host)
 
+    @_locked
     def take_wayback(self, host: str) -> None:
         used = self.wayback.get(host, 0)
         if used >= self.limits.max_wayback_urls_per_host:
             raise BudgetExhausted(f"{host}: wayback limit reached")
         self.wayback[host] = used + 1
 
+    @_locked
     def take_api_probe(self) -> None:
         if self._api_probes >= self.limits.max_api_probes:
             raise BudgetExhausted(f"api probes exhausted at {self.limits.max_api_probes}")
         self._api_probes += 1
 
+    @_locked
     def take_kiterunner(self, requests: int = 1) -> None:
         """Charge `requests` estimated Kiterunner requests against the cap.
 
@@ -462,6 +496,7 @@ class Budget:
     def kiterunner_remaining(self) -> int:
         return max(0, self.limits.max_kiterunner_requests - self._kiterunner)
 
+    @_locked
     def take_ai(self, tokens: int = 0) -> None:
         if self.ai_calls >= self.limits.max_ai_calls:
             raise BudgetExhausted(f"ai call cap {self.limits.max_ai_calls} reached")
@@ -487,15 +522,21 @@ class AwaitingReview(RuntimeError):
 
 @runtime_checkable
 class Checkpoint(Protocol):
-    def confirm(self, stage: PipelineStage, artifact: Artifact, question: str) -> None: ...
+    def confirm(self, stage: PipelineStage, artifact: Artifact, question: str) -> str:
+        """Return "run" or "skip"; raise AwaitingReview to stop the run."""
+        ...
 
 
 class ManualCheckpoint:
-    """Prints what the stage produced and waits for a typed yes.
+    """Asks before a target-touching stage runs: run it, skip it, or stop.
 
-    A stage that touches a live target does not advance on its own. Non-
-    interactive runs (cron, CI) must supply a pre-answered map, which is the
-    operator's recorded decision rather than a default.
+    Three choices, because two were not enough: `y` runs this stage,
+    `s` skips THIS stage only and the remaining stages still run (skip
+    a slow portscan, keep the crawl), `n` stops the whole run. The
+    prompt is asked *before* the stage touches the target — asking
+    afterwards could not skip anything. Non-interactive runs (cron, CI)
+    must supply a pre-answered map, which is the operator's recorded
+    decision rather than a default.
     """
 
     def __init__(
@@ -504,23 +545,43 @@ class ManualCheckpoint:
         *,
         ask: Callable[[str], str] | None = None,
         stream=None,
+        console=None,
     ) -> None:
         self.answers = answers or {}
         self._ask = ask or input
+        self._ask_injected = ask is not None
         self._stream = stream or sys.stderr
+        self._console = console
 
-    def confirm(self, stage: PipelineStage, artifact: Artifact, question: str) -> None:
+    def confirm(self, stage: PipelineStage, artifact: Artifact, question: str) -> str:
         if stage in self.answers:
-            if not self.answers[stage]:
+            answer = self.answers[stage]
+            if answer == "skip":
+                return "skip"
+            if not answer:
                 raise AwaitingReview(stage, artifact, "operator declined")
-            return
-        if not sys.stdin.isatty():
+            return "run"
+        if not self._ask_injected and not sys.stdin.isatty():
             raise AwaitingReview(stage, artifact, f"{question} (no interactive operator)")
-        print(f"\n[{stage.value}] {artifact.kind.value}: {artifact.count} items", file=self._stream)
-        print(question, file=self._stream)
-        reply = self._ask("continue? [y/N] ").strip().lower()
-        if reply not in {"y", "yes"}:
-            raise AwaitingReview(stage, artifact, "operator declined")
+        # One clear line: which stage, how many items, three choices.
+        count = artifact.count if artifact is not None else 0
+        if self._console is not None:
+            label = self._console.paint(f"[{stage.value}]", "\033[33m", "\033[1m")
+        else:
+            label = f"[{stage.value}]"
+        prompt = (
+            f"{label} {count} items ready — run this stage? "
+            "[y]es / [s]kip stage / [n]o stop: "
+        )
+        while True:
+            reply = self._ask(prompt).strip().lower()
+            if reply in {"y", "yes"}:
+                return "run"
+            if reply in {"s", "skip"}:
+                return "skip"
+            if reply in {"n", "no", ""}:
+                raise AwaitingReview(stage, artifact, "operator declined")
+            prompt = "please answer y (run), s (skip this stage) or n (stop): "
 
 
 # --------------------------------------------------------------------------- #
@@ -600,12 +661,18 @@ class Environment(BaseModel):
         return args
 
 
-def probe_environment() -> Environment:
+def probe_environment(overrides: dict | None = None) -> Environment:
+    # Identity-verified discovery, alternative names included: plain
+    # `httpx` on PATH can be the Python stub, and the real ProjectDiscovery
+    # binary may be called httpxz. Presence of a name proves nothing.
+    from .toolpaths import resolve_tool
+
+    overrides = overrides or {}
     env = Environment(
-        nmap=shutil.which("nmap") is not None,
-        subfinder=shutil.which("subfinder") is not None,
-        katana=shutil.which("katana") is not None,
-        httpx=shutil.which("httpx") is not None,
+        nmap=resolve_tool("nmap", str(overrides.get("nmap", "") or ""))["ok"],
+        subfinder=resolve_tool("subfinder", str(overrides.get("subfinder", "") or ""))["ok"],
+        katana=resolve_tool("katana", str(overrides.get("katana", "") or ""))["ok"],
+        httpx=resolve_tool("httpx", str(overrides.get("httpx", "") or ""))["ok"],
     )
     if hasattr(os, "geteuid"):
         env.is_root = os.geteuid() == 0
@@ -658,6 +725,13 @@ class StageContext:
     #: when the run loaded one. None in unit tests and in runs without a
     #: config file: Kiterunner then stays off, exactly as its default says.
     tool_config: object | None = None
+    #: Terminal console (`zer0x/console.py`): banner, colours, live stage
+    #: progress. None in unit tests that build a context by hand — stages
+    #: then print nothing, exactly as before.
+    console: object | None = None
+    #: logical tool -> verified binary path ("" = missing/unverified, fall
+    #: back). Empty in hand-built unit contexts: logical names are used.
+    tool_binaries: dict = field(default_factory=dict)
 
     def kiterunner_wordlist(self) -> str:
         """The configured Kiterunner wordlist path, or "" when there is none."""
@@ -731,11 +805,17 @@ class PipelineRunner:
         if not state.authorization.covers(utcnow().date()):
             raise PermissionError("authorization expired: refusing to run")
         artifacts: list[Artifact] = []
+        console = getattr(self.ctx, "console", None)
+        total = len([s for s in PipelineStage])
         for stage in self.stages:
-            if self.store.last_stage_status(stage.name) is StageStatus.DONE:
-                # A finished target-touching stage still needs its checkpoint on
-                # resume, but it must not scan the target a second time.
-                if stage.touches_target and self.store.checkpoint_status(stage.name) != "granted":
+            last_status = self.store.last_stage_status(stage.name)
+            if last_status in (StageStatus.DONE, StageStatus.SKIPPED):
+                # Resume: a finished or operator-skipped stage is not
+                # re-run and not re-asked. The one legacy case is a stage
+                # that finished under the old after-stage checkpoint and
+                # was declined there: ask once more before continuing.
+                if (last_status is StageStatus.DONE and stage.touches_target
+                        and self.store.checkpoint_status(stage.name) == "declined"):
                     previous = self.store.last_stage_run(stage.name)
                     self._ask(
                         stage,
@@ -746,23 +826,66 @@ class PipelineRunner:
                             digest=previous.artifact_digest if previous else "",
                         ),
                     )
+                if console is not None:
+                    word = "skipped by operator" if last_status is StageStatus.SKIPPED else "done"
+                    console.line(f"[{stage.name.value}] {word} (resumed, not re-run)")
                 continue
             self.ctx.budget.check()
+            if stage.touches_target:
+                # The checkpoint is BEFORE the stage touches the target:
+                # y runs it, s skips only this stage (the rest still
+                # run), n stops the whole run. Asking afterwards, as
+                # before, could not skip anything.
+                ready = Artifact(
+                    kind=stage.outputs, stage=stage.name,
+                    count=len(state.hosts),
+                )
+                if self._ask(stage, ready) == "skip":
+                    run = StageRun(
+                        stage=stage.name, status=StageStatus.SKIPPED,
+                        started_at=utcnow(), finished_at=utcnow(), count=0,
+                        notes=["skipped by operator at checkpoint"],
+                    )
+                    self.store.record_stage(run)
+                    self.ctx.state.stage_runs.append(run)
+                    artifacts.append(Artifact(
+                        kind=stage.outputs, stage=stage.name, count=0,
+                        notes=["skipped by operator at checkpoint"],
+                    ))
+                    if console is not None:
+                        console.warn(f"[{stage.name.value}] skipped by operator")
+                    continue
             run = StageRun(stage=stage.name, status=StageStatus.RUNNING, started_at=utcnow())
             self.store.record_stage(run)
+            index = list(PipelineStage).index(stage.name) + 1
+            if console is not None:
+                console.stage_start(stage.name.value, index=index, total=total)
+            started = time.monotonic()
             try:
-                artifact = stage.run(self.ctx)
+                if console is not None:
+                    with console.heartbeat(stage.name.value):
+                        artifact = stage.run(self.ctx)
+                else:
+                    artifact = stage.run(self.ctx)
             except BudgetExhausted as exc:
                 run.status = StageStatus.BUDGET_EXHAUSTED
                 run.error = str(exc)
                 run.finished_at = utcnow()
                 self.store.record_stage(run)
+                if console is not None:
+                    console.stage_failed(stage.name.value,
+                                         seconds=time.monotonic() - started,
+                                         error=str(exc))
                 raise
             except Exception as exc:  # a stage failure stops the run, it does not skip
                 run.status = StageStatus.FAILED
                 run.error = f"{type(exc).__name__}: {exc}"
                 run.finished_at = utcnow()
                 self.store.record_stage(run)
+                if console is not None:
+                    console.stage_failed(stage.name.value,
+                                         seconds=time.monotonic() - started,
+                                         error=run.error)
                 raise
             if artifact.stage is not stage.name or artifact.kind is not stage.outputs:
                 run.status = StageStatus.FAILED
@@ -778,18 +901,26 @@ class PipelineRunner:
             self.store.record_stage(run)
             self.ctx.state.stage_runs.append(run)
             artifacts.append(artifact)
-
-            if stage.touches_target:
-                self._ask(stage, artifact)
+            if console is not None:
+                console.stage_done(stage.name.value, count=artifact.count,
+                                   seconds=time.monotonic() - started)
         # A finished run always leaves a clean JSON behind, next to the report.
         export_run_json(state, self.ctx.workdir / f"run-{state.run_id}.json")
         return artifacts
 
-    def _ask(self, stage: Stage, artifact: Artifact) -> None:
-        question = f"{artifact.count} items ready. Continue to the next stage?"
+    def _ask(self, stage: Stage, artifact: Artifact) -> str:
+        """Ask the checkpoint; return "run" or "skip", raise to stop."""
+        question = (
+            f"{artifact.count} items ready. Run the {stage.name.value} stage, "
+            "skip only this stage, or stop the run?"
+        )
         try:
-            self.checkpoint.confirm(stage.name, artifact, question)
+            decision = self.checkpoint.confirm(stage.name, artifact, question)
         except AwaitingReview:
             self.store.decline_checkpoint(stage.name, note=question)
             raise
+        if decision == "skip":
+            self.store.skip_checkpoint(stage.name, note=f"{artifact.count} items")
+            return "skip"
         self.store.grant_checkpoint(stage.name, note=f"{artifact.count} items")
+        return "run"

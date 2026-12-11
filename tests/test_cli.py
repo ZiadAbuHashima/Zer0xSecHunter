@@ -74,7 +74,7 @@ def test_config_init_writes_both_templates(tmp_path):
     result = run_cli("config-init", "-o", str(tmp_path / "config.json"), "--api-out", str(tmp_path / "config.yaml"))
     assert result.returncode == 0, result.stderr
     tool_config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
-    assert set(tool_config) == {"wordlists", "kiterunner", "auth", "_hints"}
+    assert set(tool_config) == {"wordlists", "kiterunner", "auth", "tools", "_hints"}
     assert tool_config["kiterunner"]["enabled"] is False
     assert tool_config["auth"] == {
         "authorization": "",

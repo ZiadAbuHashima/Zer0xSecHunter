@@ -118,7 +118,7 @@ def test_the_stages_are_in_the_declared_order():
 
 def test_the_checkpoint_answers_without_removing_the_record():
     checkpoint = AutoCheckpoint()
-    assert checkpoint.confirm(PipelineStage.CRAWL, None, "continue?") is None
+    assert checkpoint.confirm(PipelineStage.CRAWL, None, "continue?") == "run"
 
 
 def test_a_second_run_into_the_same_directory_really_runs(tmp_path):

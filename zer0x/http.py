@@ -13,6 +13,7 @@ protocol so tests never touch the network.
 
 from __future__ import annotations
 
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -88,13 +89,15 @@ class UrllibTransport:
         self.extra_headers = dict(extra_headers or {})
         self.used_user_agents: list[str] = []
         self._next = 0
+        self._lock = threading.Lock()
 
     def _user_agent(self) -> str:
         if not self.user_agents:
             return self.default_user_agent
-        agent = self.user_agents[self._next % len(self.user_agents)]
-        self._next += 1
-        return agent
+        with self._lock:
+            agent = self.user_agents[self._next % len(self.user_agents)]
+            self._next += 1
+            return agent
 
     def get(self, url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S, max_bytes: int = DEFAULT_MAX_BYTES) -> Response:
         agent = self._user_agent()
@@ -154,6 +157,7 @@ class GovernedClient:
         self.max_bytes = max_bytes
         self.timeout_s = timeout_s
         self.records: list[RequestRecord] = []
+        self._records_lock = threading.Lock()
         self.concurrency = concurrency
         self.respect_retry_after = respect_retry_after
         self.retry_after_cap_s = retry_after_cap_s
@@ -181,17 +185,22 @@ class GovernedClient:
     def raw(self, url: str, *, purpose: str = "raw", max_bytes: int | None = None) -> Response:
         return self._get(url, purpose=purpose, max_bytes=max_bytes)
 
-    def probe(self, url: str, *, max_bytes: int | None = None) -> tuple[int, dict[str, str], str, str]:
+    def probe(self, url: str, *, max_bytes: int | None = None,
+              timeout_s: float | None = None) -> tuple[int, dict[str, str], str, str]:
         """A liveness check. Gate, limiter and record apply; no crawl budget.
 
         A probe is not a crawled page: charging it against the page cap would let
         a host with a slow HTTP server eat the crawl budget it needs later.
+        `timeout_s` overrides the page timeout: a filtered host must fail
+        in seconds (ScanProfile.probe_timeout_s), not sit out 15s twice.
         """
-        return self._get(url, purpose="probe", max_bytes=max_bytes).as_tuple()
+        return self._get(url, purpose="probe", max_bytes=max_bytes,
+                         timeout_s=timeout_s).as_tuple()
 
-    def get(self, url: str, *, max_bytes: int | None = None) -> tuple[int, dict[str, str], str, str]:
+    def get(self, url: str, *, max_bytes: int | None = None,
+            timeout_s: float | None = None) -> tuple[int, dict[str, str], str, str]:
         """`UrlFetcher` shape. Same as probe: a plain GET is a probe here."""
-        return self.probe(url, max_bytes=max_bytes)
+        return self.probe(url, max_bytes=max_bytes, timeout_s=timeout_s)
 
     # -- internals ------------------------------------------------------ #
 
@@ -202,7 +211,8 @@ class GovernedClient:
         if self.budget is not None:
             charge()
 
-    def _get(self, url: str, *, purpose: str, max_bytes: int | None = None) -> Response:
+    def _get(self, url: str, *, purpose: str, max_bytes: int | None = None,
+             timeout_s: float | None = None) -> Response:
         decision = self.gate.check(url)
         if not decision.allowed:
             raise ScopeRefusal(url, decision.reason)
@@ -216,22 +226,25 @@ class GovernedClient:
                     raise ScopeRefusal(url, "host_blocked")
                 self.limiter.acquire(host)
             try:
+                effective_timeout = timeout_s if timeout_s is not None else self.timeout_s
                 if self.concurrency is not None:
                     with self.concurrency.slot():
                         response = self.transport.get(
-                            url, timeout_s=self.timeout_s, max_bytes=max_bytes or self.max_bytes
+                            url, timeout_s=effective_timeout, max_bytes=max_bytes or self.max_bytes
                         )
                 else:
                     response = self.transport.get(
-                        url, timeout_s=self.timeout_s, max_bytes=max_bytes or self.max_bytes
+                        url, timeout_s=effective_timeout, max_bytes=max_bytes or self.max_bytes
                     )
             except Exception as exc:
-                self.records.append(RequestRecord(url=url, host=host, purpose=purpose,
-                                                  error=f"{type(exc).__name__}: {exc}"))
+                with self._records_lock:
+                    self.records.append(RequestRecord(url=url, host=host, purpose=purpose,
+                                                      error=f"{type(exc).__name__}: {exc}"))
                 raise
-            self.records.append(
-                RequestRecord(url=url, host=host, purpose=purpose, status=response.status, bytes=response.bytes)
-            )
+            with self._records_lock:
+                self.records.append(
+                    RequestRecord(url=url, host=host, purpose=purpose, status=response.status, bytes=response.bytes)
+                )
             if (
                 self.respect_retry_after
                 and attempt < self.retry_after_retries

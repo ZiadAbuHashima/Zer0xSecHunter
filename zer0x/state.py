@@ -817,7 +817,12 @@ class ScanProfile(_Model):
     max_retries_per_tool: int = 2
     block_after_consecutive: int = 3
     http_timeout_s: float = 15.0
-    tcp_timeout_s: float = 5.0
+    #: Liveness probes get their own, short timeout: a filtered host must
+    #: fail in seconds, not sit out a page-fetch timeout twice (https
+    #: then http) per host. 9 dead hosts at 15s x 2 sequential was the
+    #: ~3-minute liveness the operator reported on Kali.
+    probe_timeout_s: float = 5.0
+    tcp_timeout_s: float = 2.0
     crawl_field_scope: str = "rdn"   # katana -fs: stay inside the root domain
     known_files: bool = True         # katana -kf all
     js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to
@@ -1394,6 +1399,13 @@ class StateStore:
             (stage.value, "declined", utcnow().isoformat(), note),
         )
         self.append_event("checkpoint_declined", reason=f"{stage.value}: {note}".strip())
+
+    def skip_checkpoint(self, stage: PipelineStage, *, note: str = "") -> None:
+        self._db.execute(
+            "INSERT INTO checkpoints(stage, status, ts, note) VALUES (?,?,?,?)",
+            (stage.value, "skipped", utcnow().isoformat(), note),
+        )
+        self.append_event("checkpoint_skipped", reason=f"{stage.value}: {note}".strip())
 
     def checkpoint_status(self, stage: PipelineStage) -> str | None:
         row = self._db.execute(

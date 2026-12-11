@@ -888,8 +888,8 @@ class AutoCheckpoint:
     runner still records the grant for every target-touching stage.
     """
 
-    def confirm(self, stage, artifact, question) -> None:
-        return None
+    def confirm(self, stage, artifact, question) -> str:
+        return "run"
 
 
 @dataclass
@@ -925,6 +925,7 @@ def build_context(
     ai_cache: bool = True,
     single_shot: bool = False,
     tool_config=None,
+    console=None,
 ) -> StageContext:
     from .aicache import AiCache
     from .executor import Executor
@@ -960,6 +961,12 @@ def build_context(
             respect_retry_after=state.profile.respect_retry_after,
             retry_after_cap_s=state.profile.retry_after_cap_s,
         )
+    # Verified binary discovery (alternative names + config overrides):
+    # stages invoke these paths, or fall back when "" — never a
+    # wrong-identity binary like the Python httpx stub.
+    from .toolpaths import binary_map
+
+    overrides = dict(getattr(tool_config, "tools", {}) or {})
     ctx = StageContext(
         state=state,
         store=store,
@@ -967,13 +974,15 @@ def build_context(
         limiter=limiter,
         budget=budget,
         tools=runner,
-        env=probe_environment(),
+        env=probe_environment(overrides),
         workdir=Path(workdir),
         fetcher=fetcher,
         ai=ai,
         ai_cache=AiCache(Path(workdir) / "ai-cache.json") if ai_cache else None,
         single_shot=single_shot,
         tool_config=tool_config,
+        console=console,
+        tool_binaries=binary_map(overrides),
     )
     ctx.executor = Executor(
         tools=runner, limiter=limiter, budget=budget, ai=ai,
@@ -1007,6 +1016,7 @@ def run_pipeline(
     tools=None,
     checkpoint=None,
     resume: bool = False,
+    console=None,
 ) -> tuple[RunState, StageContext]:
     """Run all eleven stages against the target in `config`. Returns the final state."""
     workdir = Path(config.workdir)
@@ -1021,7 +1031,7 @@ def run_pipeline(
     ctx = build_context(state=state, store=store, workdir=workdir, fetcher=fetcher, ai=ai,
                         tools=tools, ai_cache=config.ai_cache,
                         single_shot=config.ai_single_shot or state.profile.ai_single_shot,
-                        tool_config=config.tool_config)
+                        tool_config=config.tool_config, console=console)
     if getattr(ai, "config", None) is not None:
         state.ai_model = ai.config.model
         state.ai_synthesis_model = getattr(ai, "synthesis_model", "") or ""
@@ -1088,7 +1098,7 @@ def run_pipeline(
             store=store,
             ctx=ctx,
             stages=stages[:-1],
-            checkpoint=checkpoint or ManualCheckpoint(answers={}),
+            checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
         )
         runner.run()
         from .singleshot import run_single_shot
@@ -1099,7 +1109,7 @@ def run_pipeline(
             store=store,
             ctx=ctx,
             stages=[stages[-1]],
-            checkpoint=checkpoint or ManualCheckpoint(answers={}),
+            checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
         )
         runner.run()
     else:
@@ -1107,7 +1117,7 @@ def run_pipeline(
             store=store,
             ctx=ctx,
             stages=stages,
-            checkpoint=checkpoint or ManualCheckpoint(answers={}),
+            checkpoint=checkpoint or ManualCheckpoint(answers={}, console=console),
         )
         runner.run()
     _record_ai_usage(state, ctx, ai)

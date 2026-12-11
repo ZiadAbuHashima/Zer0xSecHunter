@@ -114,3 +114,11 @@ def render(estimate: dict) -> list[str]:
         "The measured number after a run is in the report."
     )
     return lines
+
+
+def render_short(estimate: dict) -> str:
+    """One line for a normal run; the full table is --verbose/--estimate-only."""
+    low = estimate.get("merged_low", estimate["low"])
+    high = estimate.get("merged_high", estimate["high"])
+    return (f"[ai] ~{low}-{high} model calls expected "
+            f"(hard cap {estimate['hard_cap']}) — --verbose for the table")

@@ -121,18 +121,23 @@ def check_all(state, *, resolve=None) -> list[TakeoverSuspect]:
     is the operator's own record. Hosts already recorded as suspects are
     not duplicated. In fixture mode there are no CNAMEs, so nothing is found.
     """
-    found: list[TakeoverSuspect] = []
     seen = {s.host for s in state.takeover_suspects}
-    for host in sorted(state.hosts.values(), key=lambda h: h.host):
-        if host.host == state.scope.apex_host or host.host in seen:
-            continue
-        if not host.cnames:
-            continue
-        suspect = deterministic_check(host.host, list(host.cnames), resolve=resolve)
-        if suspect is not None:
-            found.append(suspect)
-            seen.add(suspect.host)
-    return found
+    candidates = [
+        host for host in sorted(state.hosts.values(), key=lambda h: h.host)
+        if host.host != state.scope.apex_host and host.host not in seen and host.cnames
+    ]
+    if not candidates:
+        return []
+    # Each check is an independent DNS question about a CNAME target:
+    # ask them in parallel (bounded), keep the sorted order in the result.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(20, len(candidates))) as pool:
+        suspects = pool.map(
+            lambda host: deterministic_check(host.host, list(host.cnames), resolve=resolve),
+            candidates,
+        )
+        return [suspect for suspect in suspects if suspect is not None]
 
 
 # --------------------------------------------------------------------------- #
@@ -220,8 +225,15 @@ def run_subzy_check(ctx, hosts: list[str]) -> list[TakeoverSuspect]:
     targets_file = Path(ctx.workdir) / "subzy-targets.txt"
     targets_file.parent.mkdir(parents=True, exist_ok=True)
     targets_file.write_text("\n".join(targets) + "\n", encoding="utf-8")
+    from .toolpaths import binary_for
+
+    binary = binary_for(ctx, "subzy")
+    if not binary:
+        return []
+    argv = subzy_args(targets_file)
+    argv[0] = binary
     try:
-        result = ctx.tools.run(subzy_args(targets_file), host=targets[0], timeout_s=300.0)
+        result = ctx.tools.run(argv, host=targets[0], timeout_s=180.0)
     except Exception as exc:
         ctx.store.append_event("takeover_subzy_failed", reason=f"subzy failed: {type(exc).__name__}: {exc}")
         return []

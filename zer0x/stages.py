@@ -55,7 +55,7 @@ from .state import (
     PipelineStage,
 )
 
-CRAWL_TIMEOUT_S = 900.0
+CRAWL_TIMEOUT_S = 300.0  # per host; was 900s, one hung katana stalled the stage
 
 
 def parse_katana_jsonl(path: str | Path) -> list[dict]:
@@ -178,10 +178,13 @@ class CrawlStage:
         # Pre-crawl discovery, in the same risk order: robots, sitemap,
         # Wayback and the security-header check, before katana runs.
         self._pre_crawl(ctx, order, notes)
-        for plan in plans:
+        for index, plan in enumerate(plans, 1):
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
                 continue
+            console = getattr(ctx, "console", None)
+            if console is not None:
+                console.progress("crawl", index, len(plans), f"hosts crawled ({plan.host})")
             rows = self._rows_from_tool(ctx, plan, notes)
             if rows is None:
                 rows = self._rows_builtin(ctx, plan, notes)
@@ -405,8 +408,13 @@ class CrawlStage:
                 if record is not None and record.http is not None and record.http.url
                 else f"https://{plan.host}"
             )
+            from .toolpaths import binary_for
+
+            binary = binary_for(ctx, "katana")
+            if not binary:
+                return None
             result = ctx.tools.run(
-                ["katana", *plan.args, "-u", seed],
+                [binary, *plan.args, "-u", seed],
                 host=plan.host,
                 timeout_s=CRAWL_TIMEOUT_S,
             )
@@ -687,8 +695,16 @@ class ApiDiscoveryStage:
             return []
         host = base.split("://", 1)[-1].split("/", 1)[0]
         try:
+            from .toolpaths import binary_for
+
+            kr_binary = binary_for(ctx, "kr")
+            if not kr_binary:
+                notes.append(f"{base}: kiterunner binary not found, skipped")
+                return []
+            kr_argv = kiterunner_args(base, wordlist, rate=rate, methods=methods)
+            kr_argv[0] = kr_binary
             result = ctx.tools.run(
-                kiterunner_args(base, wordlist, rate=rate, methods=methods),
+                kr_argv,
                 host=host, timeout_s=CRAWL_TIMEOUT_S,
             )
         except BudgetExhausted:

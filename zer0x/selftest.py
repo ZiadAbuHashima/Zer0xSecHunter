@@ -34,7 +34,7 @@ class SelfTestResult:
 
 
 def run_self_test(workdir: str | Path, *, keep_servers: bool = False,
-                  ai_single_shot: bool = False) -> SelfTestResult:
+                  ai_single_shot: bool = False, console=None) -> SelfTestResult:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     site_root = workdir / "site"
@@ -70,7 +70,8 @@ def run_self_test(workdir: str | Path, *, keep_servers: bool = False,
             ),
         )
         state, ctx = run_pipeline(
-            run_config, ai=client, checkpoint=AutoCheckpoint(), resume=False
+            run_config, ai=client, checkpoint=AutoCheckpoint(), resume=False,
+            console=console,
         )
         report_path = workdir / "run" / f"report-{state.run_id}.md"
         payload_path = workdir / "run" / f"report-{state.run_id}.json"

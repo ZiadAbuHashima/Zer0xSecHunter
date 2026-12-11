@@ -209,15 +209,19 @@ def parse_nmap_xml(path: str | Path) -> dict[str, list[PortFinding]]:
 
 
 def resolve_name(host: str, *, timeout_s: float = 3.0) -> tuple[list[str], list[str]]:
-    """A/AAAA addresses for one name, standard library only."""
-    previous = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout_s)
+    """A/AAAA addresses for one name, standard library only.
+
+    Thread-safe: it must not touch `socket.setdefaulttimeout` (process
+    global), because resolution now runs in a thread pool and threads
+    restoring each other's timeout is a race. `timeout_s` is kept for
+    callers that pass it; the system resolver's own timeout governs
+    `getaddrinfo`, which takes no timeout argument.
+    """
+    del timeout_s
     try:
         infos = socket.getaddrinfo(host, None)
     except (socket.gaierror, socket.herror, OSError):
         return [], []
-    finally:
-        socket.setdefaulttimeout(previous)
     ips = sorted({info[4][0] for info in infos})
     return ips, []
 
@@ -230,12 +234,19 @@ def wildcard_baseline(apex: str, *, probes: int = 5, seed: int = 0) -> set[str]:
     would look alive, and the whole host list would be fiction.
     """
     rng = random.Random(seed or None)
-    ips: set[str] = set()
     alphabet = string.ascii_lowercase + string.digits
-    for _ in range(max(1, probes)):
-        label = "".join(rng.choice(alphabet) for _ in range(12))
-        found, _cnames = resolve_name(f"{label}.{apex}")
-        ips.update(found)
+    labels = [
+        "".join(rng.choice(alphabet) for _ in range(12))
+        for _ in range(max(1, probes))
+    ]
+    ips: set[str] = set()
+    # The probes are independent DNS questions: ask them at once instead
+    # of paying a resolver timeout five times in a row.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(5, len(labels))) as pool:
+        for found, _cnames in pool.map(lambda label: resolve_name(f"{label}.{apex}"), labels):
+            ips.update(found)
     return ips
 
 
@@ -248,12 +259,19 @@ def tcp_open(host: str, port: int, *, timeout_s: float = 2.0) -> bool:
 
 
 def tcp_scan(host: str, ports: tuple[int, ...] = BUILTIN_PORTS, *, timeout_s: float = 2.0) -> list[int]:
-    """A connect scan. Slower and louder than naabu, and honest about both."""
-    open_ports: list[int] = []
-    for port in ports:
-        if tcp_open(host, port, timeout_s=timeout_s):
-            open_ports.append(port)
-    return open_ports
+    """A connect scan. Slower and louder than naabu, and honest about both.
+
+    Ports are probed in parallel (bounded): sequential probing paid the
+    full timeout for every filtered port — 15 ports x 5s was 75s for one
+    dead host before the portscan stage even moved to the next host.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not ports:
+        return []
+    with ThreadPoolExecutor(max_workers=min(20, len(ports))) as pool:
+        results = pool.map(lambda port: tcp_open(host, port, timeout_s=timeout_s), ports)
+        return sorted(port for port, is_open in zip(ports, results) if is_open)
 
 
 def title_of(html: str) -> str:

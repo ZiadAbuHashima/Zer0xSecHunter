@@ -6,5 +6,5 @@ Layout:
     normalize.py   endpoint normalisation before comparison or scoring
 """
 
-__version__ = "0.1.0"
+__version__ = "1.6.0"
 SCHEMA_VERSION = 1

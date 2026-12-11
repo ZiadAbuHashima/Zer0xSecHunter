@@ -45,6 +45,10 @@ KNOWN_ERRORS: tuple[KnownError, ...] = (
                AiAction.RETRY_HEADLESS, "interstitial: one browser attempt"),
     KnownError("binary_missing", re.compile(r"not found|no such file or directory|command not found", re.I),
                AiAction.STOP_TOOL, "the binary is not installed: stop this tool"),
+    # A tool that just ate its whole timeout must not be retried at the
+    # same timeout: that turned one hung binary into three hangs.
+    KnownError("tool_timeout", re.compile(r"^timeout$", re.I),
+               AiAction.STOP_TOOL, "tool timed out: stop it, fall back, do not retry the hang"),
 )
 
 
@@ -154,7 +158,9 @@ class Executor:
 
     def _apply(self, remedy: AiAction, argv: list[str]) -> list[str]:
         args = list(argv)
-        tool = args[0] if args else ""
+        from .toolpaths import logical_name
+
+        tool = logical_name(args[0]) if args else ""
         if remedy is AiAction.RETRY_PN:
             if tool == "nmap" and "-Pn" not in args:
                 return args + ["-Pn"]

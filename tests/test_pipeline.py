@@ -82,9 +82,11 @@ def test_target_touching_stage_stops_for_review(tmp_path):
     with pytest.raises(AwaitingReview):
         runner.run()
 
-    assert crawl.calls == 1
+    # The checkpoint is asked BEFORE the stage touches the target, so a
+    # decline means the stage never ran (and can be skipped instead).
+    assert crawl.calls == 0
     assert js.calls == 0
-    assert store.last_stage_status(PipelineStage.CRAWL) is StageStatus.DONE
+    assert store.last_stage_status(PipelineStage.CRAWL) is not StageStatus.DONE
     assert store.checkpoint_status(PipelineStage.CRAWL) == "declined"
 
 
@@ -107,7 +109,7 @@ def test_resume_does_not_rescan(tmp_path):
     resumed = FakeStage(PipelineStage.CRAWL, ArtifactKind.URLS, touches=True)
     runner2, _ = build(tmp_path, [resumed, js], {PipelineStage.CRAWL: True})
     runner2.run()
-    assert resumed.calls == 0  # already done, only the checkpoint was asked again
+    assert resumed.calls == 1  # declined before running last time, so it runs now
     assert js.calls == 1
 
 

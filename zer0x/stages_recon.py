@@ -14,8 +14,11 @@ live.
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import socket
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .interfaces import Artifact, ArtifactKind, BudgetExhausted, StageContext
@@ -42,17 +45,33 @@ from .state import (
     ToolPath,
     VersionSource,
 )
+from .console import console_of
 from .toolargs import dnsx_args, httpx_args, naabu_args, nmap_service_args, subfinder_args
+from .toolpaths import binary_for, logical_name
 
-TIMEOUT_S = 900.0
+#: Per-tool ceilings. The old blanket 900s meant one hung tool could stall
+#: a stage for 15 minutes (and the executor would retry the hang).
+TOOL_TIMEOUTS_S = {
+    "subfinder": 300.0, "dnsx": 180.0, "httpx": 180.0,
+    "naabu": 300.0, "nmap": 300.0,
+}
+TIMEOUT_S = 300.0
 
 
-def _run_tool(ctx: StageContext, argv: list[str], *, host: str, timeout_s: float = TIMEOUT_S):
+def _run_tool(ctx: StageContext, argv: list[str], *, host: str, timeout_s: float | None = None):
     """Run one tool through the executor, or report that it is not installed."""
+    if timeout_s is None:
+        timeout_s = TOOL_TIMEOUTS_S.get(logical_name(argv[0]) if argv else "", TIMEOUT_S)
     runner = getattr(ctx, "executor", None)
     if runner is None:
         return ctx.tools.run(argv, host=host, timeout_s=timeout_s)
     return runner.run(argv, host=host, timeout_s=timeout_s)
+
+
+def _progress(ctx: StageContext, stage: str, done: int, total: int, label: str) -> None:
+    console = console_of(ctx)
+    if console is not None:
+        console.progress(stage, done, total, label)
 
 
 def _open_or_probe(address: str, port: int, state) -> tuple[int, ...]:
@@ -74,15 +93,28 @@ def _write_targets(ctx: StageContext, name: str, hosts: list[str]) -> Path:
     return path
 
 
-def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000):
-    """One governed GET for a liveness or fingerprint question."""
+def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
+           timeout_s: float | None = None):
+    """One governed GET for a liveness or fingerprint question.
+
+    Liveness probes get the short probe timeout (5s), not the 15s crawl
+    timeout: a dead host must fail fast. Fetchers that do not accept a
+    timeout (test fakes) are called the old way.
+    """
     fetcher = ctx.fetcher
     if fetcher is None:
         raise RuntimeError("no fetcher configured")
-    method = getattr(fetcher, "probe", None)
-    if callable(method):
-        return method(url, max_bytes=max_bytes)
-    return fetcher.get(url, max_bytes=max_bytes)
+    if timeout_s is None:
+        timeout_s = getattr(ctx.state.profile, "probe_timeout_s", 5.0)
+    method = getattr(fetcher, "probe", None) or fetcher.get
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "timeout_s" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return method(url, max_bytes=max_bytes, timeout_s=timeout_s)
+    return method(url, max_bytes=max_bytes)
 
 
 class ScopeStage:
@@ -131,7 +163,12 @@ class EnumerateStage:
         elif state.scope.scope_only:
             notes.append("scope-only mode: no subdomain enumeration (subfinder/crt.sh skipped)")
         else:
-            result = _run_tool(ctx, ["subfinder", *subfinder_args(apex)], host=apex)
+            binary = binary_for(ctx, "subfinder")
+            result = (_run_tool(ctx, [binary, *subfinder_args(apex)], host=apex)
+                      if binary else None)
+            if result is None:
+                notes.append("subfinder not found (verified): enumeration used crt.sh and the apex only")
+                result = type("R", (), {"stdout_path": "", "exit_code": 127})()
             for name, source in parse_subfinder_jsonl(result.stdout_path):
                 found.setdefault(name, set()).add(f"subfinder:{source}")
             used_external = _usable(result)
@@ -144,7 +181,8 @@ class EnumerateStage:
         if ctx.fetcher is not None and not state.scope.fixture_mode and not state.scope.scope_only:
             try:
                 status, _headers, _ctype, body = _probe(
-                    ctx, f"https://crt.sh/?q=%25.{apex}&output=json", max_bytes=2_000_000
+                    ctx, f"https://crt.sh/?q=%25.{apex}&output=json",
+                    max_bytes=2_000_000, timeout_s=30.0,
                 )
                 if status == 200 and body.strip().startswith("["):
                     import json
@@ -196,11 +234,12 @@ class WildcardStage:
         wildcard_ips: set[str] = set()
 
         dnsx_result = None
-        if not state.scope.fixture_mode:
+        dnsx_binary = binary_for(ctx, "dnsx")
+        if not state.scope.fixture_mode and dnsx_binary:
             target_file = _write_targets(ctx, "dnsx", sorted(state.hosts))
             dnsx_result = _run_tool(
                 ctx,
-                ["dnsx", *dnsx_args(wildcard_threshold=state.profile.wildcard_threshold), "-l", str(target_file)],
+                [dnsx_binary, *dnsx_args(wildcard_threshold=state.profile.wildcard_threshold), "-l", str(target_file)],
                 host=apex,
             )
         if dnsx_result is not None and _usable(dnsx_result):
@@ -217,12 +256,25 @@ class WildcardStage:
         else:
             if not state.scope.fixture_mode:
                 wildcard_ips = wildcard_baseline(apex, probes=state.profile.wildcard_threshold)
-            for name, host in list(state.hosts.items()):
-                if host.host == apex:
-                    ips = ["127.0.0.1"] if state.scope.fixture_mode else resolve_name(name)[0]
-                else:
-                    ips = resolve_name(name)[0]
-                host.ips = ips
+            names = list(state.hosts)
+            def _resolve(name: str):
+                started = time.monotonic()
+                if name == apex and state.scope.fixture_mode:
+                    return name, ["127.0.0.1"], 0.0
+                return name, resolve_name(name)[0], time.monotonic() - started
+            timings: dict[str, float] = {}
+            with ThreadPoolExecutor(max_workers=min(20, max(1, len(names)))) as pool:
+                futures = [pool.submit(_resolve, name) for name in names]
+                for done, future in enumerate(as_completed(futures), 1):
+                    name, ips, seconds = future.result()
+                    state.hosts[name].ips = ips
+                    timings[name] = seconds
+                    _progress(ctx, "wildcard", done, len(names),
+                              f"names resolved ({name} {seconds:.1f}s)")
+            if timings:
+                slowest = max(timings, key=timings.get)
+                notes.append(f"dns resolve: {len(names)} names in parallel, "
+                             f"slowest {slowest} {timings[slowest]:.1f}s")
             state.tool_paths[PipelineStage.WILDCARD.value] = ToolPath.BUILTIN.value
             notes.append(
                 "dnsx did not run: the wildcard baseline used "
@@ -356,26 +408,56 @@ class LivenessStage:
         if not targets:
             return Artifact.of(ArtifactKind.HOSTS, PipelineStage.LIVENESS, [], ["no host to check"])
 
-        target_file = _write_targets(ctx, "httpx", [h.host for h in targets])
-        result = _run_tool(
-            ctx,
-            ["httpx", *httpx_args(state.profile), "-l", str(target_file)],
-            host=targets[0].host,
-        )
-        if _usable(result):
+        binary = binary_for(ctx, "httpx")
+        result = None
+        if binary:
+            console = console_of(ctx)
+            if console is not None:
+                console.line(f"[liveness] {binary.rsplit('/', 1)[-1]} probing "
+                             f"{len(targets)} hosts...")
+            target_file = _write_targets(ctx, "httpx", [h.host for h in targets])
+            started = time.monotonic()
+            result = _run_tool(
+                ctx,
+                [binary, *httpx_args(state.profile), "-l", str(target_file)],
+                host=targets[0].host,
+            )
+            notes.append(f"httpx ({binary}) took {time.monotonic() - started:.1f}s "
+                         f"for {len(targets)} hosts")
+        if result is not None and _usable(result):
             fingerprints = parse_httpx_jsonl(result.stdout_path)
             path = ToolPath.EXTERNAL
             notes.append(f"httpx returned {len(fingerprints)} fingerprints")
         else:
             fingerprints = {}
             path = ToolPath.BUILTIN
-            notes.append("httpx did not run: liveness used one governed GET per host")
+            notes.append("httpx did not run: liveness used parallel governed GETs, "
+                         f"{state.profile.probe_timeout_s:.0f}s timeout per scheme")
         state.tool_paths[PipelineStage.LIVENESS.value] = path.value
+
+        # Built-in probes run in parallel: sequentially, 9 dead hosts at
+        # https+http x 15s took ~3 minutes. Probing is threaded; applying
+        # results (state/store writes) stays sequential, in target order.
+        probed: dict[str, HttpFingerprint | None] = {}
+        if path is ToolPath.BUILTIN:
+            def _probe_host(host: Host):
+                started = time.monotonic()
+                host_notes: list[str] = []
+                fingerprint = self._builtin_probe(ctx, host, host_notes)
+                return host.host, fingerprint, host_notes, time.monotonic() - started
+            with ThreadPoolExecutor(max_workers=min(20, len(targets))) as pool:
+                futures = [pool.submit(_probe_host, host) for host in targets]
+                for done, future in enumerate(as_completed(futures), 1):
+                    name, fingerprint, host_notes, seconds = future.result()
+                    probed[name] = fingerprint
+                    notes.extend(host_notes)
+                    _progress(ctx, "liveness", done, len(targets),
+                              f"hosts checked ({name} {seconds:.1f}s)")
 
         for host in targets:
             fingerprint = fingerprints.get(host.host)
             if fingerprint is None and path is ToolPath.BUILTIN:
-                fingerprint = self._builtin_probe(ctx, host, notes)
+                fingerprint = probed.get(host.host)
             if fingerprint is None:
                 if host.state is AssetState.WILDCARD_SUSPECT:
                     notes.append(f"{host.host}: wildcard suspect did not answer, left out of the body")
@@ -499,13 +581,16 @@ class PortScanStage:
             return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, [], ["no answering host to scan"])
 
         used = False
-        target_file = _write_targets(ctx, "naabu", [h.host for h in hosts])
-        result = _run_tool(
-            ctx,
-            ["naabu", *naabu_args(exclude_cdn=state.profile.exclude_cdn_ports), "-list", str(target_file)],
-            host=hosts[0].host,
-        )
-        if _usable(result):
+        binary = binary_for(ctx, "naabu")
+        result = None
+        if binary:
+            target_file = _write_targets(ctx, "naabu", [h.host for h in hosts])
+            result = _run_tool(
+                ctx,
+                [binary, *naabu_args(exclude_cdn=state.profile.exclude_cdn_ports), "-list", str(target_file)],
+                host=hosts[0].host,
+            )
+        if result is not None and _usable(result):
             open_ports = parse_naabu_jsonl(result.stdout_path)
             used = True
             for host in hosts:
@@ -516,9 +601,9 @@ class PortScanStage:
             notes.append("naabu did not run: ports came from a connect scan on a short list")
 
         if not used:
-            for host in hosts:
-                if host.ports:
-                    continue
+            todo = [host for host in hosts if not host.ports]
+            def _scan(host: Host):
+                started = time.monotonic()
                 address = host.ips[0] if host.ips else host.host
                 if state.scope.fixture_mode:
                     address = host.host.split(":")[0]
@@ -530,7 +615,18 @@ class PortScanStage:
                         explicit = 0
                     if explicit and explicit not in ports and explicit in _open_or_probe(address, explicit, state):
                         ports.append(explicit)
-                for port in ports:
+                return host, ports, time.monotonic() - started
+            scanned: dict[str, list[int]] = {}
+            if todo:
+                with ThreadPoolExecutor(max_workers=min(10, len(todo))) as pool:
+                    futures = [pool.submit(_scan, host) for host in todo]
+                    for done, future in enumerate(as_completed(futures), 1):
+                        host, ports, seconds = future.result()
+                        scanned[host.host] = ports
+                        _progress(ctx, "portscan", done, len(todo),
+                                  f"hosts scanned ({host.host} {seconds:.1f}s)")
+            for host in todo:
+                for port in scanned.get(host.host, []):
                     host.ports.append(PortFinding(port=port))
                 ctx.store.upsert_host(host)
 
@@ -541,9 +637,12 @@ class PortScanStage:
             if not host.ports:
                 continue
             out = ctx.workdir / f"nmap-{host.host.replace(':', '_')}.xml"
+            nmap_binary = binary_for(ctx, "nmap")
+            if not nmap_binary:
+                break
             nmap_result = _run_tool(
                 ctx,
-                ["nmap", *nmap_service_args(host_up=True), "-oX", str(out), host.host],
+                [nmap_binary, *nmap_service_args(host_up=True), "-oX", str(out), host.host],
                 host=host.host,
             )
             break

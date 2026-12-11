@@ -1,0 +1,168 @@
+"""Finding the real external binaries, whatever they are called on this box.
+
+On the operator's Kali the ProjectDiscovery httpx is installed under a
+different name (``httpx`` + z, exact name unconfirmed) while plain ``httpx``
+is the Python library's CLI stub. Looking only for ``httpx`` therefore both
+misses the real tool *and* risks invoking the wrong one. Discovery here:
+
+* tries alternative names for each ProjectDiscovery tool
+  (``httpx``, ``httpxz``, ``httpx-pd``, ``pd-httpx``, and the same pattern
+  for katana/subfinder/dnsx/naabu),
+* verifies every candidate by its ``-version`` output containing
+  ``projectdiscovery`` before it may be used — a same-named stranger is
+  never invoked,
+* honours a config.json override (``tools.httpx = "httpxz"`` or a full
+  path) so the operator can point at his exact binary; an override is
+  verified the same way and is never silently replaced by a different
+  binary when it fails.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from functools import lru_cache
+from pathlib import Path
+
+#: logical tool -> candidate binary names, in preference order.
+ALTERNATIVES: dict[str, tuple[str, ...]] = {
+    "httpx": ("httpx", "httpxz", "httpx-pd", "pd-httpx"),
+    "katana": ("katana", "katanaz", "katana-pd", "pd-katana"),
+    "subfinder": ("subfinder", "subfinderz", "subfinder-pd", "pd-subfinder"),
+    "dnsx": ("dnsx", "dnsxz", "dnsx-pd", "pd-dnsx"),
+    "naabu": ("naabu", "naabuz", "naabu-pd", "pd-naabu"),
+    "nmap": ("nmap",),
+    "kr": ("kr", "kiterunner"),
+    "subzy": ("subzy",),
+    "waybackurls": ("waybackurls",),
+    "gau": ("gau",),
+    "searchsploit": ("searchsploit",),
+}
+
+#: logical tool -> word its -version output must contain ("" = presence only).
+EXPECTED: dict[str, str] = {
+    "httpx": "projectdiscovery",
+    "katana": "projectdiscovery",
+    "subfinder": "projectdiscovery",
+    "dnsx": "projectdiscovery",
+    "naabu": "projectdiscovery",
+    "nmap": "nmap",
+}
+
+VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+[\w.\-]*)")
+
+#: Tools resolved once per real run and handed to the stages.
+RESOLVED_TOOLS = ("httpx", "katana", "subfinder", "dnsx", "naabu", "nmap", "kr", "subzy")
+
+
+def logical_name(binary: str) -> str:
+    """Map an invoked binary (path or alternative name) back to its tool."""
+    base = Path(str(binary)).name
+    for logical, candidates in ALTERNATIVES.items():
+        if base in candidates:
+            return logical
+    return base
+
+
+def _version_output(path: str, runner=None) -> str:
+    run = runner or subprocess.run
+    try:
+        proc = run([path, "-version"], capture_output=True, text=True, timeout=25)
+    except Exception:
+        return ""
+    return ((getattr(proc, "stdout", "") or "") + "\n" + (getattr(proc, "stderr", "") or "")).strip()
+
+
+def _check_candidate(logical: str, candidate: str, *, which, runner) -> dict | None:
+    """One candidate: None if absent, else a status dict (ok may be False)."""
+    path = candidate if "/" in candidate else which(candidate)
+    if not path:
+        return None
+    if "/" in candidate and not Path(candidate).exists():
+        return {"binary": candidate, "path": "", "version": "", "ok": False,
+                "note": f"{candidate} does not exist"}
+    blob = _version_output(path, runner)
+    found = VERSION_RE.search(blob)
+    version = found.group(1) if found else ""
+    expected = EXPECTED.get(logical, "")
+    ok = expected.lower() in blob.lower() if expected else bool(blob)
+    note = "" if ok else (
+        f"{path} is not {logical} (its -version output never says {expected!r})"
+        if expected else f"{path} did not answer -version"
+    )
+    return {"binary": Path(path).name, "path": path, "version": version,
+            "ok": ok, "note": note}
+
+
+def resolve_tool(name: str, override: str = "", *, which=None, runner=None) -> dict:
+    """Resolve one logical tool to a verified binary.
+
+    Returns a dict: name, binary (the name found, e.g. ``httpxz``), path,
+    version, ok, missing, source (``config``/``path``/``alternative``),
+    note. ``ok`` is True only for a verified binary; a wrong-identity
+    candidate (Python httpx) is reported, never selected.
+    """
+    which = which or shutil.which
+    override = (override or "").strip()
+    if override:
+        checked = _check_candidate(name, override, which=which, runner=runner)
+        if checked is None:
+            return {"name": name, "binary": override, "path": "", "version": "",
+                    "ok": False, "missing": True, "source": "config",
+                    "note": f"{name}: config tools.{name}={override!r} not found on PATH"}
+        return {"name": name, "missing": not checked["path"], "source": "config", **checked}
+    rejected: list[dict] = []
+    for candidate in ALTERNATIVES.get(name, (name,)):
+        checked = _check_candidate(name, candidate, which=which, runner=runner)
+        if checked is None:
+            continue
+        if checked["ok"]:
+            return {"name": name, "missing": False,
+                    "source": "path" if candidate == name else "alternative", **checked}
+        rejected.append(checked)
+    if rejected:
+        first = rejected[0]
+        tried = ", ".join(ALTERNATIVES.get(name, (name,)))
+        return {"name": name, "missing": False, "source": "path", **first,
+                "note": f"{first['note']}; tried {tried} — set tools.{name} in "
+                        f"config.json to the real binary name"}
+    return {"name": name, "binary": "", "path": "", "version": "", "ok": False,
+            "missing": True, "source": "path",
+            "note": f"{name} not found on PATH (tried {', '.join(ALTERNATIVES.get(name, (name,)))})"}
+
+
+@lru_cache(maxsize=64)
+def _resolve_cached(name: str, override: str) -> tuple[str, str, str]:
+    status = resolve_tool(name, override)
+    return (status["path"] if status["ok"] else "", status["binary"], status["note"])
+
+
+def resolve_all(overrides: dict | None = None) -> dict[str, dict]:
+    """Status for every tool a run may invoke, honouring config overrides."""
+    overrides = overrides or {}
+    return {name: resolve_tool(name, str(overrides.get(name, "") or ""))
+            for name in RESOLVED_TOOLS}
+
+
+def binary_map(overrides: dict | None = None) -> dict[str, str]:
+    """logical tool -> verified binary path, or "" when missing/unverified.
+
+    "" is the explicit missing marker: stages fall back to the built-in
+    path instead of invoking a wrong-identity binary.
+    """
+    return {name: (status["path"] if status["ok"] else "")
+            for name, status in resolve_all(overrides).items()}
+
+
+def binary_for(ctx, name: str) -> str | None:
+    """The binary a stage should invoke for ``name``, or None to fall back.
+
+    A context built by hand in unit tests has no ``tool_binaries`` entry:
+    the logical name is used, exactly as before. A real run's context
+    carries the resolved map, where "" means missing/unverified.
+    """
+    binaries = getattr(ctx, "tool_binaries", None) or {}
+    if name not in binaries:
+        return name
+    return binaries[name] or None

@@ -79,8 +79,11 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
         if host.risk is not None:
             by_band[host.risk.band.value] += 1
 
-    stages = [
-        {
+    # One row per stage, last run wins: the store records RUNNING then
+    # DONE/SKIPPED, and a resumed run appends again.
+    by_stage: dict[str, dict] = {}
+    for run in state.stage_runs:
+        by_stage[run.stage.value] = {
             "stage": run.stage.value,
             "status": run.status.value,
             "count": run.count,
@@ -88,8 +91,10 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
             "path": state.tool_paths.get(run.stage.value, ToolPath.NONE.value),
             "notes": run.notes,
         }
-        for run in state.stage_runs
-    ]
+    order = [stage.value for stage in PipelineStage]
+    stages = [by_stage[name] for name in order if name in by_stage]
+    stages += [row for name, row in by_stage.items() if name not in order]
+    skipped_stages = [row["stage"] for row in stages if row["status"] == "skipped"]
     if not any(stage["stage"] == PipelineStage.REPORT.value for stage in stages):
         # This file is written by the report stage, so that stage cannot have
         # finished when the file is built. It is listed as running, which is the
@@ -252,6 +257,7 @@ def build_payload(state: RunState, *, mask_secrets: bool = True) -> dict:
         },
         "coverage": {
             "stages": stages,
+            "skipped_stages": skipped_stages,
             "advisory_source": state.advisory_source,
             "ai_model": state.ai_model,
             "ai_used": state.ai_used,
@@ -530,6 +536,11 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         for note in stage.get("notes", [])[:6]:
             add(f"| | | | | ↳ {note} |")
     add("")
+    skipped_stages = payload["coverage"].get("skipped_stages") or []
+    if skipped_stages:
+        add("- مراحل اتخطّت بقرار المشغّل عند نقطة التفتيش (skipped by operator): "
+            + "، ".join(f"`{name}`" for name in skipped_stages)
+            + " — نتايجها مش موجودة في التقرير ده، ومفيش نتايج متخيّلة مكانها.")
     add(f"- مصدر بيانات الاستشارات: {payload['coverage']['advisory_source'] or '—'}")
     model = payload["coverage"]["ai_model"] or "غير متظبط"
     add(

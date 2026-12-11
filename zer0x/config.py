@@ -215,6 +215,21 @@ class ToolConfig(BaseModel):
     wordlists: Wordlists = Field(default_factory=Wordlists)
     kiterunner: KiterunnerSettings = Field(default_factory=KiterunnerSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    #: Binary name/path overrides per tool, e.g. {"httpx": "httpxz"} when
+    #: ProjectDiscovery httpx is installed under another name. Empty/absent
+    #: means auto-discovery (alternative names, identity-verified).
+    tools: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _known_tools_only(self) -> "ToolConfig":
+        from .toolpaths import ALTERNATIVES
+
+        unknown = sorted(set(self.tools) - set(ALTERNATIVES))
+        if unknown:
+            raise ValueError(
+                f"tools: unknown tool(s) {', '.join(unknown)}; "
+                f"known: {', '.join(sorted(ALTERNATIVES))}")
+        return self
 
     @classmethod
     def load(cls, path: str | Path) -> "ToolConfig":
@@ -222,6 +237,8 @@ class ToolConfig(BaseModel):
         raw.pop("_hints", None)  # documentation, not configuration
         if isinstance(raw.get("auth"), dict):
             raw["auth"].pop("_comment", None)  # template documentation, not a setting
+        if isinstance(raw.get("tools"), dict):
+            raw["tools"].pop("_comment", None)
         return cls.model_validate(raw)
 
     def template(self) -> dict:
@@ -243,6 +260,15 @@ class ToolConfig(BaseModel):
                     "Cookie header sent on every crawl request so authenticated areas "
                     "are crawled. Values are never stored in run.db and never printed "
                     "in full (masked in reports). Leave both empty for unauthenticated runs."
+                ),
+            },
+            "tools": {
+                "httpx": "",
+                "_comment": (
+                    "Optional binary name/path per tool, e.g. \"httpx\": \"httpxz\" "
+                    "when ProjectDiscovery httpx is installed under another name. "
+                    "Empty means auto-discovery: alternative names are tried and "
+                    "verified by -version before use."
                 ),
             },
             "_hints": {"seclists_suggestions": SECLISTS_SUGGESTIONS},
