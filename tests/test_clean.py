@@ -37,7 +37,11 @@ def test_clean_removes_outputs_only(tmp_path):
     root = _tree(tmp_path)
     lines: list[str] = []
     assert clean(root, yes=True, out=lines.append) == 0
-    assert not (root / "zer0x-run").exists()
+    # Run outputs go, but the AI cache inside survives by default, so
+    # the folder remains holding only ai-cache.json.
+    assert (root / "zer0x-run" / "ai-cache.json").exists()
+    assert not (root / "zer0x-run" / "run.db").exists()
+    assert any("ai-cache.json (AI cache kept" in line for line in lines)
     assert not (root / "zer0x-selftest").exists()
     assert not (root / "zer0x" / "__pycache__").exists()
     assert not (root / ".pytest_cache").exists()
@@ -59,7 +63,8 @@ def test_dry_run_and_declined_delete_nothing(tmp_path):
     assert clean(root, ask=lambda prompt: "n", out=lines.append) == 0
     assert (root / "zer0x-run" / "run.db").exists()
     assert clean(root, ask=lambda prompt: "y", out=lines.append) == 0
-    assert not (root / "zer0x-run").exists()
+    assert not (root / "zer0x-run" / "run.db").exists()
+    assert (root / "zer0x-run" / "ai-cache.json").exists()
 
 
 def test_all_and_named_out_folders(tmp_path):
@@ -93,3 +98,29 @@ def test_never_deletes_tool_folder_or_config_inside(tmp_path):
     assert clean(root, yes=True, out=lambda s: None) == 0
     assert (root / "zer0x-run" / "config.yaml").exists()
     assert not (root / "zer0x-run" / "run.db").exists()
+
+
+def test_ai_cache_kept_by_default_deleted_only_with_flag(tmp_path):
+    root = _tree(tmp_path)
+    (root / "ai-cache.json").write_text("{\"loose\": true}\n")
+    # Default, --all and --out modes all preserve the cache.
+    assert clean(root, all_runs=True, yes=True, out=lambda s: None) == 0
+    assert (root / "ai-cache.json").exists()
+    assert (root / "zer0x-run" / "ai-cache.json").exists()
+    # Explicit opt-in deletes loose and in-folder caches.
+    assert clean(root, yes=True, include_cache=True,
+                 out=lambda s: None) == 0
+    assert not (root / "ai-cache.json").exists()
+    assert not (root / "zer0x-run").exists()
+
+
+def test_legacy_evidence_via_ai_cache_still_works(tmp_path):
+    # run.db + ai-cache.json (no report) is legacy ownership evidence:
+    # the folder's outputs are cleaned, the cache itself is kept.
+    run = tmp_path / "zer0x-run"
+    run.mkdir()
+    (run / "run.db").write_bytes(b"d")
+    (run / "ai-cache.json").write_text("{}\n")
+    assert clean(tmp_path, yes=True, out=lambda s: None) == 0
+    assert not (run / "run.db").exists()
+    assert (run / "ai-cache.json").exists()

@@ -179,8 +179,8 @@ def _main(argv: list[str] | None = None) -> int:
 
     clean_cmd = sub.add_parser(
         "clean",
-        help="delete generated outputs (run folders, reports, caches); "
-             "config and code are never touched")
+        help="delete generated outputs (run folders, reports); "
+             "config, code and the AI cache are kept")
     clean_cmd.add_argument("--yes", action="store_true",
                            help="delete without asking for confirmation")
     clean_cmd.add_argument("--dry-run", action="store_true",
@@ -189,6 +189,9 @@ def _main(argv: list[str] | None = None) -> int:
                            help="every run folder found here, not just zer0x-run")
     clean_cmd.add_argument("--out", action="append", default=[], metavar="DIR",
                            help="a run folder from `run --out DIR` to also delete; repeatable")
+    clean_cmd.add_argument("--cache", action="store_true", dest="include_cache",
+                           help="also delete ai-cache.json (kept by default: it holds "
+                                "already-answered AI decisions and saves model calls)")
 
     init = sub.add_parser("config-init", help="write a config template to fill in")
     init.add_argument("-o", "--out", default="config.json")
@@ -200,7 +203,8 @@ def _main(argv: list[str] | None = None) -> int:
         from .cleaner import clean
 
         return clean(extra_out=args.out, all_runs=args.all_runs,
-                     yes=args.yes, dry_run=args.dry_run)
+                     yes=args.yes, dry_run=args.dry_run,
+                     include_cache=args.include_cache)
 
     if args.command == "update":
         from .updater import UpdateError, update as run_update

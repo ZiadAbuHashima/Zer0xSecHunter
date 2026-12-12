@@ -1374,3 +1374,14 @@ scenario needing two state items, and offline pending behaviour.
 `tests/test_selftest.py` gains the bounded-calls E2E test.
 Full suite: **953 passed** (baseline 933; +19 deeper-AI, +1
 self-test E2E), 0 failed.
+
+## v1.12.1 — clean preserves the AI cache (2026-12-12)
+
+`zer0x clean` no longer deletes `ai-cache.json` by default (loose or
+inside a run folder, in default/--all/--out modes): it holds
+already-answered AI decisions and saves model calls next run. The
+explicit `--cache` flag opts in to deleting it, including a cache
+left alone in a run folder by a previous default clean. Legacy
+ownership evidence via run.db + ai-cache.json still works without
+deleting the cache. Cleaner tests: 6 passed. Full suite: **955
+passed**, 0 failed.

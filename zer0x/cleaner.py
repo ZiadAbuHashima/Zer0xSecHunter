@@ -1,9 +1,12 @@
 """`zer0x clean` — delete generated outputs, nothing else.
 
 The tool leaves a lot behind: run folders with katana output and URL
-lists, reports, run.db, the AI cache, __pycache__.  When the operator
-is done with them, one command removes them all — like clearing a
-cache.  It never touches config.yaml/config.json (the key and auth),
+lists, reports, run.db, __pycache__.  When the operator is done with
+them, one command removes them all.  The AI cache (`ai-cache.json`)
+is *kept* by default - it holds already-answered model decisions, so
+deleting it would make the next run pay for the same questions again;
+only the explicit `--cache` flag deletes it.  It never touches
+config.yaml/config.json (the key and auth),
 the tool code, README, .git, .zer0x (updater state/backups) or .venv.
 When in doubt a path is kept and listed as kept.
 
@@ -25,6 +28,10 @@ from pathlib import Path
 #: Files that must survive every clean, wherever they are found.
 PROTECTED_NAMES = {"config.yaml", "config.json"}
 
+#: The AI decision cache: preserved by default (it saves model calls on
+#: the next run), deleted only with the explicit `--cache` opt-in.
+AI_CACHE_NAME = "ai-cache.json"
+
 #: Directories that are never outputs.
 PROTECTED_DIRS = {".git", ".zer0x", ".venv"}
 
@@ -38,7 +45,7 @@ MARKER_NAME = ".zer0x-run.json"
 LOOSE_PATTERNS = (
     "report-*.md", "report-*.json", "run-*.json",
     "run.db", "run.db-wal", "run.db-shm",
-    "ai-cache.json", "crawl-urls-*.txt", "*.out",
+    "crawl-urls-*.txt", "*.out",
     "dnsx-targets.txt", "httpx-targets.txt",
 )
 
@@ -118,7 +125,11 @@ def is_owned_run_folder(path: Path) -> bool:
 
 
 
-def _measure(path: Path) -> CleanTarget:
+def _protected(include_cache: bool) -> set[str]:
+    return set(PROTECTED_NAMES) if include_cache else PROTECTED_NAMES | {AI_CACHE_NAME}
+
+
+def _measure(path: Path, include_cache: bool = False) -> CleanTarget:
     if path.is_file() or path.is_symlink():
         try:
             return CleanTarget(path, 1, path.lstat().st_size)
@@ -126,7 +137,7 @@ def _measure(path: Path) -> CleanTarget:
             return CleanTarget(path, 1, 0)
     files = size = 0
     for child in path.rglob("*"):
-        if child.is_file() and child.name not in PROTECTED_NAMES:
+        if child.is_file() and child.name not in _protected(include_cache):
             files += 1
             try:
                 size += child.lstat().st_size
@@ -142,7 +153,7 @@ def _is_run_folder(path: Path) -> bool:
 
 
 def collect(root: Path, extra_out: list[str] | None = None,
-            all_runs: bool = False) -> CleanPlan:
+            all_runs: bool = False, include_cache: bool = False) -> CleanPlan:
     root = root.resolve()
     plan = CleanPlan()
     seen: set[Path] = set()
@@ -155,7 +166,7 @@ def collect(root: Path, extra_out: list[str] | None = None,
         if resolved in seen:
             return
         # Never the tool folder itself, never a protected name/dir.
-        if resolved == root or path.name in PROTECTED_NAMES | PROTECTED_DIRS:
+        if resolved == root or path.name in _protected(include_cache) | PROTECTED_DIRS:
             plan.kept.append(str(path))
             return
         # A folder holding the code or the key is not an output folder.
@@ -171,7 +182,7 @@ def collect(root: Path, extra_out: list[str] | None = None,
                 "not proven tool-owned, kept)")
             return
         seen.add(resolved)
-        plan.targets.append(_measure(path))
+        plan.targets.append(_measure(path, include_cache))
 
     # Run folders: defaults, plus every run folder found with --all,
     # plus any --out folder the operator names explicitly.
@@ -184,8 +195,27 @@ def collect(root: Path, extra_out: list[str] | None = None,
     for out in extra_out or []:
         add(Path(out), require_owned=True)
 
-    # Loose generated files in the tool folder.
-    for pattern in LOOSE_PATTERNS:
+    if include_cache:
+        # A previous default clean may have left a run folder holding
+        # only ai-cache.json (no marker/run.db, so no longer provably
+        # owned as a folder); the explicit --cache opt-in still reaches
+        # the cache file itself in the usual run-folder locations.
+        bases = [root / name for name in DEFAULT_RUN_DIRS]
+        bases += [Path(out) if Path(out).is_absolute() else root / out
+                  for out in extra_out or []]
+        if all_runs:
+            bases += [c for c in sorted(root.iterdir()) if c.is_dir()]
+        for base in bases:
+            for cache in (base / AI_CACHE_NAME, base / "run" / AI_CACHE_NAME):
+                if cache.is_file() and not any(
+                        str(cache).startswith(str(t.path) + "/")
+                        for t in plan.targets if t.path.is_dir()):
+                    add(cache)
+
+    # Loose generated files in the tool folder.  The AI cache joins
+    # them only on the explicit --cache opt-in.
+    patterns = LOOSE_PATTERNS + ((AI_CACHE_NAME,) if include_cache else ())
+    for pattern in patterns:
         for path in sorted(root.glob(pattern)):
             if path.is_file():
                 add(path)
@@ -204,20 +234,34 @@ def collect(root: Path, extra_out: list[str] | None = None,
     for name in sorted(PROTECTED_NAMES):
         if (root / name).exists():
             plan.kept.append(name)
+    if not include_cache and (
+            (root / AI_CACHE_NAME).exists()
+            or any(any(t.path.rglob(AI_CACHE_NAME))
+                   for t in plan.targets if t.path.is_dir())):
+        plan.kept.append(f"{AI_CACHE_NAME} (AI cache kept; --cache to delete)")
     plan.targets.sort(key=lambda t: str(t.path))
     return plan
 
 
-def _delete(path: Path) -> None:
+def _delete(path: Path, include_cache: bool = False) -> None:
     if path.is_symlink() or path.is_file():
-        if path.name not in PROTECTED_NAMES:
-            path.unlink()
+        if path.name not in _protected(include_cache):
+            path.unlink(missing_ok=True)
+            if path.name == AI_CACHE_NAME:
+                # Remove a run folder left empty by deleting its cache.
+                parent = path.parent
+                while parent.name in DEFAULT_RUN_DIRS + ("run",):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
         return
     # Delete contents, preserving any protected file inside, then
     # remove directories that became empty.
     for child in sorted(path.rglob("*"), reverse=True):
         if child.is_symlink() or child.is_file():
-            if child.name not in PROTECTED_NAMES:
+            if child.name not in _protected(include_cache):
                 child.unlink()
         elif child.is_dir():
             try:
@@ -240,9 +284,10 @@ def _fmt(size: int) -> str:
 
 def clean(root: Path | None = None, extra_out: list[str] | None = None,
           all_runs: bool = False, yes: bool = False, dry_run: bool = False,
-          ask=input, out=print) -> int:
+          include_cache: bool = False, ask=input, out=print) -> int:
     root = (root or Path.cwd()).resolve()
-    plan = collect(root, extra_out=extra_out, all_runs=all_runs)
+    plan = collect(root, extra_out=extra_out, all_runs=all_runs,
+                   include_cache=include_cache)
     if not plan.targets:
         out("clean: nothing to delete (no run outputs or caches found); "
             "config kept")
@@ -271,7 +316,7 @@ def clean(root: Path | None = None, extra_out: list[str] | None = None,
             out("clean: cancelled - nothing deleted")
             return 0
     for target in plan.targets:
-        _delete(target.path)
+        _delete(target.path, include_cache)
     out(f"clean: freed {_fmt(plan.total_size)}, deleted "
         f"{len(plan.targets)} item(s) / {plan.total_files} file(s); config kept")
     return 0
