@@ -31,10 +31,12 @@ def test_public_search_page_is_not_an_unauthenticated_finding():
     state.endpoints["GET /ar/search/results"] = Endpoint(
         key="GET /ar/search/results", host="example.com",
         discovery=DiscoveryMethod.HTML_LINK, auth="none",
+        auth_evidence="unauthenticated_success", probe_status="probed",
         response_shape={"status": "200"})
     state.endpoints["GET /api/v1/users"] = Endpoint(
         key="GET /api/v1/users", host="example.com",
         discovery=DiscoveryMethod.OPENAPI, auth="none",
+        auth_evidence="unauthenticated_success", probe_status="probed",
         response_shape={"status": "200"})
     cats = [f.category for f in build_findings(state)]
     assert cats.count("unauthenticated_endpoint") == 1

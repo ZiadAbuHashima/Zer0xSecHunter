@@ -1,10 +1,12 @@
 """API discovery, documentation and one safe probe per endpoint.
 
-Scope decision this file encodes: an API found on a separate domain is still
-worked on, but it is marked `origin="external"` and it is only documented from
-what the run already collected plus its own spec document. Nothing here fuzzes,
-guesses credentials, or tries to get past an auth wall: an endpoint that answers
-401 is recorded as requiring auth, and that is the whole finding.
+Scope decision this file encodes (phase-1 audit, point 4): every API base /
+endpoint host is classified uniformly as in-scope, external or unknown
+(`classify_api_host`).  An external or unknown API is documented from what
+the run already collected - it is never actively probed, spec-fetched or
+Kiterunner-scanned, in any mode.  Nothing here fuzzes, guesses credentials,
+or tries to get past an auth wall: an endpoint that answers 401 is recorded
+as requiring auth, and that is the whole finding.
 
 Evidence classes, so "confirmed" means something:
   * EXTERNAL  the API's own spec document (openapi/swagger)
@@ -57,7 +59,6 @@ _JS_LITERAL_RE = re.compile(
     r"""["'](?P<path>/(?:api|rest|graphql|gql|rpc|v\d+)[^"'\s]{0,180})["']"""
     r"""|`(?P<path_t>/(?:api|rest|graphql|gql|rpc|v\d+)(?:[^`\\]|\\.|\$\{[^}]*\}){0,240})`""",
     re.I)
-_JS_METHOD_RE = re.compile(r"""method\s*:\s*["'](?P<method>get|post|put|patch|delete|head|options)["']""", re.I)
 _TEMPLATE_PARAM_RE = re.compile(r"\$\{[^}]+\}")
 
 _FORM_RE = re.compile(r"""<form\b[^>]*>""", re.I)
@@ -75,6 +76,44 @@ _AUTH_CHALLENGE_HEADERS = ("www-authenticate", "x-auth-required", "x-amzn-errort
 
 def _indicator(klass: IndicatorClass, name: str, value: str, ref: str) -> Indicator:
     return Indicator(klass=klass, name=name, value=value, ref=ref)
+
+
+def classify_api_host(host: str, allowed_domains: Iterable[str],
+                      *, scope_only: bool = False, apex_host: str = "") -> str:
+    """Uniform API scope class: "in_scope" | "external" | "unknown".
+
+    Unknown is for a host we cannot even name (empty/malformed) - it is
+    treated like external for probing (never actively touched) but kept
+    distinct in the record, because "we could not tell" is not "third
+    party".  `scope_only` (-d) narrows in-scope to the apex alone.
+    """
+    name = (host or "").strip().lower().rstrip(".")
+    if name.startswith("["):  # [::1]:8443
+        name = name[1:].split("]", 1)[0]
+    elif name.count(":") == 1:
+        name = name.split(":", 1)[0]
+    if not name or " " in name or "/" in name or name == "unknown.invalid":
+        return "unknown"
+    if scope_only:
+        apex = (apex_host or "").strip().lower().rstrip(".").split(":")[0]
+        return "in_scope" if apex and name == apex else "external"
+    for domain in allowed_domains or []:
+        domain = str(domain).strip().lower().rstrip(".")
+        if domain.startswith("["):
+            domain = domain[1:].split("]", 1)[0]
+        elif domain.count(":") == 1:
+            domain = domain.split(":", 1)[0]
+        if domain and (name == domain or name.endswith("." + domain)):
+            return "in_scope"
+    return "external"
+
+
+def classify_api_base(base: str, allowed_domains: Iterable[str],
+                      *, scope_only: bool = False, apex_host: str = "") -> str:
+    """Scope class of an API base URL (see `classify_api_host`)."""
+    host = urlsplit(base or "").hostname or ""
+    return classify_api_host(host, allowed_domains,
+                             scope_only=scope_only, apex_host=apex_host)
 
 
 def _param_name(inner: str) -> str:
@@ -102,9 +141,13 @@ def _clean_path(path: str) -> tuple[str, list[str]]:
 
 def needs_recheck(endpoint) -> bool:
     """Template extraction could not resolve this path (`{param}{param}`,
-    a bare `/api/${...}`): manual-recheck queue, not the main list."""
+    a bare `/api/${...}`), or the URL was built dynamically in JS
+    (point 14): manual-recheck queue, not the main list."""
+    if getattr(endpoint, "dynamic_candidate", False):
+        return True
     key = getattr(endpoint, "key", "") or ""
-    return "{param}{param}" in key or key.rstrip().endswith("/api/{param}")
+    path = urlsplit(key.split(" ", 1)[-1]).path if key else ""
+    return "{param}{param}" in path or path.rstrip("/").endswith("/api/{param}")
 
 
 def is_api_endpoint(endpoint) -> bool:
@@ -119,7 +162,7 @@ def is_api_endpoint(endpoint) -> bool:
     if getattr(endpoint, "raw_urls", None):
         path = urlsplit(endpoint.raw_urls[0]).path
     if not path and getattr(endpoint, "key", ""):
-        path = endpoint.key.split(" ", 1)[-1]
+        path = urlsplit(endpoint.key.split(" ", 1)[-1]).path
     if needs_recheck(endpoint):
         return False
     if API_PATH_RE.search(path or ""):
@@ -144,10 +187,20 @@ def _endpoint(
     auth: str = "",
     response_shape: dict[str, str] | None = None,
     origin: str = "in_scope",
+    scheme: str = "https",
+    source_class: str = "",
+    dynamic_candidate: bool = False,
+    notes: Iterable[str] = (),
 ) -> Endpoint:
     path, template_params = _clean_path(path)
-    url = path if "://" in path else f"https://{host}{path if path.startswith('/') else '/' + path}"
+    # Scheme is part of endpoint identity: a relative path found on an
+    # http host must not be inventoried as a second https endpoint.
+    scheme = scheme if scheme in ("http", "https") else "https"
+    url = path if "://" in path else f"{scheme}://{host}{path if path.startswith('/') else '/' + path}"
     url = repair_url(url)[0]  # never inventory a corrupt nested path
+    url_host = (urlsplit(url).hostname or "").lower()
+    if url_host:
+        host = url_host
     key = endpoint_key(url, method)
     query_params = sorted({p.split("=", 1)[0] for p in urlsplit(url).query.split("&") if p})
     return Endpoint(
@@ -157,10 +210,16 @@ def _endpoint(
         raw_urls=[url],
         discovery=discovery,
         confidence=confidence,
-        indicators=[_indicator(klass, discovery.value, path, ref)],
+        indicators=[_indicator(
+            klass,
+            f"js_{source_class}" if source_class else discovery.value,
+            path, ref)],
         source_refs=[ref],
         params=sorted({*template_params, *query_params, *params}),
         auth=auth,
+        source_class=source_class,
+        dynamic_candidate=dynamic_candidate,
+        notes=list(notes),
         response_shape=response_shape or {},
         origin=origin,
     )
@@ -171,55 +230,367 @@ def _endpoint(
 # --------------------------------------------------------------------------- #
 
 
-def from_js(text: str, *, host: str, file: str, origin: str = "in_scope") -> list[Endpoint]:
-    """Calls and literals inside a bundle. The method is only taken when the code
-    states it; a bare literal is recorded as GET-unknown rather than invented."""
+# -- JS call extraction (point 14) ------------------------------------------ #
+#
+# No AST dependency: a small balanced scanner over call sites. It knows
+# fetch(), XMLHttpRequest.open(method, url), axios (verb helpers, config
+# object, .request), jQuery ($.ajax config / $.get / $.post / $.getJSON),
+# template literals and string concatenation. Every endpoint records its
+# source class - static_string | fetch | xhr | library | dynamic_candidate.
+# A URL built from variables whose skeleton is a complete API path with
+# whole-segment placeholders is a normal endpoint with parameters; a URL
+# whose base or a partial segment is dynamic is recorded as a
+# dynamic_candidate skeleton for manual recheck - never invented into a
+# concrete endpoint, never probed, never headline-counted.
+
+_CALL_SITE_RE = re.compile(
+    r"""(?P<kind>fetch|axios(?:\s*\.\s*(?P<axios_method>get|post|put|patch|delete|head|options|request))?"""
+    r"""|(?:\$|jQuery)\s*\.\s*(?P<jq_method>ajax|getJSON|get|post|put|delete)"""
+    r"""|\.\s*open)\s*\(""",
+    re.I,
+)
+
+
+def _scan_balanced(text: str, start: int) -> tuple[str, int]:
+    """(inside, index_after_close) for the '(' at start-1... start is just
+    past '('. Strings, templates (with ${} nesting) and comments are
+    respected so a ')' inside a literal cannot end the call early."""
+    depth = 1
+    index = start
+    quote = ""
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if quote == "`" and char == "$" and text[index + 1:index + 2] == "{":
+                _inner, index = _scan_braces(text, index + 2)
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index], index + 1
+        index += 1
+    return text[start:], len(text)
+
+
+def _scan_braces(text: str, start: int) -> tuple[str, int]:
+    """Inside of a ${...} starting just past '${'."""
+    depth = 1
+    index = start
+    quote = ""
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index], index + 1
+        index += 1
+    return text[start:], len(text)
+
+
+def _split_top_level(expr: str, separator: str = ",") -> list[str]:
+    """Split on a separator that is not inside strings/templates/brackets."""
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    index = 0
+    while index < len(expr):
+        char = expr[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if quote == "`" and char == "$" and expr[index + 1:index + 2] == "{":
+                _inner, index = _scan_braces(expr, index + 2)
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == separator and depth == 0:
+            parts.append(expr[start:index])
+            start = index + 1
+        index += 1
+    parts.append(expr[start:])
+    return [part.strip() for part in parts]
+
+
+_STRING_RE = re.compile(r"""^"(?P<d>(?:[^"\\]|\\.)*)"$|^'(?P<s>(?:[^'\\]|\\.)*)'$""", re.S)
+
+
+def _string_value(expr: str) -> str | None:
+    match = _STRING_RE.match(expr.strip())
+    if not match:
+        return None
+    value = match.group("d") if match.group("d") is not None else match.group("s")
+    return value.replace("\\/", "/").replace('\\"', '"').replace("\\'", "'")
+
+
+def _template_parts(expr: str) -> list[tuple[str, str]] | None:
+    """`a${x}b` -> [('lit','a'), ('dyn','x'), ('lit','b')]; None if the
+    expression is not exactly one template literal."""
+    expr = expr.strip()
+    if len(expr) < 2 or expr[0] != "`":
+        return None
+    parts: list[tuple[str, str]] = []
+    literal: list[str] = []
+    index = 1
+    while index < len(expr):
+        char = expr[index]
+        if char == "\\" and index + 1 < len(expr):
+            literal.append(expr[index + 1])
+            index += 2
+            continue
+        if char == "`":
+            if expr[index + 1:].strip():
+                return None  # trailing code: not a plain template
+            parts.append(("lit", "".join(literal)))
+            return parts
+        if char == "$" and expr[index + 1:index + 2] == "{":
+            inner, index = _scan_braces(expr, index + 2)
+            parts.append(("lit", "".join(literal)))
+            literal = []
+            parts.append(("dyn", inner.strip()))
+            continue
+        literal.append(char)
+        index += 1
+    return None
+
+
+def _eval_url_expr(expr: str) -> tuple[str, list[str], bool] | None:
+    """Evaluate a JS URL expression to (skeleton, param_names, dynamic).
+
+    Literal parts are kept verbatim; each dynamic part becomes {param}
+    (named from the expression when it is a plain identifier chain).
+    `dynamic` is True when the skeleton cannot be trusted as a complete
+    path: a dynamic base/prefix, a partial-segment dynamic part, or
+    adjacent dynamic parts. None when there is no literal API-shaped
+    part at all - a bare variable is not an endpoint we may invent.
+    """
+    expr = (expr or "").strip()
+    if not expr:
+        return None
+    if expr.startswith("(") and expr.endswith(")"):
+        inner, end = _scan_balanced(expr, 1)
+        if end == len(expr):
+            return _eval_url_expr(inner)
+    pieces: list[tuple[str, str]] = []
+    for part in _split_top_level(expr, "+"):
+        if not part:
+            continue
+        literal = _string_value(part)
+        if literal is not None:
+            pieces.append(("lit", literal))
+            continue
+        template = _template_parts(part)
+        if template is not None:
+            pieces.extend(template)
+            continue
+        # encodeURIComponent(x) / String(x): the dynamic value inside.
+        wrapped = re.match(r"^(?:encodeURIComponent|encodeURI|String)\s*\(", part)
+        if wrapped:
+            inner, _end = _scan_balanced(part, wrapped.end())
+            pieces.append(("dyn", inner.strip()))
+            continue
+        pieces.append(("dyn", part))
+    if not any(kind == "lit" and value for kind, value in pieces):
+        return None
+    skeleton_parts: list[str] = []
+    params: list[str] = []
+    dynamic = False
+    for position, (kind, value) in enumerate(pieces):
+        if kind == "lit":
+            skeleton_parts.append(value)
+            continue
+        params.append(_param_name(value))
+        before = skeleton_parts[-1] if skeleton_parts else ""
+        after = pieces[position + 1][1] if position + 1 < len(pieces) \
+            and pieces[position + 1][0] == "lit" else ""
+        if position == 0 or not before:
+            dynamic = True  # dynamic base: host/prefix unknown
+        elif not before.endswith("/") and not before.endswith("=") \
+                and not before.endswith("&") and not before.endswith("?"):
+            dynamic = True  # partial segment: /api/user-{id}
+        if after and not after.startswith(("/", "?", "&", "#")):
+            dynamic = True  # dynamic part glued to more literal text
+        if position + 1 < len(pieces) and pieces[position + 1][0] == "dyn":
+            dynamic = True  # adjacent dynamics: shape unknowable
+        skeleton_parts.append("{param}")
+    skeleton = "".join(skeleton_parts).replace(" ", "")
+    return skeleton, params, dynamic
+
+
+def _config_value(config: str, *keys: str) -> str:
+    """The raw value expression for a key in a JS object literal."""
+    for key in keys:
+        match = re.search(rf"""(?:^|[,{{])\s*["']?{key}["']?\s*:\s*""", config)
+        if match:
+            rest = config[match.end():]
+            return _split_top_level(rest, ",")[0].strip().rstrip("}").strip()
+    return ""
+
+
+def _method_from(expr: str, default: str = "get") -> str:
+    value = _string_value(expr or "")
+    if value and value.lower() in HTTP_METHODS:
+        return value.lower()
+    return default
+
+
+def from_js(text: str, *, host: str, file: str, origin: str = "in_scope",
+            scheme: str = "https") -> list[Endpoint]:
+    """Calls and literals inside a bundle, each with its source class.
+
+    The method is only taken when the code states it; a bare literal is
+    recorded as GET rather than an invented verb. Dynamic URL skeletons
+    are recorded as dynamic_candidate rows for manual recheck.
+    """
     found: list[Endpoint] = []
-    for match in _JS_CALL_RE.finditer(text):
-        method = (match.group("axios_method") or "").lower()
-        if not method:
-            window = text[match.end(): match.end() + 240].split(";")[0]
-            stated = _JS_METHOD_RE.search(window)
-            method = stated.group("method").lower() if stated else "get"
-        path = (match.group("path_d") or match.group("path_s")
-                or match.group("path_t") or "").replace(" ", "")
+    seen_keys: set[str] = set()
+
+    def add(*, path: str, method: str, source_class: str, offset: int,
+            params: Iterable[str] = (), dynamic: bool = False) -> None:
         target_host = host
+        endpoint_origin = origin
         if "://" in path:
             parts = urlsplit(path)
             target_host = (parts.hostname or host).lower()
-            if target_host != host:
-                origin = "external"
-            path = parts.path + (f"?{parts.query}" if parts.query else "")
-        if _is_static(path):
-            continue
-        # A fetch() to a normal page route is navigation, not an API
-        # endpoint. Only API-shaped paths count here; page routes are
-        # already in the page inventory.
-        if not API_PATH_RE.search(path):
-            continue
-        found.append(
-            _endpoint(
-                host=target_host, path=path, method=method,
-                discovery=DiscoveryMethod.JS_LITERAL,
-                klass=IndicatorClass.CONTENT, ref=f"{file}#{_line(text, match.start())}",
-                origin=origin,
-            )
+            if target_host != host.lower().split(":")[0]:
+                endpoint_origin = "external"
+            # Keep the full URL: scheme and port are endpoint identity
+            # (stripping to the path reinvented https://host:443 for an
+            # http://host:8080 call).
+            if _is_static(parts.path) or not API_PATH_RE.search(parts.path):
+                return
+        if _is_static(path) or not API_PATH_RE.search(path):
+            return
+        if dynamic:
+            source_class = "dynamic_candidate"
+            if endpoint_origin == "in_scope" and (
+                    not path.startswith("/")
+                    or path.lstrip("/").startswith("{param}")):
+                # Dynamic base: the host itself is a guess.
+                endpoint_origin = "unknown"
+        notes = []
+        if dynamic:
+            notes.append(
+                "dynamic URL candidate from JS: skeleton only, needs "
+                "manual recheck - not a confirmed endpoint, never probed")
+        endpoint = _endpoint(
+            host=target_host, path=path, method=method,
+            discovery=DiscoveryMethod.JS_LITERAL,
+            klass=IndicatorClass.CONTENT,
+            ref=f"{file}#{_line(text, offset)}",
+            confidence=(Confidence.UNKNOWN if dynamic
+                        else Confidence.INFERRED),
+            params=params, origin=endpoint_origin, scheme=scheme,
+            source_class=source_class, dynamic_candidate=dynamic,
+            notes=notes,
         )
+        identity = (endpoint.key, endpoint.dynamic_candidate)
+        if identity in seen_keys:
+            return
+        seen_keys.add(identity)
+        found.append(endpoint)
+
+    for match in _CALL_SITE_RE.finditer(text):
+        kind = match.group("kind").lower().replace(" ", "")
+        inside, _end = _scan_balanced(text, match.end())
+        args = _split_top_level(inside) if inside.strip() else []
+        if not args:
+            continue
+        method = "get"
+        source_class = "fetch"
+        url_expr = ""
+        if kind == "fetch":
+            url_expr = args[0]
+            if len(args) > 1:
+                method = _method_from(_config_value(args[1], "method"))
+        elif kind.startswith("axios"):
+            source_class = "library"
+            verb = (match.group("axios_method") or "").lower()
+            if verb and verb != "request":
+                method = verb
+                url_expr = args[0]
+            elif args[0].lstrip().startswith("{"):
+                url_expr = _config_value(args[0], "url")
+                method = _method_from(_config_value(args[0], "method", "type"))
+            else:
+                url_expr = args[0]
+                if len(args) > 1:
+                    method = _method_from(_config_value(args[1], "method"))
+        elif kind.startswith("$") or kind.startswith("jquery"):
+            source_class = "library"
+            verb = (match.group("jq_method") or "").lower()
+            if verb == "ajax":
+                if args[0].lstrip().startswith("{"):
+                    url_expr = _config_value(args[0], "url")
+                    method = _method_from(
+                        _config_value(args[0], "method", "type"))
+                else:
+                    url_expr = args[0]
+                    if len(args) > 1:
+                        method = _method_from(
+                            _config_value(args[1], "method", "type"))
+            else:
+                method = "post" if verb == "post" else "get"
+                url_expr = args[0]
+        elif kind.endswith("open"):
+            # XMLHttpRequest.open(method, url). window.open(url) and
+            # friends have a non-method first argument: not an API call.
+            stated = _string_value(args[0])
+            if stated is None or stated.lower() not in HTTP_METHODS:
+                continue
+            if len(args) < 2:
+                continue
+            method = stated.lower()
+            source_class = "xhr"
+            url_expr = args[1]
+        evaluated = _eval_url_expr(url_expr)
+        if evaluated is None:
+            continue
+        skeleton, params, dynamic = evaluated
+        add(path=skeleton, method=method, source_class=source_class,
+            offset=match.start(), params=params, dynamic=dynamic)
+
     for match in _JS_LITERAL_RE.finditer(text):
         path = (match.group("path") or match.group("path_t") or "").replace(" ", "")
         if _is_static(path):
             continue
-        cleaned, _ = _clean_path(path)
-        if any(cleaned in e.key or path in e.raw_urls[0] for e in found):
+        cleaned, _params = _clean_path(path)
+        if any(cleaned in e.key for e in found):
             continue
-        found.append(
-            _endpoint(
-                host=host, path=path, method="get",
-                discovery=DiscoveryMethod.JS_LITERAL,
-                klass=IndicatorClass.CONTENT, ref=f"{file}#{_line(text, match.start())}",
-                origin=origin,
-            )
-        )
+        add(path=path, method="get", source_class="static_string",
+            offset=match.start())
     return found
 
 
@@ -277,7 +648,8 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
         method = form.get("method") or "get"
         # Form actions resolve against the page (RFC 3986), so a
         # relative action="api/login" on /ar/ is /ar/api/login.
-        path = urlsplit(resolve_url(page_url, action)).path or "/"
+        resolved = resolve_url(page_url, action)
+        path = urlsplit(resolved).path or "/"
         if not API_PATH_RE.search(path):
             # A normal page form (login/search) is a site page; its
             # inputs still enter the site parameter inventory via
@@ -285,8 +657,10 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
             continue
         found.append(
             _endpoint(
-                host=host, path=path, method=method,
+                host=host, path=resolved, method=method,
                 discovery=DiscoveryMethod.HTML_LINK,
+                origin=("external" if (urlsplit(resolved).hostname or host).lower()
+                        != host.lower().split(":")[0] else "in_scope"),
                 klass=IndicatorClass.CONTENT, ref=f"{page_url}#form",
                 params=form.get("params", []),
             )
@@ -294,45 +668,258 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
     return found
 
 
+def _resolve_ref(doc: dict, node):
+    """Local $ref resolution (#/components/...), bounded and cycle-safe."""
+    seen = 0
+    while isinstance(node, dict) and isinstance(node.get("$ref"), str) \
+            and node["$ref"].startswith("#/") and seen < 8:
+        target = doc
+        for part in node["$ref"][2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if not isinstance(target, dict) or part not in target:
+                return node
+            target = target[part]
+        merged = dict(target) if isinstance(target, dict) else target
+        if isinstance(merged, dict):
+            for key, value in node.items():
+                if key != "$ref":
+                    merged.setdefault(key, value)
+        node = merged
+        seen += 1
+    return node
+
+
+def _openapi_servers(doc: dict, *, spec_url: str, host: str) -> list[dict]:
+    """Server bases from OpenAPI 3 `servers` or Swagger 2 host/basePath.
+
+    Each entry: {url, scheme, host, port, base_path, unresolved}.
+    Server variables take their declared default (enum first value as a
+    fallback); a variable with neither stays {var} and marks the server
+    unresolved - its endpoints are documented, never probed. Relative
+    server URLs resolve against the spec URL, preserving scheme/host/
+    port in endpoint identity (phase-1 point 5)."""
+    servers: list[dict] = []
+
+    def add(raw_url: str, variables: dict | None = None) -> None:
+        url = str(raw_url or "").strip()
+        unresolved = False
+        for name, spec in (variables or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            value = spec.get("default")
+            if value is None and spec.get("enum"):
+                value = spec["enum"][0]
+            if value is None:
+                unresolved = True
+                continue
+            url = url.replace("{" + str(name) + "}", str(value))
+        if "{" in url:
+            unresolved = True
+        if not url:
+            url = "/"
+        if url.startswith("//"):
+            scheme = urlsplit(spec_url).scheme or "https"
+            url = f"{scheme}:{url}"
+        elif "://" not in url:
+            # Relative to the spec document's origin (or the host the
+            # spec was fetched from when spec_url is not a URL).
+            base = spec_url if "://" in (spec_url or "") else f"https://{host}/"
+            url = resolve_url(base, url)
+        parts = urlsplit(url)
+        servers.append({
+            "url": url,
+            "scheme": parts.scheme or "https",
+            "host": (parts.hostname or host).lower(),
+            "port": parts.port,
+            "base_path": (parts.path or "").rstrip("/"),
+            "unresolved": unresolved,
+        })
+
+    raw_servers = doc.get("servers")
+    if isinstance(raw_servers, list) and raw_servers:
+        for server in raw_servers:
+            if isinstance(server, dict):
+                add(server.get("url", "/"), server.get("variables") or {})
+    elif doc.get("host") or doc.get("basePath") or doc.get("schemes"):
+        # Swagger 2.0: schemes + host[:port] + basePath.
+        swagger_host = str(doc.get("host") or host)
+        base_path = str(doc.get("basePath") or "")
+        schemes = doc.get("schemes") or [urlsplit(spec_url).scheme or "https"]
+        for scheme in schemes:
+            add(f"{scheme}://{swagger_host}{base_path}")
+    if not servers:
+        parts = urlsplit(spec_url) if "://" in (spec_url or "") else None
+        servers.append({
+            "url": f"{parts.scheme}://{parts.netloc}" if parts else f"https://{host}",
+            "scheme": parts.scheme if parts else "https",
+            "host": (parts.hostname if parts else host).lower(),
+            "port": parts.port if parts else None,
+            "base_path": "",
+            "unresolved": False,
+        })
+    # Exact-duplicate servers only are dropped.
+    unique: list[dict] = []
+    seen: set[str] = set()
+    for server in servers:
+        if server["url"] not in seen:
+            seen.add(server["url"])
+            unique.append(server)
+    return unique
+
+
+def _security_schemes(doc: dict) -> dict[str, str]:
+    """scheme name -> "type:scheme/in" description, OpenAPI 3 + Swagger 2."""
+    raw = (doc.get("components", {}) or {}).get("securitySchemes") or {}
+    if not raw:
+        raw = doc.get("securityDefinitions") or {}
+    schemes: dict[str, str] = {}
+    for name, spec in raw.items():
+        spec = _resolve_ref(doc, spec) if isinstance(spec, dict) else {}
+        if not isinstance(spec, dict):
+            schemes[str(name)] = ""
+            continue
+        kind = str(spec.get("type") or "")
+        detail = str(spec.get("scheme") or spec.get("in") or spec.get("flow") or "")
+        schemes[str(name)] = f"{kind}:{detail}" if detail else kind
+    return schemes
+
+
+def _operation_params(doc: dict, operation: dict, shared: list) -> tuple[list[str], dict[str, str]]:
+    """Parameter names + "name:in" detail, $refs resolved."""
+    names: list[str] = []
+    detail: dict[str, str] = {}
+    for raw in [*shared, *(operation.get("parameters") or [])]:
+        param = _resolve_ref(doc, raw)
+        if not isinstance(param, dict) or not param.get("name"):
+            continue
+        name = str(param["name"])
+        if name not in names:
+            names.append(name)
+        detail[name] = str(param.get("in") or "")
+    return names, detail
+
+
+def _request_body_params(doc: dict, operation: dict) -> tuple[list[str], str]:
+    """(body parameter names, content types) from requestBody / Swagger
+    body+formData parameters. Schema property names are real parameters
+    the endpoint accepts; "body" itself is kept as the marker."""
+    names: list[str] = []
+    content_types: list[str] = []
+    body = _resolve_ref(doc, operation.get("requestBody") or {})
+    if isinstance(body, dict):
+        content = body.get("content") or {}
+        if isinstance(content, dict):
+            content_types = sorted(content.keys())
+            for media in content.values():
+                if not isinstance(media, dict):
+                    continue
+                schema = _resolve_ref(doc, media.get("schema") or {})
+                if isinstance(schema, dict):
+                    for prop in (schema.get("properties") or {}):
+                        if prop not in names:
+                            names.append(str(prop))
+    if content_types and "body" not in names:
+        names.append("body")
+    return names, ",".join(content_types)
+
+
 def from_openapi(doc: dict[str, Any], *, host: str, spec_url: str) -> list[Endpoint]:
-    """The spec is the strongest single source: it states method, params and security."""
+    """The spec is the strongest single source: servers (with variables),
+    paths/methods, parameters, requestBody and securitySchemes.
+
+    Endpoint identity carries the *server's* scheme/host/port, not the
+    spec host's. A server on another host is recorded with origin
+    "unknown" here; the API stage's uniform scope classification then
+    decides in-scope vs external, and external servers are documented
+    only - never probed (phase-1 point 4)."""
     found: list[Endpoint] = []
     paths = doc.get("paths") or {}
-    schemes = list((doc.get("components", {}).get("securitySchemes") or {}).keys())
-    if not schemes:
-        schemes = [s for s in (doc.get("securityDefinitions") or {}).keys()]
-    global_security = doc.get("security") or []
-    for path, operations in paths.items():
+    schemes = _security_schemes(doc)
+    global_security = doc.get("security")
+    spec_host = (urlsplit(spec_url).hostname or host).lower() \
+        if "://" in (spec_url or "") else host.lower().split(":")[0]
+    doc_servers = _openapi_servers(doc, spec_url=spec_url, host=host)
+    for path, raw_operations in paths.items():
+        operations = _resolve_ref(doc, raw_operations)
         if not isinstance(operations, dict):
             continue
-        shared_params = [
-            p.get("name") for p in operations.get("parameters", []) if isinstance(p, dict) and p.get("name")
-        ]
-        for method, operation in operations.items():
-            if method.lower() not in HTTP_METHODS or not isinstance(operation, dict):
+        shared_params = operations.get("parameters") or []
+        path_servers = operations.get("servers")
+        for method, raw_operation in operations.items():
+            if method.lower() not in HTTP_METHODS:
                 continue
-            params = list(shared_params)
-            params += [
-                p.get("name") for p in operation.get("parameters", []) if isinstance(p, dict) and p.get("name")
-            ]
-            body = operation.get("requestBody") or {}
-            if isinstance(body, dict) and body.get("content"):
-                params.append("body")
+            operation = _resolve_ref(doc, raw_operation)
+            if not isinstance(operation, dict):
+                continue
+            params, param_detail = _operation_params(doc, operation, shared_params)
+            for template_name in re.findall(r"\{([A-Za-z_][\w.-]*)\}", path):
+                if template_name not in params:
+                    params.append(template_name)
+                    param_detail.setdefault(template_name, "path")
+            body_params, body_types = _request_body_params(doc, operation)
+            for name in body_params:
+                if name not in params:
+                    params.append(name)
+            # Swagger 2 body/formData parameters ride in `parameters`.
             security = operation.get("security", global_security)
-            auth = "required" if security else "none"
+            required_schemes: list[str] = []
+            if isinstance(security, list):
+                for requirement in security:
+                    if isinstance(requirement, dict):
+                        required_schemes.extend(str(k) for k in requirement)
+            auth = "required" if required_schemes else "none"
             shape: dict[str, str] = {}
-            for status, response in (operation.get("responses") or {}).items():
+            for status, raw_response in (operation.get("responses") or {}).items():
+                response = _resolve_ref(doc, raw_response)
                 if isinstance(response, dict) and response.get("content"):
                     shape[str(status)] = ",".join(sorted(response["content"].keys()))
-            found.append(
-                _endpoint(
-                    host=host, path=path, method=method,
-                    discovery=DiscoveryMethod.OPENAPI,
-                    klass=IndicatorClass.EXTERNAL, ref=spec_url,
-                    confidence=Confidence.INFERRED, params=params, auth=auth,
-                    response_shape=shape,
+                elif isinstance(response, dict) and response.get("schema"):
+                    shape.setdefault(str(status), "application/json")
+            if param_detail:
+                shape["parameters"] = ",".join(
+                    f"{name}:{where}" if where else name
+                    for name, where in sorted(param_detail.items()))
+            if body_types:
+                shape["request_body"] = body_types
+            if required_schemes:
+                shape["security_schemes"] = ",".join(
+                    f"{name}={schemes.get(name, '')}" if schemes.get(name) else name
+                    for name in sorted(set(required_schemes)))
+            elif schemes:
+                shape["security_schemes_available"] = ",".join(sorted(schemes))
+            servers = doc_servers
+            op_servers = operation.get("servers") or path_servers
+            if isinstance(op_servers, list) and op_servers:
+                servers = _openapi_servers(
+                    {"servers": op_servers}, spec_url=spec_url, host=host)
+            for server in servers:
+                full_path = f"{server['base_path']}{path if path.startswith('/') else '/' + path}"
+                netloc = server["host"]
+                if server["port"]:
+                    netloc = f"{netloc}:{server['port']}"
+                url = f"{server['scheme']}://{netloc}{full_path}"
+                notes = [f"openapi server: {server['url']}"]
+                if server["host"] != spec_host:
+                    notes.append(
+                        "server host differs from spec host: scope "
+                        "classification decides probing; an external "
+                        "server is documented only, never probed")
+                if server["unresolved"]:
+                    notes.append(
+                        "server variable unresolved: documented only, "
+                        "never probed")
+                found.append(
+                    _endpoint(
+                        host=server["host"], path=url, method=method,
+                        discovery=DiscoveryMethod.OPENAPI,
+                        klass=IndicatorClass.EXTERNAL, ref=spec_url,
+                        confidence=Confidence.INFERRED, params=params,
+                        auth=auth, response_shape=dict(shape),
+                        origin=("in_scope" if server["host"] == spec_host
+                                else "unknown"),
+                        scheme=server["scheme"], notes=notes,
+                    )
                 )
-            )
     return found
 
 
@@ -494,12 +1081,20 @@ def top_keys(body: str, *, limit: int = 12) -> list[str]:
 
 
 def merge(endpoints: Iterable[Endpoint]) -> list[Endpoint]:
-    """One row per endpoint identity, with every class that saw it."""
+    """One row per endpoint identity, with every class that saw it.
+
+    Identity is recomputed from the raw URL when one is known, so a
+    legacy/hand-built key (`GET /api/users`) merges with the current
+    scheme+host+port identity instead of forming a second row, and the
+    same path on two hosts stays two rows."""
     merged: dict[str, Endpoint] = {}
     for endpoint in endpoints:
+        endpoint = endpoint.model_copy(deep=True)
+        if endpoint.raw_urls:
+            endpoint.key = endpoint_key(endpoint.raw_urls[0], endpoint.method)
         existing = merged.get(endpoint.key)
         if existing is None:
-            merged[endpoint.key] = endpoint.model_copy(deep=True)
+            merged[endpoint.key] = endpoint
             continue
         for url in endpoint.raw_urls:
             if url not in existing.raw_urls:
@@ -511,14 +1106,59 @@ def merge(endpoints: Iterable[Endpoint]) -> list[Endpoint]:
             if indicator.name not in {i.name for i in existing.indicators}:
                 existing.indicators.append(indicator)
         existing.params = sorted({*existing.params, *endpoint.params})
-        existing.auth = existing.auth or endpoint.auth
+        for note in endpoint.notes:
+            if note not in existing.notes:
+                existing.notes.append(note)
+        # Point 8: probe evidence outranks a spec declaration, and the
+        # declaration is preserved as spec_auth instead of overwriting
+        # what a real response proved. An authenticated success proves
+        # nothing about the requirement, so a declared requirement
+        # survives it; it never becomes "none".
+        for candidate in (existing, endpoint):
+            if candidate.auth and not candidate.auth_evidence:
+                existing.response_shape.setdefault("spec_auth", candidate.auth)
+        probed = next((c for c in (endpoint, existing)
+                       if c.probe_status == "probed" and c.auth_evidence), None)
+        if probed is not None:
+            existing.auth_evidence = probed.auth_evidence
+            existing.auth_context = probed.auth_context
+            existing.probe_status = "probed"
+            if probed.auth_evidence == "unauthenticated_success":
+                existing.auth = "none"
+            elif probed.auth_evidence == "authentication_required":
+                existing.auth = "required"
+            elif not existing.auth:
+                existing.auth = probed.auth or "unknown"
+        else:
+            existing.auth = existing.auth or endpoint.auth
+            rank_probe = {"probed": 3, "failed": 2}
+            if rank_probe.get(endpoint.probe_status, 1) > \
+                    rank_probe.get(existing.probe_status, 1):
+                existing.probe_status = endpoint.probe_status
+                existing.auth_context = endpoint.auth_context or existing.auth_context
+                existing.auth_evidence = endpoint.auth_evidence or existing.auth_evidence
+        # Point 14: a concrete sighting resolves a dynamic skeleton;
+        # a dynamic sighting never downgrades a concrete endpoint.
+        if existing.dynamic_candidate and not endpoint.dynamic_candidate:
+            existing.dynamic_candidate = False
+            existing.source_class = endpoint.source_class or existing.source_class
+            existing.notes.append(
+                "dynamic JS candidate resolved by a concrete sighting")
+        elif not existing.source_class:
+            existing.source_class = endpoint.source_class
         for key, value in endpoint.response_shape.items():
             existing.response_shape.setdefault(key, value)
-        if endpoint.origin == "external":
-            existing.origin = "external"
+        # The more restrictive class wins a merge: an endpoint seen as
+        # external/unknown is never upgraded to in-scope by a second
+        # sighting (the stage reclassifies uniformly afterwards anyway).
+        rank = {"in_scope": 0, "unknown": 1, "external": 2}
+        if rank.get(endpoint.origin, 1) > rank.get(existing.origin, 1):
+            existing.origin = endpoint.origin
     for endpoint in merged.values():
         classes = endpoint.independent_classes()
-        if len(classes) >= 2:
+        if endpoint.dynamic_candidate:
+            endpoint.confidence = Confidence.UNKNOWN
+        elif len(classes) >= 2:
             endpoint.confidence = Confidence.CONFIRMED
         elif len(classes) == 1:
             endpoint.confidence = Confidence.INFERRED
@@ -545,7 +1185,10 @@ def probe_plan(
     a badly written endpoint, and "does it exist" does not need one. The
     operator's `api_probe_methods` decides which read methods are allowed, and
     anything outside GET/HEAD is refused here rather than filtered later.
+    A dynamic JS candidate (point 14) is a skeleton, not a URL: never probed.
     """
+    if getattr(endpoint, "dynamic_candidate", False):
+        return None
     allowed = {m.strip().upper() for m in (methods or ["GET", "HEAD"]) if m.strip()}
     allowed &= {"GET", "HEAD"}
     if endpoint.method.upper() not in allowed:
@@ -556,31 +1199,87 @@ def probe_plan(
     return ProbePlan(concrete, endpoint.method.upper(), "read-only existence and auth check")
 
 
+#: Redirect targets that mean "log in first", as path segments.
+_LOGIN_REDIRECT_RE = re.compile(
+    r"/(?:login|log-in|signin|sign-in|auth|oauth2?|sso)(?:/|$|\?)", re.I)
+
+
 def classify_probe(
     *,
     status_code: int,
     headers: dict[str, str],
     content_type: str,
     body: str = "",
+    auth_sent: bool | None = None,
+    redirect_chain: Iterable[dict] = (),
 ) -> tuple[str, dict[str, str], list[str]]:
-    """(auth requirement, response shape, methods the endpoint advertises)."""
+    """(auth evidence, response shape, methods the endpoint advertises).
+
+    Point 8: a 2xx is not "no auth" - the request may have carried the
+    config Cookie/Authorization. The evidence value separates what was
+    sent from what the response proved:
+
+      * authentication_required - 401/403, a WWW-Authenticate (or kin)
+        challenge header, or a redirect to a login path;
+      * unauthenticated_success - 2xx and no auth was sent;
+      * authenticated_success - 2xx with auth sent (requirement unknown:
+        the endpoint may well require exactly that auth);
+      * unknown - anything else, including a 2xx whose auth context the
+        caller cannot state (auth_sent=None).
+    """
     lowered = {k.lower(): v for k, v in headers.items()}
     shape = {"status": str(status_code), "content_type": content_type.split(";")[0].strip()}
     keys = top_keys(body)
     if keys:
         shape["top_keys"] = ",".join(keys)
     methods = [m.strip().upper() for m in (lowered.get("allow", "") or "").split(",") if m.strip()]
-    if status_code in (401, 403) or any(h in lowered for h in _AUTH_CHALLENGE_HEADERS):
-        auth = "required"
+    location = lowered.get("location", "") or ""
+    login_redirect = bool(
+        300 <= status_code < 400 and location
+        and _LOGIN_REDIRECT_RE.search(urlsplit(location).path))
+    # A followed redirect into a login page ends as a 200 login form;
+    # the chain is the evidence, not the final status.
+    for hop in redirect_chain or ():
+        target = str((hop or {}).get("to") or "")
+        if target and _LOGIN_REDIRECT_RE.search(urlsplit(target).path):
+            login_redirect = True
+            location = location or target
+            break
+    if status_code in (401, 403) or login_redirect or \
+            any(h in lowered for h in _AUTH_CHALLENGE_HEADERS):
+        evidence = "authentication_required"
     elif 200 <= status_code < 300:
-        auth = "none"
-    elif status_code == 404:
-        auth = "unknown"
+        if auth_sent is True:
+            evidence = "authenticated_success"
+        elif auth_sent is False:
+            evidence = "unauthenticated_success"
+        else:
+            evidence = "unknown"
     else:
-        auth = "unknown"
+        evidence = "unknown"
+    shape["auth_evidence"] = evidence
+    shape["auth_context"] = (
+        "authenticated" if auth_sent is True
+        else "unauthenticated" if auth_sent is False else "unknown")
+    if login_redirect:
+        shape["login_redirect"] = location[:200]
     if "www-authenticate" in lowered:
         shape["challenge"] = lowered["www-authenticate"].split(",")[0][:60]
-    return auth, shape, methods
+    return evidence, shape, methods
+
+
+def auth_requirement(evidence: str, declared: str = "") -> str:
+    """Requirement summary from probe evidence (+ any spec declaration).
+
+    Only unauthenticated success earns "none". Authenticated success
+    keeps a declared requirement, else "unknown" - never "none"."""
+    if evidence == "unauthenticated_success":
+        return "none"
+    if evidence == "authentication_required":
+        return "required"
+    if evidence == "authenticated_success":
+        return declared if declared in ("required", "none") else "unknown"
+    return declared or "unknown"
 
 
 def spec_probe_urls(base_url: str, *, limit: int = 3) -> list[str]:

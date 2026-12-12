@@ -60,36 +60,104 @@ def read(path: str | Path | None = None) -> list[dict]:
     return rows
 
 
+def _int(row: dict, *keys: str) -> int:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return 0
+
+
 def summarise(rows: list[dict], *, today: str | None = None) -> dict:
-    """Counts the operator can check: calls, failures, tokens, per kind."""
+    """Counts the operator can check: calls, failures, tokens, per kind.
+
+    Unified accounting (phase-3 point 18): every row is one model call
+    with purpose/kinds/stage/model; provider-reported token totals are
+    summed apart from local estimates, never blended into one number
+    that looks measured. Legacy rows (prompt_tokens/provider_tokens
+    only) still summarise, as estimates/provider-prompt respectively.
+    """
     day = today or datetime.now(timezone.utc).date().isoformat()
     by_kind: dict[str, int] = {}
     by_status: dict[str, int] = {}
     by_model: dict[str, int] = {}
+    by_purpose: dict[str, int] = {}
+    by_stage: dict[str, int] = {}
     prompt = provider = 0
     cached = thoughts = 0
     latency_ms = 0.0
     todays = 0
+    totals = {
+        "input_tokens_estimated": 0,
+        "output_tokens_estimated": 0,
+        "total_tokens_estimated": 0,
+        "input_tokens_provider": 0,
+        "output_tokens_provider": 0,
+        "total_tokens_provider": 0,
+        "charged_tokens": 0,
+        "provider_calls": 0,
+        "estimated_only_calls": 0,
+        "generate_calls": 0,
+        "count_token_calls": 0,
+    }
     for row in rows:
         kind = str(row.get("kind") or "unknown")
         status = str(row.get("status") or "unknown")
         model = str(row.get("model") or "unknown")
+        purpose = str(row.get("purpose") or kind)
+        stage = str(row.get("stage") or "")
         by_kind[kind] = by_kind.get(kind, 0) + 1
         by_status[status] = by_status.get(status, 0) + 1
         by_model[model] = by_model.get(model, 0) + 1
+        by_purpose[purpose] = by_purpose.get(purpose, 0) + 1
+        if stage:
+            by_stage[stage] = by_stage.get(stage, 0) + 1
         prompt += int(row.get("prompt_tokens") or 0)
-        provider += int(row.get("provider_tokens") or 0)
+        provider += _int(row, "provider_tokens", "input_tokens_provider",
+                         "prompt_tokens_provider")
         cached += int(row.get("cached_tokens") or 0)
         thoughts += int(row.get("thoughts_tokens") or 0)
         latency_ms += float(row.get("latency_ms") or 0)
         if str(row.get("ts") or "").startswith(day):
             todays += 1
+        totals["input_tokens_estimated"] += _int(
+            row, "input_tokens_estimated", "prompt_tokens")
+        totals["output_tokens_estimated"] += _int(
+            row, "output_tokens_estimated", "output_tokens_counted")
+        total_est = _int(row, "total_tokens_estimated")
+        if not total_est:
+            total_est = (_int(row, "input_tokens_estimated", "prompt_tokens")
+                         + _int(row, "output_tokens_estimated",
+                                "output_tokens_counted"))
+        totals["total_tokens_estimated"] += total_est
+        totals["input_tokens_provider"] += _int(
+            row, "input_tokens_provider", "prompt_tokens_provider",
+            "provider_tokens")
+        totals["output_tokens_provider"] += _int(row, "output_tokens_provider")
+        totals["total_tokens_provider"] += _int(row, "total_tokens_provider")
+        charged = _int(row, "charged_tokens")
+        if not charged and purpose != "count_tokens":
+            charged = (_int(row, "input_tokens_estimated", "prompt_tokens")
+                       + _int(row, "output_reserve_tokens", "output_cap"))
+        totals["charged_tokens"] += charged
+        if row.get("tokens_source") == "provider" or _int(
+                row, "total_tokens_provider", "input_tokens_provider",
+                "prompt_tokens_provider", "provider_tokens"):
+            totals["provider_calls"] += 1
+        else:
+            totals["estimated_only_calls"] += 1
+        if purpose == "count_tokens":
+            totals["count_token_calls"] += 1
+        else:
+            totals["generate_calls"] += 1
     return {
         "calls": len(rows),
         "calls_today": todays,
         "by_kind": dict(sorted(by_kind.items())),
         "by_status": dict(sorted(by_status.items())),
         "by_model": dict(sorted(by_model.items())),
+        "by_purpose": dict(sorted(by_purpose.items())),
+        "by_stage": dict(sorted(by_stage.items())),
         "prompt_tokens": prompt,
         "provider_tokens": provider,
         "cached_tokens": cached,
@@ -97,4 +165,5 @@ def summarise(rows: list[dict], *, today: str | None = None) -> dict:
         "latency_ms": round(latency_ms, 1),
         "first": rows[0].get("ts") if rows else "",
         "last": rows[-1].get("ts") if rows else "",
+        **totals,
     }

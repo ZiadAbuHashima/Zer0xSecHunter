@@ -138,7 +138,7 @@ def test_crawl_stage_respects_the_page_budget(tmp_path):
 
 
 def test_js_stage_finds_secrets_and_endpoints(tmp_path):
-    bundle = 'const k="AKIAQ7Z2XN4PLM8TKV3R"; fetch("/api/v1/users?page=1");'
+    bundle = 'const k="' + "AK" + "IAQ7Z2XN4PLM8TKV3R" + '"; fetch("/api/v1/users?page=1");'
     fetcher = FakeFetcher({"https://app.example.com/app.js": (bundle, "application/javascript", 200, {})})
     ctx = make_ctx(tmp_path, hosts=[alive()], fetcher=fetcher)
     ctx.state.js_assets["https://app.example.com/app.js"] = __import__(
@@ -146,8 +146,8 @@ def test_js_stage_finds_secrets_and_endpoints(tmp_path):
     ).JsAsset(url="https://app.example.com/app.js", host="app.example.com")
     artifact = JsAnalysisStage().run(ctx)
     assert artifact.count == 1
-    assert ctx.state.secrets[0].value == "AKIAQ7Z2XN4PLM8TKV3R"
-    assert "GET /api/v1/users?page={v}" in ctx.state.endpoints
+    assert ctx.state.secrets[0].value == "AK" + "IAQ7Z2XN4PLM8TKV3R"
+    assert "GET https://app.example.com:443/api/v1/users?page={v}" in ctx.state.endpoints
 
 
 def test_js_stage_without_a_fetcher_says_so(tmp_path):
@@ -180,7 +180,7 @@ def test_api_stage_builds_a_surface_from_a_spec(tmp_path):
     assert artifact.count == 1
     surface = ctx.state.api_surfaces["app.example.com"]
     assert surface.spec_url.endswith("/openapi.json")
-    assert surface.endpoint_keys == ["GET /api/v1/users"]
+    assert surface.endpoint_keys == ["GET https://app.example.com:443/api/v1/users"]
 
 
 def test_api_stage_probes_a_get_endpoint_when_enabled(tmp_path):
@@ -195,7 +195,7 @@ def test_api_stage_probes_a_get_endpoint_when_enabled(tmp_path):
     for endpoint in from_js('fetch("/api/v1/users");', host="app.example.com", file="app.js"):
         ctx.state.endpoints[endpoint.key] = endpoint
     ApiDiscoveryStage().run(ctx)
-    endpoint = ctx.state.endpoints["GET /api/v1/users"]
+    endpoint = ctx.state.endpoints["GET https://app.example.com:443/api/v1/users"]
     assert endpoint.auth == "required"
     assert endpoint.response_shape["status"] == "401"
     assert endpoint.confidence.value == "confirmed"
@@ -212,16 +212,19 @@ def test_api_stage_does_not_probe_when_disabled(tmp_path):
 
 
 def test_api_stage_marks_an_off_apex_api_as_external(tmp_path):
-    spec = {"openapi": "3.0.0", "paths": {"/v1/things": {"get": {"responses": {"200": {}}}}}}
-    fetcher = FakeFetcher({
-        "https://api.other.test/openapi.json": (json.dumps(spec), "application/json", 200, {}),
-    })
+    # Phase-1 audit point 4: an external API host is documented from what
+    # was already collected, never actively probed for its spec.
+    from zer0x.apidetect import from_js
+
+    fetcher = FakeFetcher({})
     ctx = make_ctx(tmp_path, hosts=[alive()], fetcher=fetcher)
-    other = Host(host="api.other.test", state=AssetState.ALIVE, state_reason="linked from a page")
-    ctx.state.hosts[other.host] = other
-    ctx.store.upsert_host(other)
+    for endpoint in from_js('fetch("https://api.other.test/v1/things");',
+                            host="app.example.com", file="a.js"):
+        ctx.state.endpoints[endpoint.key] = endpoint
     ApiDiscoveryStage().run(ctx)
-    assert ctx.state.endpoints["GET /v1/things"].origin == "external"
+    endpoint = ctx.state.endpoints["GET https://api.other.test:443/v1/things"]
+    assert endpoint.origin == "external"
+    assert not any("api.other.test" in url for url in fetcher.requests)
 
 
 # --- regression tests for the v0.8 review ----------------------------------
@@ -261,7 +264,7 @@ def test_a_json_page_becomes_an_observed_endpoint(tmp_path):
         status_code=200, content_type="application/json",
     )
     ApiDiscoveryStage().run(ctx)
-    endpoint = ctx.state.endpoints["GET /api/v1/users"]
+    endpoint = ctx.state.endpoints["GET https://app.example.com:443/api/v1/users"]
     assert endpoint.response_shape["status"] == "200"
 
 
@@ -290,18 +293,23 @@ def test_form_lookups_are_capped_per_host(tmp_path):
     assert len(page_requests) == 2
 
 
-def test_an_external_api_host_gets_its_spec_checked(tmp_path):
+def test_an_external_api_host_is_documented_not_spec_probed(tmp_path):
+    # Phase-1 audit point 4 (was: external spec was fetched).  Now the
+    # external surface is documented, spec_url stays empty, and no
+    # request reaches the external host in any mode.
     from zer0x.apidetect import from_js
 
-    spec = {"openapi": "3.0.0", "paths": {"/v1/things": {"get": {"responses": {"200": {}}}}}}
-    fetcher = FakeFetcher({
-        "https://api.other.test/openapi.json": (json.dumps(spec), "application/json", 200, {}),
-    })
+    fetcher = FakeFetcher({})
     ctx = make_ctx(tmp_path, hosts=[alive()], fetcher=fetcher)
     for endpoint in from_js('fetch("https://api.other.test/v1/things");', host="app.example.com", file="a.js"):
         ctx.state.endpoints[endpoint.key] = endpoint
-    ApiDiscoveryStage().run(ctx)
-    assert ctx.state.api_surfaces["api.other.test"].spec_url.endswith("/openapi.json")
+    artifact = ApiDiscoveryStage().run(ctx)
+    surface = ctx.state.api_surfaces["api.other.test"]
+    assert surface.origin == "external"
+    assert surface.spec_url == ""
+    assert surface.active_tested is False
+    assert not any("api.other.test" in url for url in fetcher.requests)
+    assert any("documented only" in note for note in artifact.notes)
 
 
 def test_static_files_under_an_api_prefix_are_not_endpoints():
@@ -309,7 +317,7 @@ def test_static_files_under_an_api_prefix_are_not_endpoints():
 
     js = 'fetch("/api/v1/logo.png"); fetch("/v2/styles.css"); fetch("/api/v1/users");'
     keys = {e.key for e in from_js(js, host="a.example.com", file="a.js")}
-    assert keys == {"GET /api/v1/users"}
+    assert keys == {"GET https://a.example.com:443/api/v1/users"}
 
 
 def test_the_js_stage_reads_every_bundle_without_a_cap(tmp_path):

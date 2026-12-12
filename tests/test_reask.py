@@ -25,7 +25,10 @@ class RecordingAi:
 
     def decide(self, request):
         self.requests.append(request)
-        return [dict(self.answer) for _ in request.items]
+        return [
+            {**self.answer, "item_id": request.item_id(i), "index": i}
+            for i in range(len(request.items))
+        ]
 
     def remedy(self, packet):
         return None

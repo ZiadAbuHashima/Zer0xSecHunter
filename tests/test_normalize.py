@@ -26,7 +26,7 @@ def test_slug_ids():
 def test_query_names_kept_values_dropped():
     a = endpoint_key("https://x.example.com/api/v1/users/1?page=2&limit=50")
     b = endpoint_key("https://x.example.com/api/v1/users/77?limit=10&page=3")
-    assert a == b == "GET /api/v1/users/{int}?limit={v}&page={v}"
+    assert a == b == "GET https://x.example.com:443/api/v1/users/{int}?limit={v}&page={v}"
 
 
 def test_method_is_part_of_identity():

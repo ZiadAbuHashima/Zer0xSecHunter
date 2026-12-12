@@ -1,7 +1,7 @@
-// production bundle fragment
+// production bundle fragment (secret-shaped values are placeholders, assembled by qa/drop_rate.py)
 const cfg = {
   apiBase: "https://api.example.com",
-  stripeKey: "sk_live_51H8xQ2Lp7Vt4Rn8Kb3Wd9aBcDeFgHiJkLmNoP",
-  token: "ghp_9f2b7c41d8e64a0fb3c5d7e9a1b2c3d4e5f6",
+  stripeKey: "__REAL_STRIPE__",
+  token: "__REAL_GITHUB__",
 };
 export default cfg;

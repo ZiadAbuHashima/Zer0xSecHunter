@@ -1,4 +1,4 @@
-# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.9)
+# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.11)
 
 أداة سطر أوامر لفحص الاستطلاع (recon) على هدف **مصرّح به**، من أول
 التفويض لحد التقرير. بتشتغل على Kali Linux، وبتستخدم Gemini عشان تفرز
@@ -113,6 +113,33 @@ nmap -Pn --open -sV --version-light -T3 --max-retries 2 \
 المهلات القصيرة: اللي عمل timeout بس (مش مرفوض) بيُعاد فحصه مرة
 بمهلة أطول.
 
+**إعدادات nmap من `config.json`** (قسم `nmap`، اختياري — غيابه يعني
+الافتراضي فوق بالحرف، مفيش أي تغيير):
+
+```json
+{"nmap": {"profile": "service", "extra_args": ["-T4", "--max-retries", "1"]}}
+```
+
+- `profile`: ‏`safe` (الافتراضي: `-sV --version-light` على البورتات
+  المفتوحة بس) | `service` (كشف إصدارات أعمق:
+  `--version-intensity 7`، و`-O --osscan-limit` لو الصلاحيات تسمح
+  بـ raw sockets) | `vuln_opt_in` (بيضيف `--script vuln` — دي
+  probes فعلية مش بصمة بس، فمقفولة إلا لو طلبتها بالاسم).
+  الاسمين `nmap_profile` / `nmap_extra_args` مقبولين كبديل.
+- `extra_args`: **قايمة مسموحات (allowlist)** لضبط التوقيت/السرعة/
+  العمق بس (`-T0..-T5`، `--max-retries`، `--host-timeout`،
+  `--max-parallelism`، `--min-rate`/`--max-rate`،
+  `--version-intensity`، `-n`، `-6`، `-O`، `-v`...). أي حاجة تانية
+  بتترفض وقت تحميل الـconfig برسالة واضحة قبل ما أي هدف يتلمس:
+  تحويل المخرجات (`-oN`/`-oX`)، السكربتات (`--script` بمسار أو
+  غيره — الـ`vuln` من الـprofile بس)، قراءة أهداف من ملف (`-iL`)،
+  توسيع البورتات (`-p`/`--top-ports` — البورتات هي المفتوحة بس
+  دايمًا)، أهداف مكتوبة صراحة، spoofing/decoy/proxy. الأمر بيتنفذ
+  كـargv من غير shell، والـallowlist فوق ده.
+- الإعدادات الفعلية والأمر الفعلي لكل هوست بيتسجلوا في ملاحظات
+  مرحلة portscan وفي الـmanifest (الأوامر المنفذة)، والـprofile
+  والـextra_args في التقرير (`coverage.nmap`).
+
 **الدقة والتحذيرات:** أي مرحلة ترجع لمسار أضعف أو تخلص جزئيًا
 (subfinder/dnsx/naabu/httpx/katana/nmap مش موجود أو علّق، أو AI
 مطفي عشان config.yaml مش موجود) بتطبع سطر تحذير واضح وقتها، وسطر
@@ -198,6 +225,19 @@ python3 -m zer0x update        # أو: python3 update.py
 تحت `.zer0x/` ويكمل، و`--rollback` بيرجع لما قبل آخر تحديث،
 و`--check` بيقول فيه تحديث ولا لأ من غير ما يغيّر حاجة. مفيش
 فحص تحديث تلقائي مع كل تشغيلة — مفيش اتصال بالشبكة من وراك.
+
+**التحقق من مصدر التحديث:** لو فيه `origin` موجود أصلًا، التحديث
+بيتحقق **قبل أي fetch** إنه بيروح لـ
+`github.com/ZiadAbuHashima/Zer0xSecHunter` (صيغ https وssh، بـ`.git`
+أو من غيرها، كلها مقبولة ومتكافئة) وإن الفرع المحلي `main`. لو
+المصدر أو الفرع غلط، التحديث بيقف بسطر واحد واضح و**مفيش حاجة
+بتتلمس** (لا config ولا تشغيلات ولا refs). وكمان الـHEAD الجديد
+لازم يكون fast-forward من الحالي (مش تاريخ متفرع)، والـcommit قبل
+وبعد بيتسجلوا في `.zer0x/last-update.json` وبيتطبعوا. بصراحة:
+**مفيش توقيعات** — مفيش commits/tags موقعة منشورة، فمفيش تحقق
+توقيع بيتعمل ولا بيتخترع؛ الثقة على مصادقة git للنقل لـgithub.com
++ فحص الـorigin ده، واللي يقدر يغيّر الريبو أو الـgit config
+المحلي يقدر يعدّيه.
 
 ### الأدوات الخارجية
 
@@ -828,3 +868,65 @@ python -m zer0x summary zer0x-run/run.db
 Wayback أو حالة محفوظة) بيتصلّح لجذر الموقع وبيتسجل عدده في
 الملاحظات، ومبيتحسبش كرابط حقيقي. الروابط العادية النسبية للصفحة
 فضلت زي ما هي.
+
+### v1.10 — تدقيق مرحلة 4 (nmap config + مصدر التحديث)
+
+- إعدادات nmap (`config.json` → `nmap.profile`/`extra_args`) بقت
+  بتوصل فعليًا لأمر nmap عن طريق resolver واحد، بـallowlist
+  للـextra args، والافتراضي من غير config زي ما هو بالحرف.
+  الإعدادات والأمر الفعلي في ملاحظات portscan والـmanifest.
+- `zer0x update` بيتحقق من الـorigin والفرع قبل أي fetch،
+  وfast-forward بس، وبيسجل الـcommit قبل وبعد. مفيش توقيعات
+  (موثق بصراحة فوق).
+- تاريخ انتهاء قديم في حالة محفوظة بقى ملاحظة معلوماتية في
+  التقرير والتشغيلة بتكمل — مفيش بوابة ورق تصريح (قرار المشغّل:
+  `-d`/`-s` بس).
+
+### v1.11 — فحوصات أمنية حتمية (checks) على الأسطح المكتشفة
+
+فحوصات قراءة-فقط حتمية (`zer0x/checks.py`) بتشتغل جوه المراحل
+الموجودة (crawl / JS / API) على الأسطح اللي الأداة اكتشفتها أصلًا،
+من غير مرحلة جديدة ومن غير ما تكسر الـcheckpoints (`y/s/n`) أو وضع
+`--offline`/`--no-ai`. كل نتيجة ليها حالة صريحة: **confirmed**
+(الدليل اتشاف فعلًا)، **VERIFY** (سطح/إشارة محتاجة تأكيد من السيرفر
+بتصريح — عمرها ما بتتقال كثغرة مؤكدة)، **positive control** (حماية
+اتشافت فعلًا)، أو **not checked** (متفحصش وبيتقال كده).
+
+- **سطح الأدمن**: صفحة admin/login المزروعة (status + title + login
+  form ولا redirect لصفحة دخول ولا 401/403)، وقاموس/مميزات الأدمن
+  لو ظهرت في payload عام (RSC/JS: labels وroutes وpermission names)
+  كـfinding مؤكد بدليل. صفحة login عامة لوحدها info/سياق، مش ثغرة.
+- **Username enumeration**: endpoints الـauth (login/register/forgot/
+  OTP/check-username) بتتجرد وتتعلّم في الـinventory، ورسائل خطأ
+  مميزة (user exists مقابل wrong password) في الـbundles/spec =
+  VERIFY بس. مفيش تخمين credentials ولا تجربة usernames حقيقية ولا
+  POST auth attempts.
+- **OTP policy**: endpoints الـOTP وإشارات resend/cooldown/attempt
+  limit/الطول (بما فيها fallback لأقل من 6 أرقام) من الـJS/spec؛
+  الغياب = unknown/VERIFY. مفيش أي طلب OTP بيتبعت.
+- **Rate limiting**: من ردود الـAPI probes اللي اتجمعت أصلًا بس
+  (429 / Retry-After / X-RateLimit = positive control)؛ الغياب =
+  "no rate-limit signal observed" كـVERIFY، مش "مفيش rate limiting"
+  كحقيقة. مفيش burst إضافي.
+- **CSP/security headers**: CSP موجود/غايب وdirectives ضعيفة
+  (`unsafe-inline`/`unsafe-eval`/wildcard) بدليل، HSTS،
+  X-Content-Type-Options، حماية frame (X-Frame-Options أو CSP
+  frame-ancestors)، Referrer-Policy، وflags الكوكيز. الموجود
+  القوي بيتسجل positive control.
+- **Source maps**: `sourceMappingURL` في الـbundles + فحص `.map`
+  قراءة-فقط على الـbundles المكتشفة بس (من غير credentials
+  الـconfig)؛ المكشوفة finding بدليل (عدد/أسماء sources)، والـ404
+  positive control.
+- **ملفات مكشوفة**: GET قراءة-فقط على هوستات مثبتة حية وفي النطاق
+  لقايمة ثابتة صغيرة: `/.env`، `/.env.local`، `/.git/config`،
+  `/backup.zip`، `/backup.sql`، `/package.json`، `/composer.json`،
+  `/web.config`. الـ200 بتوقيع محتوى = finding مؤكد (التوقيع
+  والحالة والحجم بس — جسم الملف عمره ما بيتحفظ)، والـ403/404
+  positive control. تخطي مرحلة crawl في الـcheckpoint بيخطيها.
+- **مفاتيح public-by-design**: بتظهر في جدول أدلة الأسرار مصنّفة
+  public، ومبتتحسبش تسريب ولا finding.
+- **التقرير** (إنجليزي): findings متقسمة confirmed مقابل VERIFY،
+  كل واحدة بـseverity/evidence/impact/recommendation حتمية، وقسم
+  positive controls بالأدلة، وقايمة not checked صريحة، وendpoints
+  الـauth/admin/OTP متعلّمة في الـinventory. قيم الأسرار ظاهرة
+  كاملة زي ما هي (مع تحذير عدم المشاركة).

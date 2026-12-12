@@ -19,6 +19,9 @@ from urllib.parse import urlsplit
 
 from .apidetect import (
     api_bases_from_urls,
+    auth_requirement,
+    classify_api_base,
+    classify_api_host,
     classify_probe,
     extract_form_params,
     extract_js_routes,
@@ -162,14 +165,17 @@ def iter_katana_rows(path: str | Path | None, *, max_records: int = 0):
             yield katana_row(record)
 
 
+def _api_scope_class(host: str, state) -> str:
+    """Uniform API scope class for a host: in_scope | external | unknown."""
+    return classify_api_host(
+        host, state.scope.allowed_domains,
+        scope_only=bool(getattr(state.scope, "scope_only", False)),
+        apex_host=state.scope.apex_host)
+
+
 def _in_scope_host(host: str, state) -> bool:
     """Compare names, not `host:port` strings: a port is not a different site."""
-    host = host.lower().rstrip(".").split(":")[0]
-    for domain in state.scope.allowed_domains:
-        domain = domain.lower().rstrip(".").split(":")[0]
-        if host == domain or host.endswith("." + domain):
-            return True
-    return False
+    return _api_scope_class(host, state) == "in_scope"
 
 
 def _scheme_for(state, host: str) -> str:
@@ -188,14 +194,83 @@ def _with_scheme(url: str, scheme: str) -> str:
 
 
 def _fetch(fetcher, url: str, *, kind: str, max_bytes: int = 0):
-    """Prefer the intent-specific method on a governed client, fall back to get()."""
+    """Fetch with the caller's explicit size limit actually applied.
+
+    The old version called the intent method as `method(url)` and dropped
+    `max_bytes` on the floor (the governed client's 2MB default silently
+    replaced e.g. the JS stage's 8MB bundle limit, and truncation was
+    then undetectable).  Now the limit is passed whenever the method
+    accepts it; a test double that does not is called without it."""
+    return _fetch_meta(fetcher, url, kind=kind, max_bytes=max_bytes)[0]
+
+
+def _fetch_meta(fetcher, url: str, *, kind: str, max_bytes: int = 0):
+    """(tuple, Response|None): the tuple every caller already uses, plus
+    the response metadata (bytes read, limit, truncated, redirect chain)
+    when the fetcher can provide it, so partial reads are recorded."""
+    import inspect
+
+    fetch_response = getattr(fetcher, "fetch_response", None)
+    if callable(fetch_response):
+        response = fetch_response(url, kind=kind,
+                                  max_bytes=max_bytes or None)
+        return response.as_tuple(), response
     method = getattr(fetcher, kind, None)
     if callable(method):
         try:
-            return method(url)
-        except TypeError:
-            pass
-    return fetcher.get(url, max_bytes=max_bytes)
+            params = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "max_bytes" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return method(url, max_bytes=max_bytes or None), None
+        return method(url), None
+    return fetcher.get(url, max_bytes=max_bytes or 2_000_000), None
+
+
+def _auth_configured(ctx) -> bool:
+    """Will governed fetches carry config auth? (checks honesty)."""
+    fetcher = getattr(ctx, "fetcher", None)
+    headers = getattr(fetcher, "auth_headers", None)
+    if isinstance(headers, dict):
+        return bool(headers)
+    return bool(CrawlStage._auth_headers(ctx))
+
+
+def _fetch_noauth(fetcher, url: str, *, max_bytes: int = 0):
+    """Read-only GET with NO config credentials, for public-exposure
+    checks (exposed files, source maps). Falls back to the plain
+    fetcher shape for test doubles; the governed client strips auth.
+    Returns ((status, headers, ctype, body), response|None)."""
+    import inspect
+
+    fetch_response = getattr(fetcher, "fetch_response", None)
+    if callable(fetch_response):
+        try:
+            params = inspect.signature(fetch_response).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs = {"kind": "probe", "max_bytes": max_bytes or None}
+        if "auth" in params:
+            kwargs["auth"] = False
+        response = fetch_response(url, **kwargs)
+        return response.as_tuple(), response
+    return _fetch_meta(fetcher, url, kind="probe", max_bytes=max_bytes)
+
+
+def _truncation_note(url: str, response, body: str, limit: int) -> str:
+    """A partial-read note when the response was cut at its limit."""
+    truncated = bool(getattr(response, "truncated", False))
+    if not truncated and response is None and limit:
+        truncated = len(body.encode("utf-8", errors="replace")) >= limit
+    if not truncated:
+        return ""
+    read = getattr(response, "bytes", None)
+    if read is None:
+        read = len(body.encode("utf-8", errors="replace"))
+    cap = getattr(response, "max_bytes", 0) or limit
+    return (f"{url}: response truncated at {cap}-byte read limit "
+            f"({read} bytes read) - partial, recorded not silent")
 
 
 class CrawlStage:
@@ -426,21 +501,39 @@ class CrawlStage:
             try:
                 status, headers, _ctype, _body = _fetch(ctx.fetcher, seed, kind="page", max_bytes=50_000)
                 issue = check_security_headers(headers, host=host_name, url=seed)
+                # Replace, never duplicate, on a resumed stage.
+                state.header_checks = [
+                    c for c in state.header_checks
+                    if not (c.host == host_name and c.url == seed)]
                 state.header_checks.append(SecurityHeaderCheck(
                     host=host_name, url=seed,
                     missing_headers=issue.missing_headers,
                     insecure_cookies=issue.insecure_cookies,
+                    present_headers=issue.present_headers,
+                    weak_headers=issue.weak_headers,
+                    cookie_checks=issue.cookie_checks,
+                    csp_directives=issue.csp_directives,
                 ))
+                from .checks import record_header_checks
+
+                record_header_checks(state, ctx.store, issue)
                 if not issue.clean:
                     notes.append(
                         f"{host_name}: security headers: missing "
                         f"{', '.join(issue.missing_headers) or 'none'}"
+                        + (f"; weak: {'; '.join(issue.weak_headers[:3])}" if issue.weak_headers else "")
                         + (f"; insecure cookies: {len(issue.insecure_cookies)}" if issue.insecure_cookies else "")
                     )
             except BudgetExhausted:
                 raise
             except Exception:
                 pass  # a failed header check is not a failed crawl
+            # Exposed well-known files: small fixed list, read-only GET
+            # with no config credentials, on this proven-alive in-scope
+            # host only. Signature required for a confirmed finding;
+            # the body is never stored. Tied to the crawl stage, so a
+            # checkpoint skip of crawl skips these probes too.
+            self._exposed_file_checks(ctx, host_name, base, notes)
             # robots.txt + sitemap.xml, before the crawl.
             discovered: list[tuple[str, str]] = []  # (url, source)
             for path, source in (("/robots.txt", "robots"), ("/sitemap.xml", "sitemap")):
@@ -513,6 +606,41 @@ class CrawlStage:
                   "account", "dashboard", "profile", "kyc", "commission",
                   "commissions", "payment", "otp"}
 
+    def _exposed_file_checks(self, ctx: StageContext, host_name: str,
+                             base: str, notes: list[str]) -> None:
+        from .checks import EXPOSED_FILE_PATHS, record_exposed_file_result
+
+        state = ctx.state
+        checked = exposed = 0
+        for path in EXPOSED_FILE_PATHS:
+            url = base + path
+            if ctx.gate is not None and not ctx.gate.check(url).allowed:
+                continue
+            try:
+                (status, headers, ctype, body), response = _fetch_noauth(
+                    ctx.fetcher, url, max_bytes=65_536)
+            except BudgetExhausted:
+                raise
+            except Exception:
+                continue
+            checked += 1
+            declared = (headers or {}).get("content-length", "")
+            size = int(declared) if str(declared).isdigit() else \
+                int(getattr(response, "bytes", 0) or 0)
+            before = len([c for c in state.security_checks
+                          if c.kind == "exposed_file"])
+            record_exposed_file_result(
+                state, ctx.store, host=host_name, url=url, path=path,
+                status=status, body=body, content_type=ctype, size=size,
+                final_url=str(getattr(response, "final_url", "") or ""))
+            exposed += len([c for c in state.security_checks
+                            if c.kind == "exposed_file"]) - before
+        if checked:
+            notes.append(
+                f"{host_name}: exposed-file checks {checked} path(s) "
+                f"({', '.join(EXPOSED_FILE_PATHS)}), {exposed} exposed "
+                "with content signature")
+
     def _seed_known_pages(self, ctx: StageContext, order: list[str],
                           notes: list[str]) -> None:
         """Fetch seeded app pages on proven-alive hosts; harvest JS.
@@ -583,7 +711,7 @@ class CrawlStage:
                 try:
                     # probe, not page: the bounded seed wordlist is its
                     # own cap; it must not eat the crawl page budget.
-                    status, _h, ctype, body = _fetch(
+                    (status, _h, ctype, body), _resp = _fetch_meta(
                         ctx.fetcher, url, kind="probe", max_bytes=500_000)
                 except BudgetExhausted:
                     notes.append(f"{host_name}: seeded-page budget reached")
@@ -591,6 +719,20 @@ class CrawlStage:
                 except Exception:
                     continue
                 visited += 1
+                # Admin surface classification on the response already
+                # collected (status/title/login form/redirect/dictionary).
+                try:
+                    from .checks import check_admin_page
+
+                    check_admin_page(
+                        state, ctx.store, host=host_name, url=url,
+                        status=status, body=body or "",
+                        final_url=str(getattr(_resp, "final_url", "") or ""),
+                        redirect_chain=tuple(
+                            getattr(_resp, "redirect_chain", ()) or ()),
+                        auth_sent=_auth_configured(ctx))
+                except Exception:
+                    pass  # a check must never kill the crawl
                 if status in (404, 410) or not body:
                     continue
                 scripts = [link for link in extract_links(body, url)
@@ -1228,7 +1370,7 @@ class JsAnalysisStage:
             # The caps that remain are on the AI adjudication queue
             # (candidates), never on reading the file itself.
             try:
-                status, _headers, content_type, body = _fetch(
+                (status, _headers, content_type, body), _response = _fetch_meta(
                     ctx.fetcher, url, kind="script", max_bytes=state.profile.js_max_bytes
                 )
             except Exception as exc:
@@ -1237,6 +1379,10 @@ class JsAnalysisStage:
                 notes.append(f"{url}: fetch failed ({asset.error})")
                 continue
             asset.fetched = True
+            asset.max_bytes = state.profile.js_max_bytes
+            asset.truncated = bool(getattr(_response, "truncated", False)) or (
+                _response is None
+                and len(body.encode("utf-8", errors="replace")) >= state.profile.js_max_bytes)
             asset.bytes = len(body.encode("utf-8", errors="replace"))
             asset.sha256 = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()
             ctx.store.upsert_js_asset(asset)
@@ -1245,10 +1391,17 @@ class JsAnalysisStage:
                 notes.append(f"{url}: status {status}, nothing to scan")
                 continue
             found_secrets.extend(scan_bundle(body, url=url, host=asset.host))
-            endpoints.extend(from_js(body, host=asset.host, file=url))
-            if len(body.encode("utf-8", errors="replace")) >= state.profile.js_max_bytes:
-                notes.append(f"{url}: bundle reached the {state.profile.js_max_bytes}-byte "
-                             "read cap - tail may be truncated, recorded not silent")
+            # Duplicate host (same content as canonical): its endpoints
+            # are the canonical host's endpoints, counted once - while
+            # genuinely different hosts keep distinct endpoint identity.
+            endpoints.extend(from_js(
+                body, host=state.duplicate_hosts.get(asset.host, asset.host),
+                file=url, scheme=urlsplit(url).scheme or "https"))
+            if asset.truncated:
+                notes.append(
+                    f"{url}: bundle truncated at the {state.profile.js_max_bytes}-byte "
+                    f"read limit ({asset.bytes} bytes read) - JS analysis is "
+                    "partial for this bundle, recorded not silent")
             # Page routes that exist only inside JS (what -jsl/jsluice
             # surfaced for katana): record them as pages so dropping
             # -jsl for memory does not lose JS-only sections.
@@ -1266,6 +1419,60 @@ class JsAnalysisStage:
                     route_url, host=asset.host, phase=CrawlPhase.SHALLOW,
                     source="js_route", discovered_from=url)
                 ctx.store.upsert_page(state.pages[route_url])
+
+            # Deterministic security checks on this bundle: admin
+            # dictionary disclosure, auth error / OTP policy signals,
+            # and the source-map availability of this discovered
+            # bundle (read-only GET, no config credentials).
+            try:
+                from .checks import (
+                    check_admin_dictionary,
+                    record_js_auth_otp_signals,
+                    record_source_map_result,
+                    source_map_url,
+                )
+
+                check_admin_dictionary(
+                    state, ctx.store, host=asset.host, source=url,
+                    text=body, auth_sent=_auth_configured(ctx))
+                record_js_auth_otp_signals(
+                    state, ctx.store, host=asset.host, source=url,
+                    text=body)
+                map_url, declared = source_map_url(url, body)
+                already = any(
+                    c.kind in ("source_map_exposed", "source_map_absent")
+                    and c.target == map_url
+                    for c in state.security_checks)
+                if map_url == "data:":
+                    record_source_map_result(
+                        state, ctx.store, host=asset.host,
+                        bundle_url=url, map_url=map_url, declared=True,
+                        status=200, body="")
+                elif not already and (
+                        ctx.gate is None
+                        or ctx.gate.check(map_url).allowed):
+                    try:
+                        (m_status, m_headers, _m_ctype, m_body), m_resp = \
+                            _fetch_noauth(ctx.fetcher, map_url,
+                                          max_bytes=2_000_000)
+                        declared_len = (m_headers or {}).get(
+                            "content-length", "")
+                        m_size = int(declared_len) \
+                            if str(declared_len).isdigit() else int(
+                                getattr(m_resp, "bytes", 0) or 0)
+                        record_source_map_result(
+                            state, ctx.store, host=asset.host,
+                            bundle_url=url, map_url=map_url,
+                            declared=declared, status=m_status,
+                            body=m_body, size=m_size)
+                    except BudgetExhausted:
+                        raise
+                    except Exception:
+                        pass  # inconclusive map probe: no invented result
+            except BudgetExhausted:
+                raise
+            except Exception:
+                pass  # a check must never kill JS analysis
 
             # Backend surface + replayable weaknesses: deterministic, every file.
             backend = extract_backend_info(body)
@@ -1360,6 +1567,19 @@ class ApiDiscoveryStage:
     touches_target = True
     outputs = ArtifactKind.ENDPOINTS
 
+    @staticmethod
+    def _probe_auth_sent(ctx: StageContext) -> bool:
+        """Will the probe request carry config auth? (Point 8.)
+
+        The governed client's own auth set is ground truth when present;
+        otherwise the config the client was built from decides. This is
+        the auth *context* - it never by itself proves a requirement."""
+        fetcher = getattr(ctx, "fetcher", None)
+        headers = getattr(fetcher, "auth_headers", None)
+        if isinstance(headers, dict):
+            return bool(headers)
+        return bool(CrawlStage._auth_headers(ctx))
+
     # -- Kiterunner ----------------------------------------------------- #
 
     def _api_bases(self, state) -> list[str]:
@@ -1453,6 +1673,23 @@ class ApiDiscoveryStage:
         notes: list[str] = []
         collected: list[Endpoint] = list(state.endpoints.values())
 
+        # Every discovered API base, classified one way: in-scope bases
+        # may be worked on; external/unknown bases are documented only.
+        bases = self._api_bases(state)
+        if bases:
+            by_class: dict[str, list[str]] = {}
+            for base in bases:
+                by_class.setdefault(classify_api_base(
+                    base, state.scope.allowed_domains,
+                    scope_only=bool(state.scope.scope_only),
+                    apex_host=state.scope.apex_host), []).append(base)
+            notes.append(
+                "api bases classified: " + ", ".join(
+                    f"{len(v)} {k}" for k, v in sorted(by_class.items()))
+                + ("; external/unknown bases documented only, never "
+                   "actively probed/scanned"
+                   if any(k != "in_scope" for k in by_class) else ""))
+
         # 1. what the crawl/pre-crawl already saw: API-shaped paths are
         #    endpoint candidates even when katana died before recording
         #    a content type (sitemap/robots/partial rows have none).
@@ -1517,12 +1754,23 @@ class ApiDiscoveryStage:
                     f"api input validation: spec discovery skipped "
                     f"{len(excluded_hosts)} non-answering hosts "
                     f"({', '.join(excluded_hosts[:8])})")
-            if state.scope.scope_only:
-                # Scope-only: external API hosts are not probed for a spec.
-                # Only the apex (and, in API-only mode, the API host) is asked.
-                api_hosts = [h for h in api_hosts if h == state.scope.apex_host
-                             or _in_scope_host(h, state)]
-                notes.append("scope-only mode: spec discovery skipped for external API hosts")
+            # Uniform API scope classification (phase-1 audit, point 4):
+            # external/unknown API hosts are documented from what was
+            # already collected, never actively probed - in every mode,
+            # not only scope-only.  (The governed client's gate would
+            # refuse them anyway; this makes the policy explicit, keeps
+            # Kiterunner - which bypasses the HTTP gate - honest too, and
+            # records the decision instead of a silent fetch failure.)
+            documented_only = [h for h in api_hosts
+                               if _api_scope_class(h, state) != "in_scope"]
+            if documented_only:
+                notes.append(
+                    "api scope: spec discovery skipped for "
+                    f"{len(documented_only)} external/unknown API host(s) "
+                    f"({', '.join(documented_only[:8])}) - documented only, "
+                    "never actively probed")
+            api_hosts = [h for h in api_hosts
+                         if _api_scope_class(h, state) == "in_scope"]
             cap = state.budgets.max_api_hosts
             if len(api_hosts) > cap:
                 notes.append(
@@ -1535,7 +1783,7 @@ class ApiDiscoveryStage:
                     limit=state.profile.max_spec_probes_per_host,
                 ):
                     try:
-                        status, _headers, ctype, body = _fetch(
+                        (status, _headers, ctype, body), _resp = _fetch_meta(
                             ctx.fetcher, spec_url, kind="api", max_bytes=1_000_000
                         )
                     except BudgetExhausted:
@@ -1543,11 +1791,18 @@ class ApiDiscoveryStage:
                         break
                     except Exception:
                         continue
+                    trunc_note = _truncation_note(spec_url, _resp, body, 1_000_000)
+                    if trunc_note:
+                        notes.append(trunc_note + " (spec document partial)")
                     if status >= 400 or "json" not in ctype.lower():
                         continue
                     try:
                         doc = json.loads(body[:1_000_000])
                     except ValueError:
+                        if trunc_note:
+                            notes.append(
+                                f"{spec_url}: spec did not parse - the "
+                                "truncated read is the likely cause, recorded")
                         continue
                     if not isinstance(doc, dict) or "paths" not in doc:
                         continue
@@ -1566,57 +1821,170 @@ class ApiDiscoveryStage:
         #     Off by default: no budget, no wordlist, no scan.
         if ctx.tools is not None:
             for base in self._api_bases(state):
-                if state.scope.scope_only:
-                    base_host = base.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
-                    if base_host != state.scope.apex_host and not _in_scope_host(base_host, state):
-                        notes.append(f"kiterunner skipped for {base}: outside scope-only apex")
-                        continue
+                base_class = classify_api_base(
+                    base, state.scope.allowed_domains,
+                    scope_only=bool(state.scope.scope_only),
+                    apex_host=state.scope.apex_host)
+                if base_class != "in_scope":
+                    notes.append(
+                        f"kiterunner skipped for {base}: API base is "
+                        f"{base_class} - documented only, never scanned")
+                    continue
                 collected.extend(self._kiterunner_scan(ctx, base, notes))
 
+        # Duplicate hosts (identical content to a canonical host): their
+        # endpoints are the canonical host's, counted once.  Genuinely
+        # different hosts keep distinct scheme+host+port identity.
+        if state.duplicate_hosts:
+            from urllib.parse import urlunsplit
+
+            for endpoint in collected:
+                canonical = state.duplicate_hosts.get(endpoint.host)
+                if not canonical:
+                    continue
+                endpoint.host = canonical
+                rewritten = []
+                for raw in endpoint.raw_urls:
+                    parts = urlsplit(raw)
+                    if parts.hostname:
+                        netloc = canonical
+                        if parts.port and ":" not in canonical.rsplit("]", 1)[-1]:
+                            netloc = f"{canonical}:{parts.port}"
+                        raw = urlunsplit((parts.scheme, netloc, parts.path,
+                                          parts.query, parts.fragment))
+                    rewritten.append(raw)
+                endpoint.raw_urls = rewritten
         # 4. one read-only probe per endpoint, only when the operator asked for it
+        # Point 8: probe execution, auth context and auth evidence are
+        # recorded separately, from what actually happened - never from
+        # config. A 2xx that carried config auth is authenticated_success,
+        # not "public"; active_tested below counts real probes only.
         merged = merge(collected)
+        probe_observations: list[tuple] = []
         if state.profile.api_active and ctx.fetcher is not None:
+            auth_sent = self._probe_auth_sent(ctx)
             probed = 0
+            failed = 0
+            budget_hit = False
             for endpoint in merged:
+                if budget_hit:
+                    endpoint.probe_status = "not_probed_budget"
+                    endpoint.notes.append(
+                        "not probed: probe budget reached before this endpoint")
+                    continue
+                endpoint_class = _api_scope_class(endpoint.host, state)
+                if endpoint_class != "in_scope":
+                    endpoint.origin = endpoint_class
+                    endpoint.probe_status = "not_probed_external"
+                    endpoint.notes.append(
+                        f"not probed: API host is {endpoint_class} - "
+                        "documented only, never actively probed")
+                    continue
                 plan = probe_plan(
                     endpoint,
                     base_url=f"{_scheme_for(state, endpoint.host)}://{endpoint.host}",
                     methods=state.profile.api_probe_methods,
                 )
                 if plan is None:
-                    endpoint.notes.append("not probed: write method or no concrete URL")
+                    endpoint.probe_status = "not_probed_no_concrete_url"
+                    endpoint.notes.append(
+                        "not probed: dynamic candidate, write method or "
+                        "no concrete URL"
+                        if endpoint.dynamic_candidate else
+                        "not probed: write method or no concrete URL")
                     continue
-                plan = type(plan)(
-                    _with_scheme(plan.url, _scheme_for(state, endpoint.host)), plan.method, plan.reason
-                )
+                # An explicit port in the known URL pins its scheme:
+                # rewriting http://host:37593 to https broke every
+                # fixture/local probe (and the failure was then masked
+                # by spec-declared auth). Only scheme-less-port URLs
+                # take the scheme that answered for the host.
+                if not urlsplit(plan.url).port:
+                    plan = type(plan)(
+                        _with_scheme(plan.url, _scheme_for(state, endpoint.host)),
+                        plan.method, plan.reason)
                 try:
-                    status, headers, ctype, body = _fetch(
+                    (status, headers, ctype, body), _resp = _fetch_meta(
                         ctx.fetcher, plan.url, kind="api", max_bytes=200_000
                     )
                 except BudgetExhausted:
+                    budget_hit = True
+                    endpoint.probe_status = "not_probed_budget"
+                    endpoint.notes.append(
+                        "not probed: probe budget reached before this endpoint")
                     notes.append("probe budget reached, remaining endpoints documented only")
-                    break
+                    continue
                 except Exception as exc:
+                    failed += 1
+                    endpoint.probe_status = "failed"
+                    endpoint.auth_context = (
+                        "authenticated" if auth_sent else "unauthenticated")
+                    endpoint.auth_evidence = "unknown"
                     endpoint.notes.append(f"probe failed: {type(exc).__name__}")
                     continue
-                auth, shape, methods = classify_probe(
-                    status_code=status, headers=headers, content_type=ctype, body=body
+                trunc_note = _truncation_note(plan.url, _resp, body, 200_000)
+                if trunc_note:
+                    endpoint.notes.append(trunc_note)
+                chain = tuple(getattr(_resp, "redirect_chain", ()) or ())
+                effective_auth_sent: bool | None = auth_sent
+                if auth_sent and any(
+                        (hop or {}).get("auth_stripped") for hop in chain):
+                    # Auth was stripped mid-chain: the final answer is
+                    # neither clean authenticated nor unauthenticated
+                    # evidence for this endpoint.
+                    effective_auth_sent = None
+                    endpoint.notes.append(
+                        "auth stripped on a redirect hop: auth evidence "
+                        "for the final response is unknown")
+                declared = endpoint.auth
+                evidence, shape, methods = classify_probe(
+                    status_code=status, headers=headers, content_type=ctype,
+                    body=body, auth_sent=effective_auth_sent,
+                    redirect_chain=chain,
                 )
-                endpoint.auth = auth
+                endpoint.probe_status = "probed"
+                endpoint.auth_evidence = evidence
+                endpoint.auth_context = shape["auth_context"]
+                endpoint.auth = auth_requirement(evidence, declared)
+                if declared and declared != endpoint.auth:
+                    endpoint.response_shape.setdefault("spec_auth", declared)
                 endpoint.response_shape.update(shape)
                 if methods:
                     endpoint.response_shape["methods"] = ",".join(methods)
                 endpoint.indicators.append(
                     Indicator(klass=IndicatorClass.HTTP, name="probe", value=str(status), ref=plan.url)
                 )
+                # Rate-limit signals come from this response already
+                # collected - no burst, no extra probe. Public means
+                # unauthenticated success, nothing weaker.
+                probe_observations.append((
+                    endpoint.host, endpoint.key, status, headers,
+                    evidence == "unauthenticated_success"))
                 probed += 1
-            if probed:
-                notes.append(f"{probed} endpoints probed read-only")
+            notes.append(
+                f"api probes actually executed: {probed} of {len(merged)} "
+                f"endpoint(s) probed read-only"
+                + (f", {failed} probe(s) failed" if failed else "")
+                + ("; auth headers were sent (config), so a 2xx is "
+                   "authenticated_success, not public"
+                   if auth_sent else
+                   "; no auth headers sent, so a 2xx is "
+                   "unauthenticated_success"))
+        elif merged:
+            reason = ("api_active disabled" if not state.profile.api_active
+                      else "no fetcher")
+            for endpoint in merged:
+                if endpoint.probe_status == "not_probed":
+                    endpoint.probe_status = "not_probed_disabled"
+                    endpoint.notes.append(f"not probed: {reason}")
+            notes.append(
+                f"api probes actually executed: 0 of {len(merged)} "
+                f"endpoint(s) - {reason}, documented only")
 
         merged = merge(merged)
         for endpoint in merged:
-            if not _in_scope_host(endpoint.host, state):
-                endpoint.origin = "external"
+            # One classification rule for every endpoint, whatever source
+            # found it (JS, form, spec, Kiterunner, observation).
+            endpoint.origin = _api_scope_class(endpoint.host, state)
         # No-drop: EVERY merged endpoint goes into state.endpoints. The
         # per-host cap bounds only the surface's key list (what the report
         # prints per host), never what is kept — the old code dropped the
@@ -1634,18 +2002,74 @@ class ApiDiscoveryStage:
                     f"{host}: {len(endpoints)} endpoints in state, "
                     f"surface lists the first {len(capped)} (cap {state.budgets.max_api_endpoints_per_host})"
                 )
+            # Point 8: active_tested from execution, not config - a host
+            # whose endpoints were all write-method/external/budget-cut
+            # was not actively tested, whatever api_active says.
+            probed_count = sum(1 for e in endpoints
+                               if e.probe_status == "probed")
+            scheme_names = sorted({
+                part.split("=", 1)[0]
+                for e in endpoints
+                for part in (e.response_shape.get("security_schemes", "")
+                             .split(",") if e.response_shape.get(
+                                 "security_schemes") else [])
+                if part})
             surface = ApiSurface(
                 host=host,
                 base_url=f"{_scheme_for(state, host)}://{host}",
-                origin="external" if all(e.origin == "external" for e in capped) else "in_scope",
+                origin=_api_scope_class(host, state),
                 spec_url=spec_found.get(host, ""),
-                auth_schemes=sorted({e.auth for e in capped if e.auth and e.auth != "unknown"}),
+                auth_schemes=scheme_names or sorted(
+                    {e.auth for e in capped if e.auth and e.auth != "unknown"}),
                 endpoint_keys=[e.key for e in capped],
-                active_tested=state.profile.api_active,
+                active_tested=probed_count > 0,
+                probed_endpoints=probed_count,
+                total_endpoints=len(endpoints),
                 evidence=Confidence.CONFIRMED if any(e.confidence is Confidence.CONFIRMED for e in capped) else Confidence.INFERRED,
+                notes=[f"{probed_count} of {len(endpoints)} endpoint(s) "
+                       "actually probed"
+                       + ("" if probed_count else
+                          " - documented only, no probe executed")],
             )
             state.api_surfaces[host] = surface
             ctx.store.upsert_api_surface(surface)
+
+        # Deterministic auth/OTP/rate-limit checks from the inventory
+        # and the probe responses already collected. No credential
+        # guessing, no account probing, no OTP request, no burst.
+        try:
+            from .checks import (
+                finalise_auth_otp_checks,
+                finalise_rate_limit_checks,
+            )
+
+            spec_texts = {}
+            for doc, spec_host, _spec_url in spec_docs:
+                try:
+                    spec_texts[spec_host] = json.dumps(doc)[:500_000]
+                except (TypeError, ValueError):
+                    continue
+            finalise_auth_otp_checks(
+                state, ctx.store, list(state.endpoints.values()),
+                spec_texts=spec_texts)
+            if probe_observations:
+                finalise_rate_limit_checks(
+                    state, ctx.store, probe_observations)
+            elif merged:
+                finalise_rate_limit_checks(state, ctx.store, [
+                    (e.host, e.key, 0, {}, False)
+                    for e in merged[:1]])
+            auth_checks = [c for c in state.security_checks
+                           if c.kind in ("username_enumeration_surface",
+                                         "otp_policy",
+                                         "rate_limit_signal_absent",
+                                         "rate_limit_controls")]
+            if auth_checks:
+                notes.append(
+                    "deterministic checks: " + ", ".join(
+                        f"{c.kind}={c.status}" for c in auth_checks[:8]))
+        except Exception:
+            pass  # a check must never kill API discovery
 
         # 5. Parameter inventory: every parameter from the endpoints, the
         #    forms, the specs and the crawled URLs — site and API separate.

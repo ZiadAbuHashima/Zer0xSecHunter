@@ -127,13 +127,20 @@ class VersionRange:
             return against is not None and against <= 0
         return True
 
+    @property
+    def open_ended(self) -> bool:
+        """No fixed/last_affected bound: every version from `introduced`
+        on is affected, as far as the advisory knows."""
+        return not self.fixed and not self.last_affected
+
     def label(self) -> str:
         low = "" if self.introduced in ("0", "0.0.0") else f">={self.introduced}, "
         if self.fixed:
             return f"{low}<{self.fixed}"
         if self.last_affected:
             return f"{low}<={self.last_affected}"
-        return f"{low}all versions"
+        return f"{low}no fixed version (open-ended)" if low else \
+            "all versions, no fixed version (open-ended)"
 
 
 @dataclass(frozen=True)
@@ -146,27 +153,96 @@ class Advisory:
     url: str
     ranges: tuple[VersionRange, ...]
     source: str = "osv.dev"
+    #: Package ecosystem ("npm", "PyPI", ...); "" = not recorded. A
+    #: same-named package in a different ecosystem is a different
+    #: package - name-only matching across ecosystems is not affected.
+    ecosystem: str = ""
 
     @property
     def label(self) -> str:
         return self.cve or self.id
 
 
+def parse_osv_events(events) -> list[VersionRange]:
+    """OSV range events -> ranges, in order (point 15).
+
+    One OSV range's event list can hold several introduced/fixed pairs
+    (a flaw reintroduced after a fix, or several release lines):
+    introduced opens a range, fixed/last_affected/limit closes it, and
+    a trailing introduced with no close is an open-ended range - kept,
+    not dropped. The old importer took the first introduced and first
+    fixed and discarded the rest, and dropped open-ended ranges
+    entirely in `_advisory_from_entry`.
+    """
+    ranges: list[VersionRange] = []
+    introduced: str | None = None
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        if "introduced" in event:
+            if introduced is not None:
+                ranges.append(VersionRange(introduced=introduced))
+            introduced = str(event["introduced"] or "0")
+        elif "fixed" in event or "limit" in event:
+            bound = str(event.get("fixed") or event.get("limit") or "")
+            if bound:
+                ranges.append(VersionRange(
+                    introduced=introduced if introduced is not None else "0",
+                    fixed=bound))
+            introduced = None
+        elif "last_affected" in event:
+            bound = str(event["last_affected"] or "")
+            if bound:
+                ranges.append(VersionRange(
+                    introduced=introduced if introduced is not None else "0",
+                    last_affected=bound))
+            introduced = None
+    if introduced is not None:
+        ranges.append(VersionRange(introduced=introduced))
+    return ranges
+
+
+#: Bundled-table components that are server software, not npm packages.
+_SERVER_COMPONENTS = {"nginx", "apache", "openssl"}
+
+
+def normalize_ecosystem(value: str) -> str:
+    """OSV ecosystem names carry release suffixes ("Debian:12"); the
+    family before ':' is the comparable part."""
+    return str(value or "").strip().lower().split(":", 1)[0]
+
+
 def _advisory_from_entry(entry: dict, *, source: str) -> Advisory | None:
-    ranges = tuple(
-        VersionRange(
-            introduced=str(r.get("introduced") or "0"),
-            fixed=(str(r["fixed"]) if r.get("fixed") else None),
-            last_affected=(str(r["last_affected"]) if r.get("last_affected") else None),
-        )
-        for r in entry.get("ranges", [])
-        if r.get("fixed") or r.get("last_affected")
-    )
+    ranges: list[VersionRange] = []
+    for r in entry.get("ranges", []) or []:
+        if not isinstance(r, dict):
+            continue
+        if r.get("events"):
+            ranges.extend(parse_osv_events(r["events"]))
+        else:
+            # Open-ended ranges (introduced only, no fix yet) are real
+            # affected ranges and are kept.
+            ranges.append(VersionRange(
+                introduced=str(r.get("introduced") or "0"),
+                fixed=(str(r["fixed"]) if r.get("fixed") else None),
+                last_affected=(str(r["last_affected"])
+                               if r.get("last_affected") else None),
+            ))
+    # An explicit affected-versions list is exact-version ranges.
+    for version in entry.get("versions", []) or []:
+        text = str(version).strip()
+        if text:
+            ranges.append(VersionRange(introduced=text, last_affected=text))
     if not ranges:
         return None
     component = normalize_component(str(entry.get("component") or ""))
     if not component:
         return None
+    ecosystem = normalize_ecosystem(str(entry.get("ecosystem") or ""))
+    if not ecosystem and source.startswith("osv.dev"):
+        # The bundled snapshot is npm data plus hand-checked server
+        # advisories; say which is which instead of leaving it blank.
+        ecosystem = "" if component in _SERVER_COMPONENTS else "npm"
     return Advisory(
         id=str(entry.get("id") or ""),
         cve=str(entry.get("cve") or ""),
@@ -174,8 +250,9 @@ def _advisory_from_entry(entry: dict, *, source: str) -> Advisory | None:
         severity=str(entry.get("severity") or "unknown").lower(),
         summary=str(entry.get("summary") or ""),
         url=str(entry.get("url") or ""),
-        ranges=ranges,
+        ranges=tuple(ranges),
         source=source,
+        ecosystem=ecosystem,
     )
 
 
@@ -205,6 +282,11 @@ def import_feed(path: str | Path) -> list[Advisory]:
 
     No download: the operator exports the feed himself, which keeps the run
     reproducible and keeps the tool from reaching a third party mid-scan.
+    SEMVER and ECOSYSTEM ranges are parsed event by event (multiple
+    introduced/fixed pairs and open-ended ranges included, point 15);
+    GIT ranges carry commit hashes, not versions, and are skipped -
+    comparing them as versions would invent matches. The package
+    ecosystem is kept, so a same-named package elsewhere cannot match.
     """
     file = Path(path)
     payload = json.loads(file.read_text(encoding="utf-8"))
@@ -214,23 +296,26 @@ def import_feed(path: str | Path) -> list[Advisory]:
         if not isinstance(vuln, dict):
             continue
         for affected in vuln.get("affected", []):
-            package = (affected.get("package") or {}).get("name") or ""
+            if not isinstance(affected, dict):
+                continue
+            package = affected.get("package") or {}
             entry = {
                 "id": vuln.get("id", ""),
                 "cve": next((a for a in vuln.get("aliases", []) if str(a).startswith("CVE-")), ""),
-                "component": package,
-                "severity": ((vuln.get("database_specific") or {}).get("severity") or "unknown"),
+                "component": package.get("name") or "",
+                "ecosystem": package.get("ecosystem") or "",
+                "severity": ((vuln.get("database_specific") or {}).get("severity")
+                             or (affected.get("database_specific") or {}).get("severity")
+                             or "unknown"),
                 "summary": vuln.get("summary", ""),
                 "url": f"https://osv.dev/vulnerability/{vuln.get('id', '')}",
                 "ranges": [
-                    {
-                        "introduced": next((e["introduced"] for e in r.get("events", []) if "introduced" in e), "0"),
-                        "fixed": next((e["fixed"] for e in r.get("events", []) if "fixed" in e), None),
-                        "last_affected": next((e["last_affected"] for e in r.get("events", []) if "last_affected" in e), None),
-                    }
+                    {"events": r.get("events", [])}
                     for r in affected.get("ranges", [])
-                    if r.get("type") == "SEMVER"
+                    if isinstance(r, dict)
+                    and str(r.get("type") or "SEMVER").upper() in ("SEMVER", "ECOSYSTEM")
                 ],
+                "versions": affected.get("versions") or [],
             }
             advisory = _advisory_from_entry(entry, source=f"imported:{file.name}")
             if advisory is not None:
@@ -260,6 +345,41 @@ def _version_confidence(version: ComponentVersion) -> Confidence:
     return Confidence.INFERRED
 
 
+def assess_match(version: ComponentVersion, advisory: Advisory) -> dict:
+    """The match decomposed (point 15): package, ecosystem, range.
+
+    A name-only hit is not "affected": package_match without a known
+    version inside a range, or with a mismatched ecosystem, does not
+    produce a CveMatch. An unknown version stays unknown
+    (version_in_range=None), never guessed into a range.
+    """
+    package_match = normalize_component(version.name) == advisory.component
+    version_ecosystem = normalize_ecosystem(getattr(version, "ecosystem", ""))
+    advisory_ecosystem = normalize_ecosystem(advisory.ecosystem)
+    if version_ecosystem and advisory_ecosystem:
+        ecosystem_match = ("matched" if version_ecosystem == advisory_ecosystem
+                           else "mismatched")
+    else:
+        ecosystem_match = "unknown"
+    hit = None
+    version_in_range: bool | None = None
+    if version.version and parse_version(version.version) is not None:
+        hit = next((r for r in advisory.ranges
+                    if r.contains(version.version)), None)
+        version_in_range = hit is not None
+    return {
+        "package_match": package_match,
+        "ecosystem": advisory_ecosystem or version_ecosystem,
+        "ecosystem_match": ecosystem_match,
+        "version_in_range": version_in_range,
+        "range": hit,
+        "confidence": _version_confidence(version),
+        "affected_candidate": bool(
+            package_match and ecosystem_match != "mismatched"
+            and version_in_range is True),
+    }
+
+
 def match_versions(
     versions: list[ComponentVersion],
     advisories: list[Advisory],
@@ -267,7 +387,10 @@ def match_versions(
     host: str,
     limit: int = 200,
 ) -> list[CveMatch]:
-    """Every (version, advisory) pair whose range covers that version."""
+    """Every (version, advisory) pair whose range covers that version.
+
+    Package, ecosystem and version-in-range are checked separately
+    (see assess_match); only all three together make a candidate."""
     by_component: dict[str, list[Advisory]] = {}
     for advisory in advisories:
         by_component.setdefault(advisory.component, []).append(advisory)
@@ -276,16 +399,21 @@ def match_versions(
     seen: set[tuple[str, str]] = set()
     for version in versions:
         component = normalize_component(version.name)
-        if not version.version:
-            continue
+        if not version.version or parse_version(version.version) is None:
+            continue  # unknown/unparseable version stays unknown
         for advisory in by_component.get(component, []):
             key = (advisory.label, f"{component}:{version.version}")
             if key in seen:
                 continue
-            hit = next((r for r in advisory.ranges if r.contains(version.version)), None)
-            if hit is None:
+            assessed = assess_match(version, advisory)
+            if not assessed["affected_candidate"]:
                 continue
+            hit = assessed["range"]
             seen.add(key)
+            ecosystem_note = (
+                f"ecosystem {assessed['ecosystem']} matched"
+                if assessed["ecosystem_match"] == "matched"
+                else "ecosystem unknown (not verified)")
             matches.append(
                 CveMatch(
                     cve_id=advisory.label,
@@ -296,11 +424,19 @@ def match_versions(
                     summary=advisory.summary,
                     advisory_url=advisory.url,
                     matched_range=hit.label(),
-                    confidence=_version_confidence(version),
+                    package_match=True,
+                    ecosystem=assessed["ecosystem"],
+                    ecosystem_match=assessed["ecosystem_match"],
+                    version_in_range=True,
+                    confidence=assessed["confidence"],
                     note=(
-                        "advisory match only; nothing was tested"
+                        f"package match, {ecosystem_note}, version "
+                        f"{version.version} inside {hit.label()}; "
+                        "advisory match only, nothing was tested"
                         if version.source is not VersionSource.AI_INFERRED
-                        else "advisory match on a version the AI inferred from a bundle: weakest evidence"
+                        else "advisory match on a version the AI inferred "
+                             "from a bundle: weakest evidence; "
+                             f"{ecosystem_note}"
                     ),
                 )
             )
@@ -426,6 +562,10 @@ def apply_proposal(
                 summary=advisory.summary,
                 advisory_url=advisory.url,
                 matched_range=rng.label(),
+                package_match=True,
+                ecosystem=normalize_ecosystem(advisory.ecosystem),
+                ecosystem_match=assess_match(version, advisory)["ecosystem_match"],
+                version_in_range=True,
                 confidence=Confidence.INFERRED,
                 origin="model_verified",
                 note="proposed by the model, confirmed against the advisory table; nothing was tested",
@@ -587,6 +727,13 @@ def apply_searchsploit_hits(
                     summary=hit.title[:200],
                     advisory_url=f"https://www.exploit-db.com/exploits/{hit.edb_id}" if hit.edb_id else "",
                     matched_range="",
+                    # Title match only: no advisory range was checked,
+                    # so version_in_range stays unknown (None).
+                    package_match=True,
+                    ecosystem=normalize_ecosystem(
+                        getattr(version, "ecosystem", "")),
+                    ecosystem_match="unknown",
+                    version_in_range=None,
                     confidence=Confidence.INFERRED,
                     origin="searchsploit",
                     note=(

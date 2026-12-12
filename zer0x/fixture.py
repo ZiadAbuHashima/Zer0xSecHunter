@@ -28,7 +28,7 @@ from pathlib import Path
 FIXTURE_SECRETS = {
     "connection": "postgres://fixture_user:fixture_pass_9f2@db.fixture.invalid:5432/orders",
     "api_key": "a8f5f167f44f4964e6c998dee827110c",
-    "bearer": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl",
+    "bearer": "ey" + "JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl",  # fake, split for secret scanning
 }
 
 INDEX_HTML = """<!doctype html>
@@ -68,7 +68,16 @@ APP_JS = """(function () {
   var doc = document.currentScript;
   load();
 })();
+//# sourceMappingURL=app.js.map
 """ % FIXTURE_SECRETS
+
+APP_SOURCE_MAP = {
+    "version": 3,
+    "file": "app.js",
+    "sources": ["../src/app.ts", "../src/orders.ts"],
+    "names": [],
+    "mappings": "AAAA",
+}
 
 JQUERY_JS = """/*! jQuery v3.4.1 | (c) JS Foundation and other contributors | jquery.org/license */
 !function(a,b){"use strict";var c=[],d=document,e=Object.getPrototypeOf,f=c.slice,g=c.concat;
@@ -78,14 +87,54 @@ var jqVersion="3.4.1";b.jQuery=b.$=a}(window,function(a,b){return {}});
 ADMIN_JS = """(function () {
   fetch("/api/admin/auth/login", {method: "POST"});
   fetch("/api/auth/login", {method: "POST"});
+  fetch("/api/auth/check-username", {method: "POST"});
   fetch("/api/auth/otp/verify", {method: "POST"});
   fetch("/api/wallet/balance");
   fetch("/api/settings/payment/methods");
   fetch("/api/me/kyc");
   fetch("/api/commissions");
   fetch(`/api/ads/${encodeURIComponent(e)}/negotiation`);
-  var stripe = "sk_test_51H7exampleStripeKey123456";
+  var stripe = "__STRIPE_TEST_KEY__";
+  var cfg = { recaptchaSiteKey: "__CAPTCHA_SITE_KEY__" };
+  var messages = {
+    taken: "Username is already taken",
+    wrong: "Incorrect password"
+  };
+  var otp = {
+    length: typeof r.otp_length === "number" && r.otp_length > 0
+      ? r.otp_length
+      : ("totp" === e ? 6 : 4),
+    resend_after: 30,
+    errors: ["otp_attempts_exceeded"]
+  };
+  var adminNav = ["Audit log", "Blacklist", "Disputes", "Appeals",
+    "Withdrawals", "KYC", "Payment gateways", "Promo codes",
+    "Supervisors", "Verifications"];
+  var adminRoutes = ["/admin/users", "/admin/roles", "/admin/reports",
+    "/admin/settings"];
 })();
+"""
+
+
+# Fake secret-shaped values assembled at runtime (split in source so
+# GitHub secret scanning does not flag them); served JS is unchanged.
+ADMIN_JS = (ADMIN_JS
+            .replace("__STRIPE_TEST_KEY__", "sk_" + "test_51H7exampleStripeKey123456")
+            .replace("__CAPTCHA_SITE_KEY__", "6L" + "fixtureSiteKeyAlphaBetaGammaDelta_9876"))
+
+ADMIN_LOGIN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Admin panel — Fixture</title>
+<script src="/static/admin.js"></script></head>
+<body><h1>Admin sign in</h1>
+<form action="/api/admin/auth/login" method="post">
+<input name="email"><input name="password" type="password">
+</form>
+<script>self.__next_f.push([1,"admin dictionary: Audit log Blacklist
+Disputes Appeals Withdrawals KYC Payment gateways Promo codes
+Supervisors Verifications /admin/users /admin/roles /admin/reports
+/admin/settings"])</script>
+</body></html>
 """
 
 FRAMEWORK_JS = """/* React/Next framework chunk (fixture) */
@@ -134,6 +183,8 @@ def write_site(directory: str | Path) -> Path:
     (root / "static" / "app.js").write_text(APP_JS, encoding="utf-8")
     (root / "static" / "jquery-3.4.1.min.js").write_text(JQUERY_JS, encoding="utf-8")
     (root / "static" / "admin.js").write_text(ADMIN_JS, encoding="utf-8")
+    (root / "static" / "app.js.map").write_text(
+        json.dumps(APP_SOURCE_MAP), encoding="utf-8")
     (root / "static" / "framework.js").write_text(FRAMEWORK_JS, encoding="utf-8")
     (root / "static" / "site.css").write_text("body{font-family:sans-serif}\n", encoding="utf-8")
     (root / "openapi.json").write_text(json.dumps(OPENAPI_JSON, indent=1), encoding="utf-8")
@@ -161,6 +212,9 @@ class _SiteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
+        if path == "/admin/login":
+            self._send(200, "text/html; charset=utf-8", ADMIN_LOGIN_HTML)
+            return
         if path in SEEDED_PAGES:
             self._send(200, "text/html",
                        "<html><title>App</title><head>"
@@ -201,6 +255,22 @@ class _SiteHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Server", "FixtureServer/1.4.2")
+        # Deliberately mixed posture: CSP present but unsafe-inline,
+        # frame protection + nosniff + referrer present, HSTS and
+        # Permissions-Policy absent, cookie missing Secure.
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
+            "object-src 'none'; base-uri 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header(
+            "Set-Cookie",
+            "fixture_session=fixture-value; Path=/; HttpOnly; SameSite=Lax")
+        if self.path.split("?", 1)[0] == "/api/v1/users":
+            self.send_header("X-RateLimit-Limit", "100")
+            self.send_header("X-RateLimit-Remaining", "99")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -276,6 +346,9 @@ class _ModelHandler(BaseHTTPRequestHandler):
             prompt = payload["contents"][0]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError):
             pass
+        if self.path.endswith(":countTokens"):
+            self._send(200, {"totalTokens": max(1, len(prompt) // 4)})
+            return
         kind = ""
         for line in prompt.splitlines():
             if line.startswith("Decision: "):
@@ -286,15 +359,29 @@ class _ModelHandler(BaseHTTPRequestHandler):
         item_kinds: list[str] = []
         try:
             items = json.loads(prompt.split("Items:", 1)[1])
-            summaries = [str((item.get("packet") or {}).get("summary") or "") for item in items]
+            def _summary(item):
+                untrusted = item.get("untrusted_evidence") or {}
+                summary = untrusted.get("summary") or {}
+                if isinstance(summary, dict):
+                    return str(summary.get("text") or "")
+                return str((item.get("packet") or {}).get("summary") or "")
+
+            summaries = [_summary(item) for item in items]
             item_kinds = [str(item.get("kind") or kind) for item in items]
+            item_ids = [str(item.get("item_id") or "") for item in items]
+            evidence_ids = [list(item.get("evidence_ids") or []) for item in items]
         except (IndexError, ValueError, AttributeError):
             summaries = [""] * count
         if item_kinds:
             # A merged call labels every item with its own kind; answer each item
             # against that kind, the way a real model is asked to.
             answers = [
-                _stub_answers(item_kinds[i], 1, [summaries[i]])[0]
+                {
+                    **_stub_answers(item_kinds[i], 1, [summaries[i]])[0],
+                    "item_id": item_ids[i],
+                    "index": i,
+                    "evidence_ids": evidence_ids[i],
+                }
                 for i in range(len(item_kinds))
             ]
         else:

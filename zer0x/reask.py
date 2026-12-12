@@ -161,7 +161,7 @@ def reask(db_path: str | Path, *, ai, out_dir: str | Path | None = None,
         ctx.budget.ai_tokens = state.ai_tokens
         tokens_before = state.ai_tokens
         try:
-            outcome = run_requests(ctx, requests, state=state)
+            outcome = run_requests(ctx, requests, state=state, stage="reask")
         except BudgetExhausted:
             result.skipped_reason = "the call cap or the token budget is already spent"
             result.still_skipped = len(state.skipped_decisions)
@@ -169,6 +169,21 @@ def reask(db_path: str | Path, *, ai, out_dir: str | Path | None = None,
             return result
         state.ai_calls = ctx.budget.ai_calls
         state.ai_tokens = ctx.budget.ai_tokens
+        #: Merge this resume's usage rows into the run's accounting so
+        #: provider/estimate totals stay unified across resumes (point
+        #: 18). Legacy runs without rows keep the budget counters.
+        new_rows = [dict(row) for row in (getattr(ai, "usage", None) or [])]
+        archive = getattr(ctx, "ai_usage_archive", None) or []
+        for row in archive:
+            if row not in new_rows:
+                new_rows.append(dict(row))
+        if state.ai_usage and new_rows:
+            from . import calllog
+
+            state.ai_usage = [*state.ai_usage, *new_rows]
+            state.ai_usage_summary = calllog.summarise(state.ai_usage)
+            state.ai_calls = int(state.ai_usage_summary["generate_calls"])
+            state.ai_tokens = int(state.ai_usage_summary["charged_tokens"])
         result.calls = outcome.calls
         result.tokens = state.ai_tokens - tokens_before
         result.asked = len(outcome.asked_items)

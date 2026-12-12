@@ -36,6 +36,7 @@ from .recon import (
     resolve_name,
     resolve_status,
     tcp_scan,
+    valid_ips,
     wildcard_baseline,
 )
 from .state import (
@@ -50,7 +51,7 @@ from .state import (
     VersionSource,
 )
 from .console import console_of
-from .toolargs import dnsx_args, httpx_args, naabu_args, nmap_service_args, subfinder_args
+from .toolargs import dnsx_args, httpx_args, naabu_args_for_target, resolve_nmap_args, subfinder_args
 from .toolpaths import binary_for, logical_name
 
 #: Per-tool ceilings. The old blanket 900s meant one hung tool could stall
@@ -187,6 +188,13 @@ class ScopeStage:
             raise PermissionError(f"apex {apex} is refused by the scope gate: {decision.reason}")
         if state.authorization.expires_on is None:
             notes.append("no expiry date recorded for this run")
+        elif not state.authorization.covers(__import__("datetime").date.today()):
+            # Point 17: informational only - no paperwork gate, the
+            # run proceeds (operator decision, see QA.md phase 4).
+            notes.append(
+                "authorization expiry date in saved state is in the "
+                f"past ({state.authorization.expires_on.isoformat()}): "
+                "informational only, run proceeds")
         if state.scope.fixture_mode:
             notes.append("fixture mode: loopback target, no external enumeration")
         if apex not in state.hosts:
@@ -395,8 +403,11 @@ class WildcardStage:
                     continue
                 if row.get("wildcard"):
                     wildcard_ips.update(row.get("a", []))
-                host.ips = row.get("a", [])
-                host.cnames = row.get("cname", [])
+                # Union, never overwrite: every A/AAAA address from any
+                # source stays inventoried on the host.
+                host.ips = valid_ips([*host.ips, *row.get("a", []),
+                                      *row.get("aaaa", [])])
+                host.cnames = sorted({*host.cnames, *row.get("cname", [])})
             state.tool_paths[PipelineStage.WILDCARD.value] = ToolPath.EXTERNAL.value
             # dnsx JSON has no reliable "wildcard" field (the parser's
             # flag is almost always absent), so trusting it left
@@ -506,7 +517,8 @@ class ResolveStage:
             if len(hosts) < 2:
                 continue
             try:
-                network = ipaddress.ip_network(f"{ip}/24", strict=False)
+                prefix = 24 if ipaddress.ip_address(ip).version == 4 else 64
+                network = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
                 key = f"net:{network}"
             except ValueError:
                 key = f"ip:{ip}"
@@ -773,7 +785,7 @@ class LivenessStage:
             from .decide import run_decisions
             from .actions import DecisionKind
 
-            run_decisions(ctx, [DecisionKind.HOST_KIND, DecisionKind.DEEP_CRAWL])
+            run_decisions(ctx, [DecisionKind.HOST_KIND, DecisionKind.DEEP_CRAWL], stage="liveness")
         return Artifact.of(ArtifactKind.HOSTS, PipelineStage.LIVENESS,
                            list(state.hosts.values()), notes, summary=summary)
 
@@ -888,22 +900,37 @@ class LivenessStage:
     def _apply(self, ctx: StageContext, host: Host, fingerprint: HttpFingerprint, path: ToolPath) -> None:
         """Write the fingerprint, then the state, then the versions. In that order:
         a transition re-reads the row, so anything set after it must be saved after it."""
-        from .challenge import detect_challenge
+        from .challenge import classify_challenge
 
         host.http = fingerprint
         host.probe_path = path
-        challenge = detect_challenge(
+        # Point 19: every signal the fingerprint kept - header names,
+        # cookie names, body markers, content-type, redirect - not just
+        # the Server header. Only confirmed/probable challenge a host;
+        # possible is recorded as evidence and the status still decides
+        # ALIVE (distinct 2xx/3xx) vs HTTP_ERROR, unchanged.
+        headers = {name: "" for name in fingerprint.header_names}
+        headers["server"] = fingerprint.server
+        if fingerprint.location:
+            headers["location"] = fingerprint.location
+        assessment = classify_challenge(
             status_code=fingerprint.status_code,
-            headers={"server": fingerprint.server},
-            body="",
+            headers=headers,
             cdn=fingerprint.cdn,
+            content_type=fingerprint.content_type,
+            cookie_names=fingerprint.cookie_names,
+            body_markers=fingerprint.body_markers,
+            body=fingerprint.title,
         )
         target = AssetState.ALIVE
         reason = f"HTTP {fingerprint.status_code}"
-        if challenge is not None:
-            host.challenge = challenge
+        if assessment.classification in ("confirmed", "probable", "possible"):
+            host.challenge = assessment.to_record()
+        if assessment.classification in ("confirmed", "probable"):
             target = AssetState.CHALLENGED
-            reason = f"{challenge.provider.value} {challenge.page_type or 'challenge'}"
+            reason = (f"{assessment.provider.value} "
+                      f"{assessment.page_type or 'challenge'} "
+                      f"({assessment.classification}: {assessment.marker})")
         elif fingerprint.status_code >= 400:
             # 4xx/5xx: the server answered, but this host is not a
             # working site. Calling a generic 404/403 ALIVE is how
@@ -980,57 +1007,116 @@ class PortScanStage:
         # VM gets flooded. Ports found on an IP are attributed to
         # every host sharing it, and the sharing is noted. Hosts with
         # no resolved IP keep their hostname as the target.
-        def _scan_key(host: Host) -> str:
-            return host.ips[0] if host.ips else host.host
+        # ALL of a host's addresses are targets (phase-1 audit, point
+        # 3): first-IP-only scanning lost every other A/AAAA address
+        # behind round-robin/dual-stack DNS.
+        def _scan_targets(host: Host) -> list[str]:
+            return valid_ips(host.ips) or [host.host]
 
-        ip_targets = sorted({_scan_key(h) for h in hosts})
+        ip_targets = sorted({t for h in hosts for t in _scan_targets(h)})
         if len(ip_targets) < len(hosts):
             notes.append(
                 f"portscan targets deduplicated by IP: {len(hosts)} hosts "
-                f"-> {len(ip_targets)} unique IP/host target(s); ports are "
-                "attributed to every host sharing the IP")
-        if binary:
-            target_file = _write_targets(ctx, "naabu", ip_targets)
-            result = _run_tool(
-                ctx,
-                [binary, *naabu_args(exclude_cdn=state.profile.exclude_cdn_ports), "-list", str(target_file)],
-                host=hosts[0].host,
-            )
+                f"-> {len(ip_targets)} unique IP/host target(s) (all A/AAAA "
+                "addresses); ports are attributed to every host sharing an IP")
+        # Point 9: per-target CDN classification, one naabu invocation
+        # per group. A target counts as CDN only when every host sharing
+        # it is CDN-classified (httpx -cdn / fingerprint cdn); a shared
+        # IP with any non-CDN host gets the full port set, so coverage
+        # is never silently narrowed. The old single invocation carried
+        # the CDN port restriction for all targets at once.
+        def _host_is_cdn(host: Host) -> bool:
+            return bool(host.cdn or (host.http and host.http.cdn))
+
+        target_hosts: dict[str, list[Host]] = {}
+        for host in hosts:
+            for target in _scan_targets(host):
+                target_hosts.setdefault(target, []).append(host)
+        exclude_cdn = bool(state.profile.exclude_cdn_ports)
+        groups: dict[bool, list[str]] = {True: [], False: []}
+        for target in ip_targets:
+            is_cdn = exclude_cdn and all(
+                _host_is_cdn(h) for h in target_hosts.get(target, []))
+            groups[is_cdn].append(target)
         naabu_ports: dict[str, list[int]] = {}
-        if result is not None and readable_file(getattr(result, "stdout_path", None)):
-            naabu_ports = parse_naabu_jsonl(result.stdout_path)
-        if result is not None and _usable(result):
-            used = True
+        group_results: list = []
+        if binary:
+            from .manifest import redact_command
+
+            for is_cdn in (True, False):
+                targets = groups[is_cdn]
+                if not targets:
+                    continue
+                label = "cdn" if is_cdn else "non-cdn"
+                target_file = _write_targets(ctx, f"naabu-{label}", targets)
+                argv = [binary,
+                        *naabu_args_for_target(cdn=is_cdn,
+                                               exclude_cdn=exclude_cdn),
+                        "-list", str(target_file)]
+                # Actual command/settings on the record (the manifest
+                # also records each invocation via RecordingToolRunner).
+                notes.append(
+                    f"naabu {label} group: {len(targets)} target(s), "
+                    f"command: {redact_command(argv)}")
+                result = _run_tool(ctx, argv, host=hosts[0].host)
+                group_results.append(result)
+                if result is not None and readable_file(
+                        getattr(result, "stdout_path", None)):
+                    for target, ports in parse_naabu_jsonl(
+                            result.stdout_path).items():
+                        naabu_ports[target] = sorted(
+                            {*naabu_ports.get(target, []), *ports})
+            if groups[True] or groups[False]:
+                notes.append(
+                    "naabu port settings by group: "
+                    + (f"{len(groups[True])} CDN target(s) scanned on "
+                       "80,443 only (-p 80,443 -exclude-cdn); "
+                       if groups[True] else "")
+                    + (f"{len(groups[False])} non-CDN target(s) scanned "
+                       "on the full top-100 set (-top-ports 100)"
+                       if groups[False] else ""))
+        all_usable = bool(group_results) and all(
+            _usable(r) for r in group_results)
+        any_timed_out = any(_timed_out(r) for r in group_results)
+
+        def _apply_naabu_ports() -> None:
             for host in hosts:
                 known = {finding.port for finding in host.ports}
-                for port in naabu_ports.get(_scan_key(host), naabu_ports.get(host.host, [])):
+                for port in sorted({p for t in _scan_targets(host)
+                                    for p in naabu_ports.get(t, [])}
+                                   | set(naabu_ports.get(host.host, []))):
                     if port not in known:
                         host.ports.append(PortFinding(port=port))
                 host.ports.sort(key=lambda finding: finding.port)
                 ctx.store.upsert_host(host)
+
+        if all_usable:
+            used = True
+            _apply_naabu_ports()
             coverage_note = (
-                "port coverage: naabu top-100 ports per host"
-                + (" (CDN-fronted hosts: 80,443 only, -exclude-cdn)"
-                   if state.profile.exclude_cdn_ports else "")
+                "port coverage: naabu "
+                + (f"top-100 ports on {len(groups[False])} non-CDN "
+                   "target(s), 80,443 only on "
+                   f"{len(groups[True])} CDN target(s)"
+                   if groups[True] else "top-100 ports per host")
                 + "; nmap fingerprinted only ports found open, so a port "
-                "outside the top-100, or missed by discovery, was NOT checked")
-        elif naabu_ports or _timed_out(result):
+                "outside the scanned set, or missed by discovery, was NOT checked")
+        elif naabu_ports or any_timed_out or (
+                group_results and not all_usable
+                and any(_usable(r) for r in group_results)):
+            # One group finished, the other did not: partial, even if
+            # the finished group found no open ports.
             # Partial discovery is kept, never presented as complete:
             # every host is rechecked with the builtin short list and
             # the results merged, and the note names the limit.
             used = bool(naabu_ports)
             builtin_recheck = True
-            for host in hosts:
-                known = {finding.port for finding in host.ports}
-                for port in naabu_ports.get(_scan_key(host), naabu_ports.get(host.host, [])):
-                    if port not in known:
-                        host.ports.append(PortFinding(port=port))
-                ctx.store.upsert_host(host)
+            _apply_naabu_ports()
             _warn(ctx, "[portscan] naabu "
-                       f"{'timed out' if _timed_out(result) else 'failed'} - "
+                       f"{'timed out' if any_timed_out else 'failed'} - "
                        "partial ports kept, builtin recheck for all hosts")
             notes.append(
-                f"naabu {'timed out' if _timed_out(result) else 'failed'}: "
+                f"naabu {'timed out' if any_timed_out else 'failed'}: "
                 f"kept partial ports for {len(naabu_ports)} hosts; "
                 "all hosts rechecked with the builtin connect scan")
             coverage_note = (
@@ -1049,47 +1135,65 @@ class PortScanStage:
 
         if not used or builtin_recheck:
             todo = list(hosts) if builtin_recheck else [h for h in hosts if not h.ports]
-            def _scan(host: Host):
+            # One connect scan per unique address (all A/AAAA), shared by
+            # every host on that address; a host's ports are the union
+            # over its addresses.
+            addresses = sorted({t for h in todo for t in _scan_targets(h)})
+            if state.scope.fixture_mode:
+                addresses = sorted({h.host.split(":")[0] for h in todo})
+            def _scan(address: str):
                 started = time.monotonic()
-                address = host.ips[0] if host.ips else host.host
-                if state.scope.fixture_mode:
-                    address = host.host.split(":")[0]
                 try:
                     ports = tcp_scan(
                         address, timeout_s=state.profile.tcp_timeout_s,
                         recheck_timeout_s=state.profile.tcp_recheck_timeout_s)
-                    if ":" in host.host:
-                        try:
-                            explicit = int(host.host.rsplit(":", 1)[1])
-                        except ValueError:
-                            explicit = 0
-                        if explicit and explicit not in ports and explicit in _open_or_probe(address, explicit, state):
-                            ports.append(explicit)
-                    return host, sorted(ports), "", time.monotonic() - started
+                    return address, sorted(ports), "", time.monotonic() - started
                 except Exception as exc:
-                    return host, [], type(exc).__name__, time.monotonic() - started
+                    return address, [], type(exc).__name__, time.monotonic() - started
             scanned: dict[str, tuple] = {}
-            if todo:
-                with ThreadPoolExecutor(max_workers=min(10, len(todo))) as pool:
-                    futures = {pool.submit(_scan, host): host for host in todo}
+            if addresses:
+                with ThreadPoolExecutor(max_workers=min(10, len(addresses))) as pool:
+                    futures = {pool.submit(_scan, a): a for a in addresses}
                     for done, future in enumerate(as_completed(futures), 1):
-                        host = futures[future]
+                        address = futures[future]
                         try:
                             outcome = future.result()
                         except Exception as exc:  # worker guards itself
-                            outcome = (host, [], type(exc).__name__, 0.0)
-                        scanned[host.host] = outcome
-                        _progress(ctx, "portscan", done, len(todo),
-                                  f"hosts scanned ({host.host} {outcome[3]:.1f}s)")
+                            outcome = (address, [], type(exc).__name__, 0.0)
+                        scanned[address] = outcome
+                        _progress(ctx, "portscan", done, len(addresses),
+                                  f"addresses scanned ({address} {outcome[3]:.1f}s)")
             for host in todo:  # input order, not completion order
-                _host, ports, error, _seconds = scanned[host.host]
-                if error:
+                targets = ([host.host.split(":")[0]] if state.scope.fixture_mode
+                           else _scan_targets(host))
+                ports: set[int] = set()
+                errors: list[str] = []
+                for address in targets:
+                    _addr, found, error, _seconds = scanned.get(
+                        address, (address, [], "not_scanned", 0.0))
+                    if error:
+                        errors.append(f"{address}: {error}")
+                    ports.update(found)
+                if ":" in host.host and not state.scope.fixture_mode:
+                    try:
+                        explicit = int(host.host.rsplit(":", 1)[1])
+                    except ValueError:
+                        explicit = 0
+                    if explicit and explicit not in ports and targets and \
+                            explicit in _open_or_probe(targets[0], explicit, state):
+                        ports.add(explicit)
+                if errors and not ports:
                     notes.append(
                         f"{host.host}: builtin port scan could not run "
-                        f"({error}); its ports are unchecked, not closed")
+                        f"({'; '.join(errors)}); its ports are unchecked, not closed")
                     continue
+                if errors:
+                    notes.append(
+                        f"{host.host}: builtin port scan partial "
+                        f"({'; '.join(errors)}); ports from the other "
+                        "address(es) kept")
                 known = {finding.port for finding in host.ports}
-                for port in ports:
+                for port in sorted(ports):
                     if port not in known:
                         host.ports.append(PortFinding(port=port))
                 host.ports.sort(key=lambda finding: finding.port)
@@ -1121,16 +1225,39 @@ class PortScanStage:
         _group_index: dict[tuple[str, tuple[int, ...]], int] = {}
         for host in targets:
             ports_key = tuple(sorted({finding.port for finding in host.ports}))
-            key = (_scan_key(host), ports_key)
-            if key in _group_index:
-                nmap_groups[_group_index[key]][2].append(host)
-            else:
-                _group_index[key] = len(nmap_groups)
-                nmap_groups.append((key[0], ports_key, [host]))
+            for address in _scan_targets(host):
+                key = (address, ports_key)
+                if key in _group_index:
+                    if host not in nmap_groups[_group_index[key]][2]:
+                        nmap_groups[_group_index[key]][2].append(host)
+                else:
+                    _group_index[key] = len(nmap_groups)
+                    nmap_groups.append((key[0], ports_key, [host]))
         if len(nmap_groups) < len(targets):
             notes.append(
                 f"nmap deduplicated by IP: {len(targets)} hosts -> "
                 f"{len(nmap_groups)} unique IP/port-set call(s)")
+        # Point 16: config/state nmap settings resolve ONCE, before
+        # any nmap call, and the actual settings + command go on the
+        # record (stage notes here; each invocation also lands in the
+        # manifest via RecordingToolRunner). An invalid setting is a
+        # clear note + no nmap, never a silent default or a crash:
+        # ports already found stay.
+        nmap_resolution = None
+        if nmap_binary and nmap_groups:
+            try:
+                nmap_resolution = resolve_nmap_args(
+                    list(nmap_groups[0][1]),
+                    state_profile=state.profile,
+                    config=getattr(getattr(ctx, "tool_config", None),
+                                   "nmap", None),
+                    can_use_raw_sockets=bool(getattr(
+                        ctx.env, "nmap_can_use_raw_sockets", False)))
+                notes.append(nmap_resolution.describe())
+            except ValueError as exc:
+                notes.append(f"nmap did not run: {exc}")
+                _warn(ctx, f"[portscan] nmap did not run: {exc}")
+                nmap_binary = None
         for done, (scan_target, ports_key, group_hosts) in enumerate(
                 nmap_groups if nmap_binary else [], 1):
             host = group_hosts[0]
@@ -1141,12 +1268,20 @@ class PortScanStage:
             try:
                 # --host-timeout is 60s; 90s of executor ceiling covers
                 # startup without letting one host hang the stage.
+                resolved = resolve_nmap_args(
+                    open_ports, state_profile=state.profile,
+                    config=getattr(getattr(ctx, "tool_config", None),
+                                   "nmap", None),
+                    can_use_raw_sockets=bool(getattr(
+                        ctx.env, "nmap_can_use_raw_sockets", False)))
+                argv = [nmap_binary, *resolved.args,
+                        "-oX", str(out), scan_target]
+                from .manifest import redact_command
+
+                notes.append(
+                    f"nmap command for {host.host}: {redact_command(argv)}")
                 result = _run_tool(
-                    ctx,
-                    [nmap_binary, *nmap_service_args(open_ports),
-                     "-oX", str(out), scan_target],
-                    host=host.host,
-                    timeout_s=90.0,
+                    ctx, argv, host=host.host, timeout_s=90.0,
                 )
             except Exception as exc:  # a failed fingerprint is not a failed stage
                 notes.append(

@@ -6,10 +6,19 @@ is done with them, one command removes them all — like clearing a
 cache.  It never touches config.yaml/config.json (the key and auth),
 the tool code, README, .git, .zer0x (updater state/backups) or .venv.
 When in doubt a path is kept and listed as kept.
+
+Ownership (phase-1 audit, point 10): a folder is only deleted when the
+tool can prove it created it - a valid `.zer0x-run.json` marker written
+when the run folder was created, or, for folders from before the marker
+existed, legacy evidence (run.db together with a report / ai-cache /
+crawl-urls file, at the top level or in the self-test `run/` subfolder).
+A folder merely *named* like a run folder, or named by `--out`, is not
+proof: an arbitrary `--out` folder is refused and listed as kept.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +30,9 @@ PROTECTED_DIRS = {".git", ".zer0x", ".venv"}
 
 #: Default run folders (run --out / self-test --out defaults).
 DEFAULT_RUN_DIRS = ("zer0x-run", "zer0x-selftest")
+
+#: Ownership marker written into every run folder the tool creates.
+MARKER_NAME = ".zer0x-run.json"
 
 #: Loose generated files in the tool folder itself.
 LOOSE_PATTERNS = (
@@ -52,6 +64,60 @@ class CleanPlan:
         return sum(t.size for t in self.targets)
 
 
+def write_run_marker(directory: Path, *, kind: str = "run", run_id: str = "") -> Path:
+    """Stamp a folder the tool just created as tool-owned (for `clean`).
+
+    The folder is made private (0700) at the same time: it will hold
+    run.db and reports with full secret values.  An existing valid
+    marker is kept as-is (resume into the same folder)."""
+    from .perms import secure_dir, secure_file
+
+    directory = secure_dir(directory)
+    marker = directory / MARKER_NAME
+    if not _valid_marker(marker):
+        marker.write_text(json.dumps(
+            {"tool": "zer0x", "kind": kind, "run_id": run_id}, indent=1) + "\n",
+            encoding="utf-8")
+        secure_file(marker)
+    return marker
+
+
+def _valid_marker(marker: Path) -> bool:
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(payload, dict) and payload.get("tool") == "zer0x"
+            and payload.get("kind") in ("run", "selftest"))
+
+
+def _legacy_evidence(path: Path) -> bool:
+    """Pre-marker run folder: run.db *and* another generated artefact.
+
+    run.db alone is not enough (anyone can have a file by that name);
+    run.db next to a report/ai-cache/crawl-urls file is the shape only
+    this tool leaves.  The self-test layout (`run/run.db` + report) is
+    recognised one level down."""
+    for base in (path, path / "run"):
+        if not (base / "run.db").is_file():
+            continue
+        if (base / "ai-cache.json").is_file():
+            return True
+        if any(base.glob("report-*.md")) or any(base.glob("report-*.json")):
+            return True
+        if any(base.glob("crawl-urls-*.txt")):
+            return True
+    return False
+
+
+def is_owned_run_folder(path: Path) -> bool:
+    """True only when the tool can prove it created this folder."""
+    if not path.is_dir() or path.is_symlink() or path.name in PROTECTED_DIRS:
+        return False
+    return _valid_marker(path / MARKER_NAME) or _legacy_evidence(path)
+
+
+
 def _measure(path: Path) -> CleanTarget:
     if path.is_file() or path.is_symlink():
         try:
@@ -70,12 +136,9 @@ def _measure(path: Path) -> CleanTarget:
 
 
 def _is_run_folder(path: Path) -> bool:
-    """A folder the tool generated: named like one, or holding run.db."""
-    if not path.is_dir() or path.name in PROTECTED_DIRS:
-        return False
-    if path.name.startswith(("zer0x-run", "zer0x-selftest")):
-        return True
-    return (path / "run.db").is_file()
+    """A folder the tool generated - proven by marker/legacy evidence,
+    never by name alone."""
+    return is_owned_run_folder(path)
 
 
 def collect(root: Path, extra_out: list[str] | None = None,
@@ -84,7 +147,7 @@ def collect(root: Path, extra_out: list[str] | None = None,
     plan = CleanPlan()
     seen: set[Path] = set()
 
-    def add(path: Path) -> None:
+    def add(path: Path, *, require_owned: bool = False) -> None:
         path = path if path.is_absolute() else root / path
         if not path.exists() and not path.is_symlink():
             return
@@ -99,19 +162,27 @@ def collect(root: Path, extra_out: list[str] | None = None,
         if path.is_dir() and ((path / "zer0x").is_dir() or (path / ".git").exists()):
             plan.kept.append(f"{path} (holds tool code / .git)")
             return
+        # Ownership: run folders (defaults, --all finds, --out names) are
+        # deleted only with a valid marker or legacy evidence.  An
+        # arbitrary folder the operator points --out at is kept, loudly.
+        if require_owned and path.is_dir() and not is_owned_run_folder(path):
+            plan.kept.append(
+                f"{path} (no {MARKER_NAME} marker or legacy run evidence - "
+                "not proven tool-owned, kept)")
+            return
         seen.add(resolved)
         plan.targets.append(_measure(path))
 
     # Run folders: defaults, plus every run folder found with --all,
     # plus any --out folder the operator names explicitly.
     for name in DEFAULT_RUN_DIRS:
-        add(root / name)
+        add(root / name, require_owned=True)
     if all_runs:
         for child in sorted(root.iterdir()):
             if _is_run_folder(child):
-                add(child)
+                add(child, require_owned=True)
     for out in extra_out or []:
-        add(Path(out))
+        add(Path(out), require_owned=True)
 
     # Loose generated files in the tool folder.
     for pattern in LOOSE_PATTERNS:
@@ -175,6 +246,9 @@ def clean(root: Path | None = None, extra_out: list[str] | None = None,
     if not plan.targets:
         out("clean: nothing to delete (no run outputs or caches found); "
             "config kept")
+        for kept in plan.kept:
+            if "not proven" in kept or "holds tool" in kept:
+                out(f"clean: kept {kept}")
         return 0
     out("clean: will delete:")
     for target in plan.targets:

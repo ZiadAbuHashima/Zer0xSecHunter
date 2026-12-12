@@ -209,9 +209,9 @@ def test_kiterunner_parser_accepts_json_lines_pretty_lines_and_arrays():
     )
     found = parse_kiterunner_output(text, host="a.example.com")
     keys = {e.key for e in found}
-    assert "GET /api/v1/admin" in keys
-    assert "GET /api/v1/users/{int}" in keys
-    assert "GET /api/v1/health" in keys
+    assert "GET https://a.example.com:443/api/v1/admin" in keys
+    assert "GET https://a.example.com:443/api/v1/users/{int}" in keys
+    assert "GET https://a.example.com:443/api/v1/health" in keys
     assert all(e.discovery is DiscoveryMethod.KITERUNNER for e in found)
 
 
@@ -240,8 +240,8 @@ def test_kiterunner_runs_for_each_api_base_the_crawl_found(tmp_path):
     assert len(kr_calls) == 1, ctx.tools.calls
     assert kr_calls[0][2] == "https://app.example.com/api/v1"  # the base, not one endpoint
     assert "-w" in kr_calls[0] and str(wordlist) in kr_calls[0]
-    assert "GET /api/v1/admin" in ctx.state.endpoints
-    assert "GET /api/v1/secret" in ctx.state.endpoints
+    assert "GET https://app.example.com:443/api/v1/admin" in ctx.state.endpoints
+    assert "GET https://app.example.com:443/api/v1/secret" in ctx.state.endpoints
     assert ctx.budget.kiterunner_used == 3  # 3 wordlist lines x 1 method
     assert any("kiterunner found 2" in note for note in artifact.notes)
 
@@ -264,7 +264,7 @@ def test_kiterunner_refuses_a_scan_over_the_request_cap(tmp_path):
         status_code=200, content_type="application/json")
     artifact = ApiDiscoveryStage().run(ctx)
     assert not [c for c in ctx.tools.calls if c and c[0] == "kr"]
-    assert "GET /api/v1/x" not in ctx.state.endpoints
+    assert "GET https://app.example.com:443/api/v1/x" not in ctx.state.endpoints
     assert any("exceed" in note for note in artifact.notes)
 
 
@@ -623,7 +623,7 @@ def test_api_is_discovered_from_katana_output_not_supplied(tmp_path):
     kr_calls = [c for c in ctx.tools.calls if c and c[0] == "kr"]
     assert len(kr_calls) == 1
     assert kr_calls[0][2] == "https://app.example.com/api/v1"
-    assert "GET /api/v1/admin" in ctx.state.endpoints
+    assert "GET https://app.example.com:443/api/v1/admin" in ctx.state.endpoints
 
 
 def test_js_bundle_with_a_known_vulnerable_library_yields_a_cve_finding(tmp_path):

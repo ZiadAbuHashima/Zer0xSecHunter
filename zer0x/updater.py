@@ -1,5 +1,21 @@
 """Self-update for Zer0xSecHunter — stdlib only, no token handling.
 
+Origin verification (phase-4 audit, point 20): if a local ``origin``
+remote already exists, it must point at the expected repository
+(``ZiadAbuHashima/Zer0xSecHunter`` on github.com; https and ssh URL
+forms, with or without ``.git``, are equivalent) and the local branch
+must be ``main`` - checked BEFORE any fetch, so a mismatch fails with
+one clear line and nothing touched (config/runs preserved, no refs
+moved). The fetched HEAD must fast-forward the local HEAD (descendant
+check before anything is backed up or recorded). Commits before/after
+are recorded in ``.zer0x/last-update.json`` and printed.
+
+Honest limit: there is NO signature scheme - no signed commits/tags
+are published, so none is verified or invented here. Trust rests on
+git's transport authentication to github.com plus this origin check;
+anyone who can rewrite the expected repo or the local git config can
+defeat it. That is documented, not papered over.
+
 The tool is distributed from a private GitHub repo.  Downloading a ZIP
 for every fix (download / delete / re-download) is replaced by git:
 
@@ -34,6 +50,7 @@ from pathlib import Path
 
 DEFAULT_REMOTE = "https://github.com/ZiadAbuHashima/Zer0xSecHunter.git"
 DEFAULT_BRANCH = "main"
+EXPECTED_REPO = "ziadabuhashima/zer0xsechunter"  # owner/repo, lower-case
 # Local files that must survive every update.  Git already preserves
 # untracked/ignored files; this list is asserted in tests and used to
 # warn if a repo file would ever collide with one of them.
@@ -75,6 +92,98 @@ def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     return result
 
 
+def normalize_remote_url(url: str) -> str | None:
+    """Canonical ``host/owner/repo`` for a GitHub remote URL, else None.
+
+    Accepts https/http/git/ssh URL forms and scp-like
+    ``git@github.com:owner/repo``, with or without ``.git`` / trailing
+    slash. Userinfo (which could carry a token) is never kept. A
+    local path or a non-GitHub host returns None - callers compare
+    those literally instead.
+    """
+    text = str(url or "").strip()
+    match = re.match(
+        r"^(?:https?|git|ssh)://(?:[^@/]+@)?([^/]+)/(.+)$", text)
+    if not match:
+        match = re.match(r"^(?:[^@/]+@)?([^/:]+):(.+)$", text)
+        # scp-like only when the host looks like a host, not a path
+        if match and ("." not in match.group(1) or "/" in match.group(1)):
+            return None
+    if not match:
+        return None
+    host, path = match.group(1).lower(), match.group(2).strip("/")
+    if path.lower().endswith(".git"):
+        path = path[:-4]
+    parts = [part for part in path.split("/") if part]
+    if host != "github.com" or len(parts) != 2:
+        return None
+    return f"github.com/{parts[0].lower()}/{parts[1].lower()}"
+
+
+def _sanitized_remote(url: str) -> str:
+    """A remote URL safe to print: normalized form, or host/path only."""
+    normalized = normalize_remote_url(url)
+    if normalized:
+        return normalized
+    text = re.sub(r"://[^@/]+@", "://", str(url or "").strip())
+    return text[:120]
+
+
+def verify_origin(root: Path, remote: str = DEFAULT_REMOTE,
+                  branch: str = DEFAULT_BRANCH) -> str:
+    """Verify an existing origin + branch before anything is touched.
+
+    Returns the sanitized origin description. Raises UpdateError with
+    one clear line on mismatch; the caller must run this before any
+    fetch/reset so a refusal leaves the folder exactly as it was.
+    No ``.git`` / no ``origin`` yet is fine: the updater creates it
+    from the expected remote itself.
+    """
+    if not (root / ".git").exists():
+        return _sanitized_remote(remote)
+    # The expected remote itself must be the expected repo when it is
+    # a GitHub URL (a tampered default must not bless a wrong origin).
+    expected_norm = normalize_remote_url(remote)
+    if expected_norm and expected_norm != f"github.com/{EXPECTED_REPO}":
+        raise UpdateError(
+            f"update refused: expected remote {_sanitized_remote(remote)} "
+            f"is not github.com/{EXPECTED_REPO} - nothing touched")
+    remotes = _git(root, "remote", check=False).stdout.split()
+    if "origin" not in remotes:
+        return _sanitized_remote(remote)
+    # Raw configured URL, not `remote get-url`: insteadOf rewrites are
+    # a local transport convenience and must not mask the real origin.
+    actual = _git(root, "config", "--get", "remote.origin.url",
+                  check=False).stdout.strip()
+    actual_norm = normalize_remote_url(actual)
+    if expected_norm:
+        matches = actual_norm == expected_norm
+    else:
+        # Local-path remote (test fixtures): literal match, or the
+        # same path resolved - never a different repository.
+        matches = bool(actual) and (
+            actual.rstrip("/") == str(remote).rstrip("/")
+            or Path(actual).resolve() == Path(str(remote)).resolve()
+            if Path(actual).exists() or Path(str(remote)).exists()
+            else actual.rstrip("/") == str(remote).rstrip("/"))
+    if not matches:
+        raise UpdateError(
+            f"update refused: origin {_sanitized_remote(actual) or '(unset)'} "
+            f"does not point to {_sanitized_remote(remote)} - "
+            "nothing touched; fix with: git remote set-url origin "
+            f"{DEFAULT_REMOTE}")
+    current = _git(root, "rev-parse", "--abbrev-ref", "HEAD",
+                   check=False).stdout.strip()
+    head = _head(root)
+    if head and current and current != branch:
+        raise UpdateError(
+            f"update refused: local branch is {current!r}, expected "
+            f"{branch!r} - nothing touched; switch with: "
+            f"git switch {branch}")
+    return _sanitized_remote(actual)
+
+
+
 def _head(root: Path) -> str:
     result = _git(root, "rev-parse", "HEAD", check=False)
     return result.stdout.strip() if result.returncode == 0 else ""
@@ -101,11 +210,16 @@ def _backup_files(root: Path, rel_paths: list[str]) -> Path | None:
     return dest
 
 
-def _record_state(root: Path, previous_head: str) -> None:
+def _record_state(root: Path, previous_head: str, *,
+                  new_head: str = "", origin: str = "",
+                  branch: str = DEFAULT_BRANCH) -> None:
     state_dir = root / ".zer0x"
     state_dir.mkdir(exist_ok=True)
     (state_dir / "last-update.json").write_text(json.dumps({
         "previous_head": previous_head,
+        "new_head": new_head,
+        "origin": origin,
+        "branch": branch,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }, indent=2) + "\n", encoding="utf-8")
 
@@ -185,6 +299,9 @@ def update(root: Path | None = None, *, remote: str = DEFAULT_REMOTE,
         _verify(root, self_test)
         return 0
 
+    # Point 20: verify origin + branch BEFORE init/fetch/reset, so a
+    # mismatch touches nothing at all.
+    origin_desc = verify_origin(root, remote, branch)
     converting = not (root / ".git").exists()
     if converting:
         out("no .git here (ZIP copy) - converting this folder to an "
@@ -214,6 +331,16 @@ def update(root: Path | None = None, *, remote: str = DEFAULT_REMOTE,
     if head == target and not converting:
         out(f"already up to date: v{version_before} ({head[:8]})")
         return 0
+
+    if head and not converting:
+        # Fast-forward only, proven BEFORE backups/state are written:
+        # the fetched HEAD must be a descendant of the local HEAD.
+        ancestor = _git(root, "merge-base", "--is-ancestor", "HEAD",
+                        f"origin/{branch}", check=False)
+        if ancestor.returncode != 0:
+            raise UpdateError(
+                "local history diverged from GitHub - update stopped, "
+                "nothing touched; inspect with `git log --oneline -5`")
 
     modified = modified_tracked(root)
     if modified and not force and not converting:
@@ -250,7 +377,8 @@ def update(root: Path | None = None, *, remote: str = DEFAULT_REMOTE,
         if backup:
             out(f"backed up local changes to {backup}")
 
-    _record_state(root, head)
+    _record_state(root, head, new_head=target, origin=origin_desc,
+                  branch=branch)
     if converting or not head:
         _git(root, "reset", "--hard", f"origin/{branch}")
         _git(root, "branch", "--set-upstream-to", f"origin/{branch}", branch,
@@ -263,7 +391,11 @@ def update(root: Path | None = None, *, remote: str = DEFAULT_REMOTE,
                 "local history diverged from GitHub - update stopped, "
                 "nothing touched; inspect with `git log --oneline -5`")
     version_after = _verify(root, self_test)
-    out(f"updated: v{version_before} -> v{version_after} ({target[:8]})")
+    _record_state(root, head, new_head=_head(root) or target,
+                  origin=origin_desc, branch=branch)
+    out(f"updated: v{version_before} -> v{version_after} "
+        f"({head[:8] or 'none'} -> {target[:8]}, origin {origin_desc}, "
+        f"branch {branch})")
     for line in incoming:
         out(f"  {line}")
     out("config.yaml/config.json and run folders were not touched")

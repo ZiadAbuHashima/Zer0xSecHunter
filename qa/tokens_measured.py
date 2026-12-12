@@ -5,7 +5,8 @@ Two numbers, both measurements:
   1. **The run that actually happened.** `self-test` against the loopback
      fixture, through the real `GeminiClient` (its transport points at the local
      stub). Every call left a row with the prompt characters and the counted
-     tokens, and `state.ai_tokens` is their sum.
+     tokens; `state.ai_tokens` is the charged sum (input estimate +
+     output reserve per call, preflight included).
   2. **The worst case the quotas allow.** 44 calls, each carrying the largest
      packet the code will build (3000 characters) and the largest batch its
      quota allows. The prompt for each one is built by the real client and
@@ -60,7 +61,7 @@ def measure_a_real_run(out: Path) -> dict:
         bucket["calls"] += 1
         bucket["items"] += int(row.get("items", 0))
         bucket["chars"] += int(row.get("prompt_chars", 0))
-        bucket["tokens"] += int(row.get("prompt_tokens", 0))
+        bucket["tokens"] += int(row.get("charged_tokens", 0))
     return {
         "calls": state.ai_calls,
         "tokens": state.ai_tokens,
@@ -99,7 +100,7 @@ def measure_the_worst_case() -> dict:
                     "call": call + 1,
                     "items": quota.batch,
                     "packet_chars": sum(p["chars"] for p in packets),
-                    "prompt_tokens": priced,
+                    "charged_tokens": priced,
                 }
             )
     return {
@@ -110,7 +111,7 @@ def measure_the_worst_case() -> dict:
         "packet_chars": total_chars,
         "max_packet_chars": MAX_PACKET_CHARS,
         "per_call_avg_tokens": round(total_tokens / len(rows), 1),
-        "largest_call": max(rows, key=lambda r: r["prompt_tokens"]),
+        "largest_call": max(rows, key=lambda r: r["charged_tokens"]),
         "rows": rows,
     }
 

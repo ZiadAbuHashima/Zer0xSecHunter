@@ -78,8 +78,11 @@ def test_the_price_is_the_count_of_the_prompt_that_is_actually_sent(monkeypatch)
     priced = client.price(request)
     client.decide(request)
     assert sent, "the client must have sent one prompt"
-    assert priced == tokencount.count(sent[0])
-    assert client.usage[0]["prompt_tokens"] == priced
+    # Price = prompt tokens + conservative output reserve (point 18):
+    # charging the prompt alone understates the call by its answer.
+    assert priced == tokencount.count(sent[0]) + client.output_reserve(request)
+    assert client.usage[0]["prompt_tokens"] == tokencount.count(sent[0])
+    assert client.usage[0]["charged_tokens"] == priced
     assert client.usage[0]["prompt_chars"] == len(sent[0])
     assert client.usage[0]["kind"] == "explain"
 
@@ -92,7 +95,8 @@ def test_the_budget_is_charged_tokens_not_packet_characters(monkeypatch):
     execute([request], client=client, state=state, budget=budget)
     charged = budget.ai_tokens
     packet_chars = sum(p["chars"] for p in request.packets)
-    assert charged == client.usage[0]["prompt_tokens"]
+    assert charged == client.usage[0]["charged_tokens"]
+    assert charged > client.usage[0]["prompt_tokens"]  # output reserve included
     assert charged != packet_chars, "the old code charged characters; it must not any more"
     assert charged > 0
 
@@ -121,7 +125,9 @@ def test_the_measured_total_lands_on_the_state(monkeypatch):
     state = _empty_state()
     _record_ai_usage(state, None, client)
     assert state.ai_calls == 1
-    assert state.ai_tokens == client.usage[0]["prompt_tokens"]
+    assert state.ai_tokens == client.usage[0]["charged_tokens"]
+    assert state.ai_usage_summary["input_tokens_estimated"] == \
+        client.usage[0]["prompt_tokens"]
     assert state.ai_token_counter.startswith("heuristic")
     assert state.ai_usage and state.ai_usage[0]["kind"] == "explain"
 

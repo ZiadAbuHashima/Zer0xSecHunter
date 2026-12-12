@@ -290,6 +290,14 @@ class HttpFingerprint(_Model):
     cert_sha256: str = ""
     cdn: str = ""               # httpx -cdn: provider name when the host sits behind one
     redirect_chain: list[str] = Field(default_factory=list)
+    #: Challenge-detection signals (phase-2 audit, point 19): header and
+    #: Set-Cookie *names* only (never values), body markers matched, and
+    #: the redirect Location. Liveness used to pass only the Server
+    #: header to challenge detection, so body/cookie evidence was lost.
+    header_names: list[str] = Field(default_factory=list)
+    cookie_names: list[str] = Field(default_factory=list)
+    body_markers: list[str] = Field(default_factory=list)
+    location: str = ""
     observed_at: datetime = Field(default_factory=utcnow)
 
 
@@ -299,6 +307,12 @@ class ChallengeRecord(_Model):
     provider: ChallengeProvider
     marker: str
     page_type: str = ""                # captcha | interstitial | blocked
+    #: Multi-signal verdict (point 19): confirmed | probable | possible |
+    #: none | unknown. Only confirmed/probable make a host CHALLENGED;
+    #: a possible record is evidence attached to a host whose state is
+    #: still decided by its status (2xx/3xx distinct = ALIVE).
+    classification: str = "unknown"
+    evidence: list[str] = Field(default_factory=list)
     resolution: ChallengeResolution = ChallengeResolution.NONE
     attempts: int = 0
     detected_at: datetime = Field(default_factory=utcnow)
@@ -367,9 +381,28 @@ class Endpoint(_Model):
     source_refs: list[str] = Field(default_factory=list)
     # API documentation: what the endpoint accepts and returns, not just where it is.
     params: list[str] = Field(default_factory=list)
-    auth: str = ""                              # bearer | api_key | cookie | basic | none | unknown
+    auth: str = ""                              # required | none | unknown (requirement summary;
+                                                # "none" only from unauthenticated success or a
+                                                # spec declaring no security - never from a 2xx
+                                                # that carried config auth)
+    #: Point 8: three separate facts, never conflated.
+    #: auth_context - was auth sent on the probe? authenticated |
+    #:   unauthenticated | unknown ("" = no probe context recorded)
+    #: auth_evidence - what the response proved: authenticated_success |
+    #:   unauthenticated_success | authentication_required | unknown
+    #: probe_status - probed | failed | not_probed | not_probed_external |
+    #:   not_probed_no_concrete_url | not_probed_budget | not_probed_disabled
+    auth_context: str = ""
+    auth_evidence: str = ""
+    probe_status: str = "not_probed"
+    #: Point 14: how JS discovery found it - static_string | fetch | xhr |
+    #: library | dynamic_candidate ("" for non-JS sources). A dynamic
+    #: candidate is a skeleton needing manual recheck, never probed and
+    #: never counted as a confirmed API endpoint.
+    source_class: str = ""
+    dynamic_candidate: bool = False
     response_shape: dict[str, str] = Field(default_factory=dict)
-    origin: str = "in_scope"                    # in_scope | external (an API host found off-apex)
+    origin: str = "in_scope"                    # in_scope | external | unknown (API scope class)
     notes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -395,6 +428,14 @@ class Finding(_Model):
     indicator_classes: list[IndicatorClass] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     note: str = ""
+    #: Deterministic presentation (checks phase): severity is a triage
+    #: label, status separates confirmed evidence from VERIFY items that
+    #: need authorised server-side confirmation. Impact/recommendation
+    #: are fixed text per category (zer0x/checks.py), never model prose.
+    severity: str = "info"           # info | low | medium | high | critical
+    status: str = ""                 # confirmed | verify | "" (derive)
+    impact: str = ""
+    recommendation: str = ""
     explanation: str = ""            # plain-language prose, AI-authored, never evidence
     explanation_source: str = ""     # "" or "ai"
 
@@ -470,6 +511,14 @@ class CveMatch(_Model):
     summary: str = ""
     advisory_url: str = ""
     matched_range: str = ""
+    #: Point 15: the match decomposed. A name-only hit is not "affected":
+    #: package_match (name), ecosystem_match (matched|mismatched|unknown),
+    #: version_in_range (True|False|None=unknown) and confidence are
+    #: separate facts in the evidence.
+    package_match: bool = False
+    ecosystem: str = ""
+    ecosystem_match: str = "unknown"
+    version_in_range: bool | None = None
     confidence: Confidence = Confidence.INFERRED
     #: "table" = matched by the held data; "model_verified" = a model proposed
     #: this advisory and the held data then confirmed it applies.
@@ -511,6 +560,10 @@ class ComponentVersion(_Model):
     version: str = ""
     source: VersionSource
     evidence_ref: str = ""
+    #: Package ecosystem when known ("npm" from a JS bundle/manifest);
+    #: "" = unknown, which CVE matching records as ecosystem unknown
+    #: rather than assuming a match (point 15).
+    ecosystem: str = ""
     confidence: Confidence = Confidence.INFERRED
 
     @model_validator(mode="after")
@@ -572,6 +625,10 @@ class JsAsset(_Model):
     sha256: str = ""
     fetched: bool = False
     error: str = ""
+    #: Response-size record: the read limit applied and whether the bundle
+    #: was cut at it (partial analysis, recorded - never silent).
+    max_bytes: int = 0
+    truncated: bool = False
     #: Backend surface read out of this bundle (see jsintel.extract_backend_info):
     #: API bases it calls, backend hostnames, websocket URLs. Evidence, not a
     #: finding on its own — the API stage crawls the bases, the correlate stage
@@ -630,11 +687,49 @@ class SecurityHeaderCheck(_Model):
     url: str
     missing_headers: list[str] = Field(default_factory=list)
     insecure_cookies: list[str] = Field(default_factory=list)  # "name: missing secure,httponly"
+    #: Present headers and weak values, with the directive/flag evidence
+    #: (never a cookie value). A present-but-weak CSP is a finding; a
+    #: present strong header is a positive control. Both are recorded.
+    present_headers: list[str] = Field(default_factory=list)
+    weak_headers: list[str] = Field(default_factory=list)
+    cookie_checks: list[str] = Field(default_factory=list)
+    csp_directives: dict[str, str] = Field(default_factory=dict)
     checked_at: datetime = Field(default_factory=utcnow)
 
     @property
     def clean(self) -> bool:
-        return not self.missing_headers and not self.insecure_cookies
+        return (not self.missing_headers and not self.insecure_cookies
+                and not self.weak_headers)
+
+
+class SecurityCheck(_Model):
+    """One deterministic, evidence-based security check result.
+
+    `status` is the honesty contract: `confirmed` = the evidence itself
+    was observed (a header value, a 200 with a content signature, a
+    dictionary in a public payload); `verify` = a surface/signal that
+    needs authorised server-side confirmation and is never claimed as a
+    vulnerability; `positive_control` = a protection actually observed;
+    `not_checked` = the surface was not reached, stated as such.
+    Evidence strings carry signatures/statuses/samples only - never a
+    downloaded secret body or a cookie value.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("chk"))
+    host: str
+    kind: str = ""        # admin_login | admin_dictionary | auth_surface |
+                          # otp_policy | rate_limit | security_headers |
+                          # source_map | exposed_file | ...
+    target: str = ""      # URL / endpoint key / bundle the check is about
+    status: str = "verify"  # confirmed | verify | positive_control | not_checked | info
+    severity: str = "info"  # info | low | medium | high | critical
+    title: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    impact: str = ""
+    recommendation: str = ""
+    checked: bool = True
+    details: dict[str, str] = Field(default_factory=dict)
+    checked_at: datetime = Field(default_factory=utcnow)
 
 
 class JsWeakness(_Model):
@@ -686,11 +781,16 @@ class ApiSurface(_Model):
 
     host: str
     base_url: str = ""
-    origin: str = "in_scope"        # in_scope | external
+    origin: str = "in_scope"        # in_scope | external | unknown
     spec_url: str = ""              # openapi/swagger document, when one was found
     auth_schemes: list[str] = Field(default_factory=list)
     endpoint_keys: list[str] = Field(default_factory=list)
-    active_tested: bool = False     # true only when the operator turned testing on
+    #: Point 8: derived from execution, never from config. True only
+    #: when at least one endpoint on this host was actually probed and
+    #: answered; the counts say how many of how many.
+    active_tested: bool = False
+    probed_endpoints: int = 0
+    total_endpoints: int = 0
     evidence: Confidence = Confidence.INFERRED
     notes: list[str] = Field(default_factory=list)
 
@@ -832,6 +932,17 @@ class Budgets(_Model):
 class ScanProfile(_Model):
     nmap_profile: str = "safe"          # safe | service | vuln_opt_in
     nmap_extra_args: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _valid_nmap(self) -> "ScanProfile":
+        # Point 16: config/state nmap settings are validated where
+        # they enter, with the same allowlist the resolver enforces,
+        # so a dangerous extra arg fails clearly at load/startup.
+        from .toolargs import validate_nmap_extra_args, validate_nmap_profile
+
+        self.nmap_profile = validate_nmap_profile(self.nmap_profile)
+        self.nmap_extra_args = validate_nmap_extra_args(self.nmap_extra_args)
+        return self
     user_agents: list[str] = Field(default_factory=list)
     respect_retry_after: bool = True
     retry_after_cap_s: int = 300
@@ -935,6 +1046,12 @@ class RunState(_Model):
     #: Deterministic security-header checks, one per host (crawl stage).
     #: The correlate stage turns them into findings; the report lists them.
     header_checks: list[SecurityHeaderCheck] = Field(default_factory=list)
+    #: Deterministic security checks (admin/auth/OTP/rate-limit/CSP/
+    #: source-map/exposed-file surfaces), recorded by the crawl/JS/API
+    #: stages on surfaces those stages already discovered. Correlate
+    #: turns confirmed/VERIFY rows into findings; positive controls and
+    #: not-checked rows stay checks, never inflated into findings.
+    security_checks: list[SecurityCheck] = Field(default_factory=list)
     ai_model: str = ""
     ai_used: bool = False
     #: Measured, not estimated: one row per call actually sent, with the
@@ -943,6 +1060,17 @@ class RunState(_Model):
     ai_tokens: int = 0
     ai_token_counter: str = ""
     ai_usage: list[dict] = Field(default_factory=list)
+    #: Unified usage accounting (phase-3 point 18): provider-reported
+    #: totals kept apart from local estimates, per purpose/model/kind/
+    #: stage, preflight and probe calls included. Built by
+    #: `runner._record_ai_usage` from the per-call rows; `ai_tokens`
+    #: stays the budget-charged total (input estimate + output reserve)
+    #: so a resume seeds the cap with what was actually charged.
+    ai_usage_summary: dict = Field(default_factory=dict)
+    #: Every applied AI decision, linked to the evidence ids it relied
+    #: on (phase-3 point 13): {item_id, kind, item, action,
+    #: evidence_ids, source}. Bounded by the decision quotas.
+    ai_decisions: list[dict] = Field(default_factory=list)
     #: Decisions the model was asked for and did not deliver (a 429, a 404, a
     #: budget stop). A run that fell back to the rules must say so at the top of
     #: the report, not leave the operator to notice a thin result.
@@ -1083,6 +1211,12 @@ CREATE TABLE IF NOT EXISTS takeover_suspects (
     json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS takeover_host ON takeover_suspects(host);
+CREATE TABLE IF NOT EXISTS security_checks (
+    id   TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS security_checks_host ON security_checks(host);
 CREATE TABLE IF NOT EXISTS api_surfaces (
     host TEXT PRIMARY KEY,
     json TEXT NOT NULL
@@ -1146,11 +1280,22 @@ class StateStore:
         self._db.executescript(_SCHEMA_SQL)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
+        # run.db holds full secret values: 0600 (with WAL/SHM sidecars).
+        # The parent directory is NOT chmodded here - it may be the
+        # operator's home; the run folder itself is made 0700 by
+        # run_pipeline/write_run_marker.
+        from .perms import secure_db_files
+
+        secure_db_files(self.path)
 
     # -- lifecycle ---------------------------------------------------------- #
 
     def close(self) -> None:
+        from .perms import secure_db_files
+
+        secure_db_files(self.path)
         self._db.close()
+        secure_db_files(self.path)
 
     def __enter__(self) -> "StateStore":
         return self
@@ -1168,7 +1313,7 @@ class StateStore:
         for table in (
             "hosts", "endpoints", "findings", "secrets", "pages", "js_assets",
             "crawl_files", "parameters", "js_weaknesses", "takeover_suspects",
-            "api_surfaces", "stage_runs", "checkpoints", "events",
+            "security_checks", "api_surfaces", "stage_runs", "checkpoints", "events",
         ):
             self._db.execute(f"DELETE FROM {table}")
 
@@ -1182,6 +1327,9 @@ class StateStore:
             (str(state.schema_version),),
         )
         self.append_event("run_created", reason=f"target {state.scope.apex}")
+        from .perms import secure_db_files
+
+        secure_db_files(self.path)
         return state
 
     def save(self, state: RunState) -> None:
@@ -1216,7 +1364,12 @@ class StateStore:
             self.add_js_weakness(weakness)
         for suspect in state.takeover_suspects:
             self.add_takeover_suspect(suspect)
+        for check in state.security_checks:
+            self.add_security_check(check)
         self._db.commit()
+        from .perms import secure_db_files
+
+        secure_db_files(self.path)
 
     def load(self) -> RunState:
         row = self._db.execute("SELECT value FROM meta WHERE key='run'").fetchone()
@@ -1233,9 +1386,62 @@ class StateStore:
         state.parameters = list(self._iter_models_optional("parameters", Parameter))
         state.js_weaknesses = list(self._iter_models_optional("js_weaknesses", JsWeakness))
         state.takeover_suspects = list(self._iter_models_optional("takeover_suspects", TakeoverSuspect))
+        checks = list(self._iter_models_optional("security_checks", SecurityCheck))
+        if checks:
+            state.security_checks = checks
         state.api_surfaces = {a.host: a for a in self._iter_models("api_surfaces", ApiSurface)}
         state.stage_runs = list(self._iter_models("stage_runs", StageRun))
+        self._migrate_endpoint_keys(state)
         return state
+
+    @staticmethod
+    def _migrate_endpoint_keys(state: RunState) -> None:
+        """Tolerant read of a pre-phase-1 run.db.
+
+        Old endpoint keys were `METHOD /path` (no scheme/host/port, path
+        lowercased), so the same path on two hosts collided in storage.
+        On load each endpoint is rekeyed from its raw URL (or its host +
+        the old path) to the current identity, and references from
+        findings / parameters / API surfaces are remapped by (host, old
+        key).  Rows already merged away by the old storage cannot be
+        un-merged, but loading never crashes and nothing is dropped."""
+        from .normalize import endpoint_key, is_legacy_endpoint_key
+
+        remap: dict[tuple[str, str], str] = {}
+        rekeyed: dict[str, Endpoint] = {}
+        for endpoint in state.endpoints.values():
+            old_key = endpoint.key
+            if is_legacy_endpoint_key(old_key):
+                if endpoint.raw_urls:
+                    new_key = endpoint_key(endpoint.raw_urls[0], endpoint.method)
+                else:
+                    _method, _sep, path = old_key.partition(" ")
+                    host = endpoint.host or "unknown.invalid"
+                    new_key = endpoint_key(f"https://{host}{path}", endpoint.method)
+                endpoint.key = new_key
+                remap[(endpoint.host, old_key)] = new_key
+            existing = rekeyed.get(endpoint.key)
+            if existing is None:
+                rekeyed[endpoint.key] = endpoint
+            else:  # same identity after rekeying: keep both raw URL sets
+                for url in endpoint.raw_urls:
+                    if url not in existing.raw_urls:
+                        existing.raw_urls.append(url)
+        state.endpoints = rekeyed
+        if not remap:
+            return
+        for finding in state.findings:
+            if finding.endpoint_key:
+                finding.endpoint_key = remap.get(
+                    (finding.host, finding.endpoint_key), finding.endpoint_key)
+        for parameter in state.parameters:
+            if parameter.endpoint_key:
+                parameter.endpoint_key = remap.get(
+                    (parameter.host, parameter.endpoint_key), parameter.endpoint_key)
+        for surface in state.api_surfaces.values():
+            surface.endpoint_keys = [
+                remap.get((surface.host, key), key) for key in surface.endpoint_keys
+            ]
 
     # -- reads -------------------------------------------------------------- #
 
@@ -1330,7 +1536,7 @@ class StateStore:
     def upsert_endpoint(self, endpoint: Endpoint) -> Endpoint:
         self._db.execute(
             "INSERT INTO endpoints(key, host, json) VALUES (?,?,?) "
-            "ON CONFLICT(key) DO UPDATE SET json=excluded.json",
+            "ON CONFLICT(key) DO UPDATE SET host=excluded.host, json=excluded.json",
             (endpoint.key, endpoint.host, endpoint.model_dump_json()),
         )
         return endpoint
@@ -1401,6 +1607,13 @@ class StateStore:
             (suspect.id, suspect.host, suspect.model_dump_json()),
         )
         return suspect
+
+    def add_security_check(self, check: SecurityCheck) -> SecurityCheck:
+        self._db.execute(
+            "INSERT OR REPLACE INTO security_checks(id, host, json) VALUES (?,?,?)",
+            (check.id, check.host, check.model_dump_json()),
+        )
+        return check
 
     def upsert_api_surface(self, surface: ApiSurface) -> ApiSurface:
         self._db.execute(

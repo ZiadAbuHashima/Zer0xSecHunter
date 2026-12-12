@@ -130,3 +130,49 @@ def test_the_export_still_works_after_a_full_run(result):
     payload = build_export(result.state)
     assert payload["summary"]["hosts"] == 1
     assert payload["summary"]["cve_candidates"] if "cve_candidates" in payload["summary"] else True
+
+
+def test_deterministic_security_checks_classification(result):
+    """Checks phase E2E: admin dictionary + weak CSP + exposed source
+    map confirmed; enumeration/OTP VERIFY only; exposed files 404,
+    other source maps 404, rate-limit headers and public key are
+    positive controls; nothing invented on the clean parts."""
+    payload = json.loads(result.payload_path.read_text(encoding="utf-8"))
+    checks = {(c["kind"], c["status"]) for c in payload["security_checks"]}
+    assert ("admin_dictionary_disclosure", "confirmed") in checks
+    assert ("admin_login_public", "info") in checks
+    assert ("admin_auth_required", "positive_control") in checks
+    assert ("username_enumeration_surface", "verify") in checks
+    assert ("otp_policy", "verify") in checks
+    assert ("rate_limit_controls", "positive_control") in checks
+    assert ("security_headers", "confirmed") in checks
+    assert ("security_headers_present", "positive_control") in checks
+    assert ("source_map_exposed", "confirmed") in checks
+    assert ("source_map_absent", "positive_control") in checks
+    assert ("exposed_file_absent", "positive_control") in checks
+    assert not [c for c in payload["security_checks"]
+                if c["kind"] == "exposed_file"]
+    otp = next(c for c in payload["security_checks"]
+               if c["kind"] == "otp_policy")
+    assert otp["severity"] == "medium"  # 4-digit fallback signal
+    assert payload["totals"]["public_site_keys"] == 1
+    assert any(c["kind"] == "public_by_design_keys"
+               for c in payload["positive_controls"])
+    assert payload["checks_not_checked"] == []
+    findings = {(f["category"], f["status"]) for f in payload["findings"]}
+    assert ("admin_dictionary_disclosure", "confirmed") in findings
+    assert ("weak_security_header", "confirmed") in findings
+    assert ("source_map_exposed", "confirmed") in findings
+    assert ("username_enumeration_surface", "verify") in findings
+    assert ("otp_policy", "verify") in findings
+    assert ("username_enumeration_surface", "confirmed") not in findings
+    markdown = result.report_path.read_text(encoding="utf-8")
+    for needle in ("### Confirmed findings", "### VERIFY items",
+                   "### Positive controls observed",
+                   "### Highlighted auth / admin / OTP endpoints",
+                   "public by design", "unsafe-inline",
+                   "Admin panel — Fixture"):
+        assert needle in markdown, needle
+    highlighted = {row["highlight"]
+                   for row in payload["highlighted_endpoints"]}
+    assert {"admin", "auth", "otp"} <= highlighted

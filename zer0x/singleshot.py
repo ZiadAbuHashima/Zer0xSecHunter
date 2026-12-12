@@ -16,8 +16,8 @@ Honesty limits, all documented and all enforced here:
   * A question cannot be asked before its evidence exists, so "one call"
     means one call *at the end*, not one call for the whole run. The
     preflight probe (1 tiny call, made before the run to check the model
-    answers at all) still happens, and is disclosed, not counted as a
-    decision.
+    answers at all) still happens: not a decision, but counted in the
+    AI budget and usage accounting like every other model call.
   * A merged prompt has a safe size: 30,000 characters / ~8,000 tokens.
     A prompt that would exceed it is split into the smallest number of
     chunks that fit, and the split is recorded on the state and in the
@@ -143,7 +143,7 @@ def run_single_shot(ctx: StageContext) -> SingleShotOutcome:
     outcome.chunks = len(chunks)
     outcome.items = sum(len(chunk.items) for chunk in chunks)
     outcome.split = len(chunks) > 1
-    result: DecisionOutcome = run_requests(ctx, chunks, state=state)
+    result: DecisionOutcome = run_requests(ctx, chunks, state=state, stage="single_shot")
     outcome.calls = result.calls
     outcome.applied = list(result.applied)
     outcome.refused = result.refused

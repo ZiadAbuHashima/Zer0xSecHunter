@@ -69,7 +69,7 @@ RULES: tuple[Rule, ...] = (
         "generic_assignment",
         SecretKind.API_KEY,
         re.compile(
-            r"""(?i)\b(?:api[_\-]?key|apikey|secret[_\-]?key|access[_\-]?token|auth[_\-]?token|client[_\-]?secret|bearer)"""
+            r"""(?i)\b[A-Za-z0-9_$]*(?:api[_\-]?key|apikey|secret[_\-]?key|access[_\-]?token|auth[_\-]?token|client[_\-]?secret|bearer)"""
             r"""\s*[:=]\s*["'`]([^"'`\s]{12,120})["'`]""",
         ),
         min_entropy=3.2,
@@ -78,7 +78,7 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "generic_password",
         SecretKind.PASSWORD,
-        re.compile(r"""(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["'`]([^"'`\s]{8,120})["'`]"""),
+        re.compile(r"""(?i)\b[A-Za-z0-9_$]*(?:password|passwd|pwd)\s*[:=]\s*["'`]([^"'`\s]{8,120})["'`]"""),
         min_entropy=2.8,
         structured=False,
     ),
@@ -86,6 +86,36 @@ RULES: tuple[Rule, ...] = (
 
 #: Cap per file so one minified bundle cannot flood the report.
 MAX_HITS_PER_FILE = 200
+
+#: Public identifiers that are designed to ship in client code: a captcha
+#: site key (reCAPTCHA/hCaptcha/Turnstile), a publishable/payment public
+#: key, anything the code itself names a site/public/publishable key.
+#: These are not secret leaks and must never headline as secrets; they
+#: are recorded once as `public_site_key` at unknown confidence so the
+#: classification is auditable, and excluded from secret counts.
+_PUBLIC_CONTEXT_RE = re.compile(
+    r"(?i)(?:site[_\-]?key|public[_\-]?key|publishable|recaptcha|hcaptcha"
+    r"|turnstile|captcha[^\n]{0,40}key|key[^\n]{0,40}captcha)")
+#: reCAPTCHA site keys are 40 chars starting 6L; the secret key has the
+#: same shape, so the value alone is NOT classified public - only the
+#: surrounding name/context (sitekey vs secret) decides.
+_CAPTCHA_VALUE_RE = re.compile(r"^6L[0-9A-Za-z_\-]{38}$")
+
+
+def is_public_site_key(value: str, context: str = "") -> bool:
+    """True when this value is a public identifier, not a leaked secret.
+
+    Publishable keys identify themselves (`pk_live_`/`pk_test_`); captcha
+    site keys are decided by context - the same 6L... shape is the
+    server-side secret when the code calls it a secret, and that stays a
+    secret finding."""
+    if value.startswith(("pk_live_", "pk_test_")):
+        return True
+    ctx = context or ""
+    if re.search(r"(?i)secret", ctx) and not re.search(
+            r"(?i)site[_\-]?key", ctx):
+        return False
+    return bool(_PUBLIC_CONTEXT_RE.search(ctx))
 
 
 def _is_placeholder(value: str) -> bool:
@@ -121,7 +151,12 @@ def scan_text(
                 continue
             if rule.min_entropy and shannon(value) < rule.min_entropy:
                 continue
-            key = (rule.name, value)
+            # Public site/publishable keys: recorded as public, never as
+            # a secret leak (context = the assignment around the value).
+            context = text[max(0, match.start() - 80):match.start()]
+            public = is_public_site_key(value, context)
+            pattern = "public_site_key" if public else rule.name
+            key = (pattern, value)
             if key in seen:
                 continue
             seen.add(key)
@@ -131,15 +166,40 @@ def scan_text(
                     file=file,
                     line=_line_of(text, match.start(rule.group)),
                     kind=rule.kind,
-                    pattern=rule.name,
+                    pattern=pattern,
                     value=value,
                     entropy=round(shannon(value), 2),
-                    confidence=Confidence.CONFIRMED if rule.structured else Confidence.INFERRED,
-                    validated_by=["content"],
+                    confidence=(Confidence.UNKNOWN if public else
+                                Confidence.CONFIRMED if rule.structured
+                                else Confidence.INFERRED),
+                    validated_by=(["public_identifier"] if public
+                                  else ["content"]),
                 )
             )
             if len(hits) >= max_hits:
                 return hits
+    # A captcha site key named as such may match no secret rule at all
+    # (the name is not apiKey/secret): still record the classification
+    # once, so "no hardcoded secrets except a public site key" is what
+    # the report can honestly say.
+    for match in re.finditer(
+            r"""(?i)\b([A-Za-z0-9_$]*(?:site[_\-]?key|recaptcha|hcaptcha|turnstile)[A-Za-z0-9_$]*)"""
+            r"""\s*[:=]\s*["'`]([^"'`\s]{12,120})["'`]""", text):
+        if "secret" in match.group(1).lower():
+            continue  # a captcha *secret* key is a secret, not public
+        value = match.group(2)
+        if _is_placeholder(value) or ("public_site_key", value) in seen:
+            continue
+        if any(value == hit.value for hit in hits):
+            continue
+        seen.add(("public_site_key", value))
+        hits.append(Secret(
+            host=host, file=file, line=_line_of(text, match.start(2)),
+            kind=SecretKind.API_KEY, pattern="public_site_key", value=value,
+            entropy=round(shannon(value), 2), confidence=Confidence.UNKNOWN,
+            validated_by=["public_identifier"]))
+        if len(hits) >= max_hits:
+            break
     return hits
 
 

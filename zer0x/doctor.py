@@ -80,11 +80,12 @@ def check_api(config_path: str | Path, *, probe: bool = True) -> dict:
 
     `probe_calls` counts every generateContent call this check made (each is
     a 4-output-token probe): 1 when the configured model answers, 1 + up to
-    2 model-recommendation probes when it does not. None of them counts
-    toward a run's AI budget — they are not decisions — but the operator
-    should see that they happened. One `countTokens` call (free, outside
-    the inference quota) is made when the probe answers, so the local
-    counter can be checked against the provider's own count.
+    2 model-recommendation probes when it does not. They are not run
+    decisions, so they do not spend a run's budget, but each is recorded
+    in the call log (purpose=probe) so the spend is auditable. One
+    `countTokens` call (free, outside the inference quota, recorded
+    charged 0) is made when the probe answers, so the local counter can
+    be checked against the provider's own count.
     """
     from .ai import MODEL_CLASSIFY, MODEL_SYNTHESIS, RETIRED_MODELS
     from .apikey import ApiKeyError, load_api_config
@@ -113,53 +114,39 @@ def check_api(config_path: str | Path, *, probe: bool = True) -> dict:
         out["note"] = (out["note"] + " " if out["note"] else "") + "probe skipped"
         return out
     base = config.base_url or "https://generativelanguage.googleapis.com"
+    #: Probes go through GeminiClient so each one lands in the usage
+    #: accounting and call log (purpose=probe) instead of bypassing
+    #: every count (phase-3 point 18). No extra calls are made.
+    from .runner import GeminiClient
+
+    client = GeminiClient(config, base_url=base, timeout_s=25.0)
     try:
-        _post_json(
-            f"{base}/v1beta/models/{config.model}:generateContent",
-            {"contents": [{"parts": [{"text": "ok"}]}], "generationConfig": {"maxOutputTokens": 4}},
-            timeout_s=25.0, headers=config.key_header(), retries=0,
-        )
+        client.probe(purpose="probe")
         out["working"] = config.model
         out["probe_calls"] = 1
-        out["count_tokens"] = _count_tokens_once(base, config, "ok")
+        provider = client.count_tokens("ok")
+        if provider is not None:
+            from . import tokens as tokencount
+
+            out["count_tokens"] = {
+                "provider": provider,
+                "local": tokencount.count("ok"),
+                "counter": tokencount.counter_name(),
+            }
+        out["usage"] = [dict(row) for row in client.usage]
         return out
     except Exception as exc:
         out["ok"] = False
         out["note"] = (out["note"] + " " if out["note"] else "") + str(exc)
         out["probe_calls"] = 1
-    working, probes = recommend_model(base, config.key_header())
+    working, probes = recommend_model(
+        base, config.key_header(), recorder=client._record_probe)
+    out["usage"] = [dict(row) for row in client.usage]
     out["probe_calls"] += probes
     out["working"] = working
     if working:
         out["note"] = f"{out['note']}. A model this key answered with: {working}. Set `model:` to it."
     return out
-
-
-def _count_tokens_once(base: str, config, text: str) -> dict | None:
-    """One free `countTokens` call, compared with the local counter.
-
-    Returns None when the endpoint does not answer: a failed count is a
-    missing measurement, not a reason to fail the check.
-    """
-    from . import tokens as tokencount
-    from .runner import _post_json
-
-    try:
-        data = _post_json(
-            f"{base}/v1beta/models/{config.model}:countTokens",
-            {"contents": [{"parts": [{"text": text}]}]},
-            timeout_s=25.0, headers=config.key_header(), retries=0,
-        )
-    except Exception:
-        return None
-    total = data.get("totalTokens") if isinstance(data, dict) else None
-    if not isinstance(total, int):
-        return None
-    return {
-        "provider": total,
-        "local": tokencount.count(text),
-        "counter": tokencount.counter_name(),
-    }
 
 
 def probe_limits(config_path: str | Path) -> dict:
@@ -188,13 +175,38 @@ def probe_limits(config_path: str | Path) -> dict:
         data=body, method="POST",
         headers={"Content-Type": "application/json", **config.key_header()},
     )
+    def _record(status: str) -> None:
+        # A real generateContent probe: record it like every other
+        # model call (point 18), estimates labelled as estimates.
+        from . import calllog
+        from . import tokens as tokencount
+
+        base = config.base_url or "https://generativelanguage.googleapis.com"
+        if "generativelanguage.googleapis.com" not in base:
+            return
+        calllog.record({
+            "kind": "probe", "kinds": [], "purpose": "probe", "stage": "",
+            "model": config.model, "items": 0,
+            "input_tokens_estimated": tokencount.count("ok"),
+            "output_tokens_estimated": 0,
+            "total_tokens_estimated": tokencount.count("ok"),
+            "input_tokens_provider": None, "output_tokens_provider": None,
+            "total_tokens_provider": None, "tokens_source": "estimate",
+            "charged_tokens": tokencount.count("ok") + 4,
+            "output_reserve_tokens": 4, "output_cap": 4,
+            "prompt_tokens": tokencount.count("ok"), "provider_tokens": None,
+            "status": status, "counter": tokencount.counter_name(),
+        })
+
     try:
         with urllib.request.urlopen(request, timeout=25) as response:
             response.read()
+        _record("ok")
         return {"known": True, "model": config.model, "status": 200, "tier": "", "retry_after_s": None,
                 "note": "the model answers; Google publishes no per-model free-tier RPM/RPD in the docs "
                         "and sends no rate-limit headers, so the allowance is only visible in AI Studio"}
     except urllib.error.HTTPError as exc:
+        _record(f"error:HTTP {exc.code}")
         payload = {}
         try:
             payload = json.loads(exc.read())
@@ -230,18 +242,27 @@ def probe_limits(config_path: str | Path) -> dict:
 
 
 def preflight(client) -> dict:
-    """Run this before the first decision call, not after it fails."""
+    """Run this before the first decision call, not after it fails.
+
+    The probe goes through the client's own accounting (`probe()` ->
+    usage row + call log, purpose=preflight); a duck-typed client
+    without one falls back to the direct call.
+    """
     from . import tokens as tokencount
     from .runner import _post_json
 
     model = getattr(getattr(client, "config", None), "model", "")
     base = getattr(client, "base_url", "") or "https://generativelanguage.googleapis.com"
     try:
-        _post_json(
-            f"{base}/v1beta/models/{model}:generateContent",
-            {"contents": [{"parts": [{"text": "ok"}]}], "generationConfig": {"maxOutputTokens": 4}},
-            timeout_s=25.0, headers=client.config.key_header(), retries=0,
-        )
+        probe = getattr(client, "probe", None)
+        if callable(probe):
+            probe(purpose="preflight")
+        else:
+            _post_json(
+                f"{base}/v1beta/models/{model}:generateContent",
+                {"contents": [{"parts": [{"text": "ok"}]}], "generationConfig": {"maxOutputTokens": 4}},
+                timeout_s=25.0, headers=client.config.key_header(), retries=0,
+            )
         out: dict = {"ok": True, "model": model, "note": ""}
         #: One free `countTokens` call on the same probe text, so the
         #: run can say whether the local counter agrees with the provider.
@@ -316,7 +337,7 @@ def render(report: dict) -> list[str]:
     probes = report.get("probe_calls", 0)
     lines.append(
         f"probes : {probes} model probe call(s) made by this check "
-        "(4 output tokens each; not decisions, not counted in a run's AI budget)"
+        "(4 output tokens each; recorded in the call log, not run decisions)"
     )
     for tool in report["tools"]:
         if tool.get("missing") and tool["name"] in INSTALL_HINTS:
@@ -324,7 +345,9 @@ def render(report: dict) -> list[str]:
     log = report["call_log"]
     lines.append(
         f"calls  : {log['calls']} logged ({log['calls_today']} today) · "
-        f"prompt {log['prompt_tokens']} · provider {log['provider_tokens']} · {log['path']}"
+        f"estimated total {log.get('total_tokens_estimated', log['prompt_tokens'])} · "
+        f"provider total {log.get('total_tokens_provider', 0)} · "
+        f"charged {log.get('charged_tokens', 0)} · {log['path']}"
     )
     limits = report.get("limits") or {}
     if limits.get("known"):

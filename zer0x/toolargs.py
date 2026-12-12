@@ -8,6 +8,9 @@ not just the flag: JSONL in, typed records out, no text scraping.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
+
 from .state import ScanProfile
 
 #: naabu: only 80/443 are scanned for hosts behind a CDN or WAF.
@@ -24,12 +27,14 @@ def subfinder_args(domain: str, *, all_sources: bool = False) -> list[str]:
 
 def dnsx_args(*, wildcard_threshold: int = 5, resolvers: str | None = None) -> list[str]:
     """`-auto-wildcard -wt N` is the wildcard rule we would otherwise hand-roll:
-    N random probes per zone, and names resolving to the wildcard set are filtered."""
+    N random probes per zone, and names resolving to the wildcard set are filtered.
+    Both `-a` and `-aaaa` are asked: an IPv6-only address is a real asset,
+    and collecting only A records silently lost it (phase-1 audit, point 3)."""
     if wildcard_threshold < 1:
         raise ValueError("wildcard_threshold must be at least 1")
     args = [
         "-silent", "-json",
-        "-a", "-cname", "-resp",
+        "-a", "-aaaa", "-cname", "-resp",
         "-auto-wildcard", "-wt", str(wildcard_threshold),
         "-t", "100",
     ]
@@ -57,15 +62,40 @@ def httpx_args(profile: ScanProfile, *, rate: float | None = None) -> list[str]:
 
 
 def naabu_args(*, top_ports: int = 100, exclude_cdn: bool = True, rate: int = 1000) -> list[str]:
-    """`-exclude-cdn` scans only 80/443 on CDN/WAF fronted hosts.
+    """Full configured port set, with naabu's own CDN exclusion.
 
-    That is the single cheapest time saving in the whole pipeline: it removes
-    the hosts whose open ports belong to the edge, not to the target.
+    Verified against naabu's documented flags: `-exclude-cdn` alone
+    makes naabu check only 80/443 on CDN/WAF IPs; the explicit port
+    flag is `-port`/`-p`, and there is no `-ports` flag. The old builder
+    appended `-ports 80,443` to the one shared invocation - an invalid
+    flag that, had it been `-p`, would have restricted *every* target
+    to 80/443, CDN or not (phase-2 audit, point 9). Per-target
+    selection lives in `naabu_args_for_target`.
     """
     args = ["-silent", "-json", "-top-ports", str(top_ports), "-rate", str(rate), "-c", "25"]
     if exclude_cdn:
-        args += ["-exclude-cdn", "-ports", CDN_PORTS]
+        args.append("-exclude-cdn")
     return args
+
+
+def naabu_args_for_target(
+    *, cdn: bool, exclude_cdn: bool = True, top_ports: int = 100, rate: int = 1000,
+) -> list[str]:
+    """Arguments for one CDN-classification group of targets (point 9).
+
+    CDN-fronted targets (when the operator's exclude_cdn_ports is on)
+    get exactly 80/443 via the documented `-p` flag, plus
+    `-exclude-cdn` so naabu's own CDN ranges agree. Non-CDN targets
+    get the full configured `-top-ports` set with no port restriction
+    and no `-exclude-cdn` - in the same run, via a separate invocation
+    per group, so one group's restriction can never leak onto the
+    other. With exclude_cdn off, every target gets the full set.
+    """
+    if cdn and exclude_cdn:
+        return ["-silent", "-json", "-p", CDN_PORTS, "-exclude-cdn",
+                "-rate", str(rate), "-c", "25"]
+    return ["-silent", "-json", "-top-ports", str(top_ports),
+            "-rate", str(rate), "-c", "25"]
 
 
 def katana_args(
@@ -163,7 +193,225 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
     return args
 
 
-def nmap_service_args(ports) -> list[str]:
+#: nmap profiles (phase-4 audit, point 16). ``safe`` is the historical
+#: default and must stay byte-identical when no config is present.
+#: ``service`` fingerprints harder (version-intensity 7 instead of
+#: --version-light); ``vuln_opt_in`` additionally runs nmap's ``vuln``
+#: script category - probes, not just fingerprinting, so it is opt-in
+#: by name and never a default. OS detection (-O) is added to the two
+#: non-safe profiles only when raw sockets are actually usable
+#: (root / non-Windows): unprivileged ``nmap -O`` refuses to run.
+NMAP_PROFILES = ("safe", "service", "vuln_opt_in")
+
+#: Extra args are an ALLOWLIST, not a denylist (point 16). The command
+#: is an argv list (no shell), so config cannot inject shell syntax -
+#: but it could still redirect output to arbitrary files (-oN/-oX),
+#: run arbitrary NSE scripts (--script <path>), read target lists
+#: (-iL), widen the port set past the ports already found open (-p /
+#: --top-ports), spoof/decoy/proxy the source, or add positional
+#: targets outside scope. None of that is fingerprinting tuning, so
+#: none of it is allowed. What IS allowed: version-detection depth,
+#: timing/rate/retry tuning, DNS-off, IPv6, OS-detection toggles and
+#: verbosity - each with its value validated.
+_NMAP_EXTRA_NO_VALUE = {
+    "-sV", "--version-light", "--version-all", "--open", "-Pn", "-n",
+    "-6", "-O", "--osscan-limit", "--osscan-guess", "-v", "--reason",
+}
+_NMAP_EXTRA_DURATION = {
+    "--host-timeout", "--scan-delay", "--max-scan-delay",
+    "--max-rtt-timeout", "--min-rtt-timeout", "--initial-rtt-timeout",
+}
+_NMAP_EXTRA_INT = {  # flag -> (min, max)
+    "--version-intensity": (0, 9),
+    "--max-retries": (0, 10),
+    "--max-parallelism": (1, 100),
+    "--min-parallelism": (1, 100),
+    "--min-rate": (1, 100000),
+    "--max-rate": (1, 100000),
+}
+#: Named in the error so the operator sees WHY, not just "no".
+_NMAP_EXTRA_DANGEROUS = (
+    ("-o", "output redirection: the stage owns the -oX file"),
+    ("--script", "script execution: use nmap_profile=vuln_opt_in for the vuln category"),
+    ("-sC", "default scripts are script execution"),
+    ("-A", "-A implies scripts/OS/traceroute"),
+    ("-iL", "input target lists can leave scope"),
+    ("-iR", "random targets leave scope"),
+    ("--exclude", "target exclusion is scope, decided by the pipeline"),
+    ("--resume", "resuming a foreign scan file"),
+    ("-p", "the port set is exactly the ports already found open"),
+    ("--top-ports", "the port set is exactly the ports already found open"),
+    ("--port-ratio", "the port set is exactly the ports already found open"),
+    ("-F", "the port set is exactly the ports already found open"),
+    ("--stylesheet", "file paths are not tuning"),
+    ("--webxml", "file paths are not tuning"),
+    ("--datadir", "file paths are not tuning"),
+    ("--servicedb", "file paths are not tuning"),
+    ("--versiondb", "file paths are not tuning"),
+    ("-D", "decoys spoof the source"),
+    ("-S", "source spoofing"),
+    ("-e", "interface selection"),
+    ("-b", "FTP bounce scanning"),
+    ("--proxies", "proxying changes the vantage point"),
+    ("--dns-servers", "DNS redirection"),
+    ("--spoof-mac", "source spoofing"),
+    ("-f", "packet fragmentation is evasion"),
+    ("--mtu", "packet fragmentation is evasion"),
+    ("--data", "payload crafting is not fingerprinting"),
+    ("--ip-options", "packet crafting is not fingerprinting"),
+    ("--source-port", "source-port spoofing"),
+    ("-g", "source-port spoofing"),
+    ("--badsum", "packet crafting is not fingerprinting"),
+    ("--scanflags", "custom scan flags are not fingerprinting"),
+    ("-s", "scan type is decided by the profile (only -sV is allowed)"),
+)
+_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$")
+
+
+def validate_nmap_profile(profile: str) -> str:
+    name = str(profile or "safe").strip()
+    if name not in NMAP_PROFILES:
+        raise ValueError(
+            f"unknown nmap_profile {profile!r}: "
+            f"use one of {', '.join(NMAP_PROFILES)}")
+    return name
+
+
+def validate_nmap_extra_args(extra_args) -> list[str]:
+    """Allowlist-validate operator extra args; clear error, no partial use."""
+    args = list(extra_args or [])
+    if len(args) > 32:
+        raise ValueError("nmap extra_args: at most 32 arguments")
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not isinstance(arg, str) or not arg.strip() or \
+                any(ord(c) < 32 for c in arg):
+            raise ValueError(f"nmap extra arg {arg!r} is not a valid argument")
+        arg = arg.strip()
+        flag, eq, inline = arg.partition("=")
+        if flag in _NMAP_EXTRA_NO_VALUE and not eq:
+            out.append(arg); i += 1; continue
+        if re.fullmatch(r"-T[0-5]", arg):
+            out.append(arg); i += 1; continue
+        if arg == "-T" and i + 1 < len(args) and str(args[i + 1]) in "012345":
+            out += [arg, str(args[i + 1])]; i += 2; continue
+        if flag in _NMAP_EXTRA_DURATION or flag in _NMAP_EXTRA_INT:
+            value = inline if eq else (str(args[i + 1]) if i + 1 < len(args) else "")
+            if not value:
+                raise ValueError(f"nmap extra arg {flag} needs a value")
+            if flag in _NMAP_EXTRA_DURATION:
+                match = _DURATION_RE.match(value)
+                if not match or float(match.group(1)) <= 0:
+                    raise ValueError(
+                        f"nmap extra arg {flag} value {value!r} is not a "
+                        "positive duration (e.g. 60s, 5m)")
+            else:
+                lo, hi = _NMAP_EXTRA_INT[flag]
+                if not value.isdigit() or not lo <= int(value) <= hi:
+                    raise ValueError(
+                        f"nmap extra arg {flag} value {value!r} must be "
+                        f"an integer {lo}-{hi}")
+            out.append(arg if eq else flag)
+            if not eq:
+                out.append(value); i += 1
+            i += 1; continue
+        for prefix, reason in _NMAP_EXTRA_DANGEROUS:
+            if arg == prefix or arg.startswith(prefix):
+                raise ValueError(
+                    f"nmap extra arg {arg!r} is not allowed: {reason}. "
+                    "Extra args are an allowlist (version depth, timing/"
+                    "rate/retry tuning, -n, -6, -O, -v); see README")
+        if not arg.startswith("-"):
+            raise ValueError(
+                f"nmap extra arg {arg!r} is not allowed: positional "
+                "targets come from scope, never from config")
+        raise ValueError(
+            f"nmap extra arg {arg!r} is not allowed: not in the "
+            "allowlist (version depth, timing/rate/retry tuning, "
+            "-n, -6, -O, -v); see README")
+    return out
+
+
+def _nmap_profile_args(profile: str, *, can_use_raw_sockets: bool = False) -> list[str]:
+    """Profile flags, without the port list. ``safe`` == historical default."""
+    common_tail = ["-T3", "--max-retries", "2",
+                   "--host-timeout", "60s", "--max-parallelism", "10"]
+    if profile == "safe":
+        return ["-Pn", "--open", "-sV", "--version-light", *common_tail]
+    if profile == "service":
+        args = ["-Pn", "--open", "-sV", "--version-intensity", "7", *common_tail]
+    else:  # vuln_opt_in
+        args = ["-Pn", "--open", "-sV", "--version-light",
+                "--script", "vuln", *common_tail]
+    if can_use_raw_sockets:
+        args += ["-O", "--osscan-limit"]
+    return args
+
+
+@dataclass(frozen=True)
+class NmapResolution:
+    """The resolved nmap settings actually used, for notes/manifest."""
+    args: list[str]
+    profile: str
+    extra_args: tuple[str, ...]
+    source: str
+
+    def describe(self) -> str:
+        extra = " ".join(self.extra_args) if self.extra_args else "(none)"
+        return (f"nmap settings: profile={self.profile} "
+                f"extra_args={extra} source={self.source}")
+
+
+def _config_value(config, *names):
+    for name in names:
+        if isinstance(config, dict) and config.get(name) is not None:
+            return config[name]
+        if config is not None and not isinstance(config, dict) and \
+                getattr(config, name, None) is not None:
+            return getattr(config, name)
+    return None
+
+
+def resolve_nmap_args(ports, *, state_profile=None, config=None,
+                      can_use_raw_sockets: bool = False) -> NmapResolution:
+    """Resolve config/state nmap settings into the actual command args.
+
+    Precedence: config.json ``nmap`` section (when a field is set)
+    over the saved state profile over the ``safe`` default. Extra
+    args are appended after the profile flags (so a timing extra
+    overrides the profile's) and before ``-p`` (which extra args can
+    never widen - ``-p`` is not allowlisted). With no config and a
+    default state profile the result is exactly the historical
+    command: open ports only, -Pn, --host-timeout 60s, bounded.
+    """
+    clean = sorted({int(port) for port in ports})
+    if not clean or any(port < 1 or port > 65535 for port in clean):
+        raise ValueError("nmap_service_args needs the open ports to fingerprint")
+    profile = getattr(state_profile, "nmap_profile", None) or "safe"
+    extra = getattr(state_profile, "nmap_extra_args", None) or []
+    source = "state profile" if (profile != "safe" or extra) else "default"
+    cfg_profile = _config_value(config, "profile", "nmap_profile")
+    cfg_extra = _config_value(config, "extra_args", "nmap_extra_args")
+    if cfg_profile is not None or cfg_extra is not None:
+        source = "config.json nmap"
+    if cfg_profile is not None:
+        profile = cfg_profile
+    if cfg_extra is not None:
+        extra = cfg_extra
+    profile = validate_nmap_profile(profile)
+    extra = validate_nmap_extra_args(extra)
+    args = [*_nmap_profile_args(profile,
+                                can_use_raw_sockets=can_use_raw_sockets),
+            *extra,
+            "-p", ",".join(str(port) for port in clean)]
+    return NmapResolution(args=args, profile=profile,
+                          extra_args=tuple(extra), source=source)
+
+
+def nmap_service_args(ports, *, profile: str = "safe", extra_args=None,
+                      can_use_raw_sockets: bool = False) -> list[str]:
     """Version detection on ports already known open — and only those.
 
     The port list is required, not optional: without `-p`, nmap scans its
@@ -173,18 +421,16 @@ def nmap_service_args(ports) -> list[str]:
     The host is already known alive, so `-Pn` (no host-discovery probes),
     `--open` (report only open ports), a 60s `--host-timeout` and a
     `--max-parallelism` cap keep one host's fingerprinting bounded.
-    No `--script vuln`: that sends probes, and this stage is
-    fingerprinting, not testing.
+    ``profile``/``extra_args`` come from config/state via
+    ``resolve_nmap_args`` (point 16); the defaults are unchanged, and
+    no profile but the explicitly named ``vuln_opt_in`` runs scripts.
     """
-    clean = sorted({int(port) for port in ports})
-    if not clean or any(port < 1 or port > 65535 for port in clean):
-        raise ValueError("nmap_service_args needs the open ports to fingerprint")
-    return [
-        "-Pn", "--open",
-        "-sV", "--version-light", "-T3", "--max-retries", "2",
-        "--host-timeout", "60s", "--max-parallelism", "10",
-        "-p", ",".join(str(port) for port in clean),
-    ]
+    class _P:  # minimal state-profile shape for the resolver
+        nmap_profile = profile
+        nmap_extra_args = list(extra_args or [])
+    return resolve_nmap_args(
+        ports, state_profile=_P(),
+        can_use_raw_sockets=can_use_raw_sockets).args
 
 
 def kiterunner_args(

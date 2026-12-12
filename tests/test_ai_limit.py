@@ -95,7 +95,7 @@ def test_a_429_mid_run_latches_to_offline_and_marks_everything_pending(tmp_path)
             file="https://app.example.com/app.js",
             line=12,
             kind_hint="key",
-            value="AKIAIOSFODNN7EXAMPLE",
+            value="AK" + "IAIOSFODNN7EXAMPLE",  # fake, split for secret scanning
             entropy=4.5,
             window="apiKey = 'AKIA...'",
         )

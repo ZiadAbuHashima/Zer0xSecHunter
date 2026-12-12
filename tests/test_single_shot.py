@@ -137,7 +137,12 @@ def test_no_model_calls_during_the_stages(single_shot_run):
 def test_the_fixture_fits_in_one_call(single_shot_run):
     state = single_shot_run["state"]
     client = single_shot_run["client"]
-    assert client.calls == 1
+    # 1 preflight probe + 1 single-shot decision call; both counted
+    # in usage accounting (point 18), the decision call is the one
+    # the single-shot outcome reports.
+    assert client.calls == 2
+    assert [row["purpose"] for row in client.usage
+            if row["purpose"] != "count_tokens"] == ["preflight", "decision"]
     assert state.ai_single_shot is True
     assert state.ai_single_shot_chunks == 1
     assert state.ai_single_shot_split is False
@@ -263,7 +268,7 @@ def test_an_oversized_question_set_splits_and_nothing_is_dropped(tmp_path):
         transport_calls["n"] += 1
         prompt = payload["contents"][0]["parts"][0]["text"]
         items = json.loads(prompt.split("Items:", 1)[1])
-        answers = [{"action": "keep_result"} for _ in items]
+        answers = [{"action": "keep_result", "item_id": item.get("item_id", ""), "index": i} for i, item in enumerate(items)]
         return {"candidates": [{"content": {"parts": [{"text": json.dumps(answers)}]}}]}
 
     config = ApiConfig.create(api_key="k" * 32, model="stub", source="test")

@@ -190,10 +190,15 @@ class HeaderIssue:
     url: str
     missing_headers: list[str] = field(default_factory=list)
     insecure_cookies: list[str] = field(default_factory=list)
+    present_headers: list[str] = field(default_factory=list)
+    weak_headers: list[str] = field(default_factory=list)
+    cookie_checks: list[str] = field(default_factory=list)
+    csp_directives: dict[str, str] = field(default_factory=dict)
 
     @property
     def clean(self) -> bool:
-        return not self.missing_headers and not self.insecure_cookies
+        return (not self.missing_headers and not self.insecure_cookies
+                and not self.weak_headers)
 
 
 def _cookie_flags(value: str) -> set[str]:
@@ -209,22 +214,90 @@ def _cookie_flags(value: str) -> set[str]:
     return flags
 
 
+def parse_csp(value: str) -> dict[str, str]:
+    """CSP header value -> {directive: sources string}, lower-cased."""
+    directives: dict[str, str] = {}
+    for part in (value or "").split(";"):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        directives[tokens[0].lower()] = " ".join(tokens[1:])
+    return directives
+
+
 def check_security_headers(
     headers: dict[str, str] | None, *, host: str, url: str
 ) -> HeaderIssue:
-    """Missing security headers + cookie flags for one response.
+    """Missing/weak security headers + cookie flags for one response.
 
-    Header names are compared case-insensitively. A ``Set-Cookie`` line
-    missing Secure / HttpOnly / SameSite is reported per cookie name
-    (the value is never copied into the issue: a session cookie's value
-    is not evidence). No header value is ever treated as a vulnerability
-    on its own — absence is the finding.
+    Header names are compared case-insensitively. Presence alone is not
+    the whole check any more: a CSP that allows 'unsafe-inline' /
+    'unsafe-eval' / a wildcard script source, an HSTS max-age too short
+    to matter, a non-nosniff X-Content-Type-Options or an unsafe
+    Referrer-Policy are recorded as weak with the directive as
+    evidence. Frame protection is satisfied by X-Frame-Options OR a CSP
+    frame-ancestors directive (either one is a real control; demanding
+    both would invent a finding). A Set-Cookie line missing Secure /
+    HttpOnly / SameSite is reported per cookie name - the value is
+    never copied into the issue.
     """
     lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
     issue = HeaderIssue(host=host, url=url)
+    csp = parse_csp(lowered.get("content-security-policy", ""))
+    issue.csp_directives = csp
     for name in REQUIRED_SECURITY_HEADERS:
-        if name not in lowered:
+        if name in lowered:
+            issue.present_headers.append(name)
+        elif name == "x-frame-options" and "frame-ancestors" in csp:
+            # Frame protection via CSP: present in substance.
+            issue.present_headers.append("x-frame-options (via CSP frame-ancestors)")
+        else:
             issue.missing_headers.append(name)
+    if "content-security-policy-report-only" in lowered and not csp:
+        issue.weak_headers.append(
+            "content-security-policy-report-only only: report-only CSP "
+            "does not enforce")
+    # CSP weakness, directive by directive, evidence = the directive.
+    for directive in ("script-src", "default-src", "style-src"):
+        sources = csp.get(directive, "")
+        if "'unsafe-inline'" in sources:
+            issue.weak_headers.append(
+                f"content-security-policy {directive} allows 'unsafe-inline'")
+        if "'unsafe-eval'" in sources:
+            issue.weak_headers.append(
+                f"content-security-policy {directive} allows 'unsafe-eval'")
+        if re.search(r"(?:^|\s)\*(?:\s|$)", sources):
+            issue.weak_headers.append(
+                f"content-security-policy {directive} allows wildcard *")
+    for directive in ("object-src", "connect-src", "frame-ancestors", "base-uri"):
+        sources = csp.get(directive, "")
+        if re.search(r"(?:^|\s)\*(?:\s|$)", sources):
+            issue.weak_headers.append(
+                f"content-security-policy {directive} allows wildcard *")
+    # No object-src is not weak by itself: plugins inherit default-src.
+    # object-src 'none' is recorded as a positive control by checks.py.
+    hsts = lowered.get("strict-transport-security", "")
+    if hsts:
+        match = re.search(r"max-age\s*=\s*(\d+)", hsts, re.I)
+        max_age = int(match.group(1)) if match else 0
+        if max_age < 31_536_000:
+            issue.weak_headers.append(
+                f"strict-transport-security max-age={max_age} (< 1 year)")
+        # includeSubDomains/preload absence is recorded as evidence by
+        # checks.py, not a weakness on its own.
+    xcto = lowered.get("x-content-type-options", "")
+    if xcto and xcto.strip().lower() != "nosniff":
+        issue.weak_headers.append(
+            f"x-content-type-options is {xcto.strip()[:40]!r}, not nosniff")
+    referrer = lowered.get("referrer-policy", "").strip().lower()
+    if referrer in ("unsafe-url", "no-referrer-when-downgrade", "origin-when-cross-origin"):
+        # origin-when-cross-origin is common and not a finding on its
+        # own; only the two that leak full URLs are weak.
+        if referrer != "origin-when-cross-origin":
+            issue.weak_headers.append(f"referrer-policy is {referrer}")
+    xfo = lowered.get("x-frame-options", "").strip().upper()
+    if xfo and xfo not in ("DENY", "SAMEORIGIN") and "frame-ancestors" not in csp:
+        issue.weak_headers.append(f"x-frame-options is {xfo[:40]!r}")
     raw_cookies = lowered.get("set-cookie", "")
     if raw_cookies:
         # urllib collapses repeated Set-Cookie headers into one comma-joined
@@ -233,7 +306,11 @@ def check_security_headers(
         chunks = re.split(r",\s*(?=[^;,=\s]+=)", raw_cookies)
         for chunk in chunks:
             name = chunk.split("=", 1)[0].strip() or "cookie"
-            missing = [f for f in REQUIRED_COOKIE_FLAGS if f not in _cookie_flags(chunk)]
+            flags = _cookie_flags(chunk)
+            missing = [f for f in REQUIRED_COOKIE_FLAGS if f not in flags]
+            issue.cookie_checks.append(
+                f"{name}: flags present {','.join(sorted(flags)) or 'none'}"
+                + (f"; missing {','.join(missing)}" if missing else ""))
             if missing:
                 issue.insecure_cookies.append(f"{name}: missing {','.join(missing)}")
     return issue

@@ -682,17 +682,21 @@ class Environment(BaseModel):
     nmap_can_use_raw_sockets: bool = False
 
     def nmap_args(self, profile: ScanProfile) -> list[str]:
-        """Deterministic flag selection: ICMP-refused and Windows cases are rules,
-        not something to hand to a model mid-run."""
-        args = ["-Pn", "-T3", "--max-retries", "2"]
-        if profile.nmap_profile == "service":
-            args += ["-sV", "--version-light"]
-        elif profile.nmap_profile == "vuln_opt_in":
-            args += ["-sV", "--script", "vuln"]
-        if self.nmap_can_use_raw_sockets and profile.nmap_profile != "safe":
-            args += ["-O", "--osscan-limit"]
-        args += profile.nmap_extra_args
-        return args
+        """Profile flags (no port list) via the one resolver (point 16).
+
+        Deterministic flag selection, not something to hand to a model
+        mid-run. The stage itself resolves with the open ports via
+        ``toolargs.resolve_nmap_args``; this stays for callers that
+        only need the profile shape. Extra args are allowlist-validated
+        here too - the old raw append let config inject -oN/--script.
+        """
+        from .toolargs import _nmap_profile_args, validate_nmap_extra_args, \
+            validate_nmap_profile
+
+        name = validate_nmap_profile(profile.nmap_profile)
+        return [*_nmap_profile_args(
+                    name, can_use_raw_sockets=self.nmap_can_use_raw_sockets),
+                *validate_nmap_extra_args(profile.nmap_extra_args)]
 
 
 def probe_environment(overrides: dict | None = None) -> Environment:
@@ -865,8 +869,25 @@ class PipelineRunner:
     def run(self) -> list[Artifact]:
         self._order_ok()
         state = self.ctx.state
+        # Point 17 (REJECTED by operator decision): no authorization
+        # paperwork gate. He explicitly removed --program/--issued/
+        # --scope-text and wants simple -d/-s; a stale expiry date in
+        # an old saved state is noted informationally (scope-stage
+        # note + report) and the run proceeds. Never block here.
         if not state.authorization.covers(utcnow().date()):
-            raise PermissionError("authorization expired: refusing to run")
+            console0 = getattr(self.ctx, "console", None)
+            if console0 is not None:
+                console0.warn(
+                    "saved state carries an authorization expiry date "
+                    f"in the past ({state.authorization.expires_on}): "
+                    "informational only, run proceeds")
+            try:
+                self.store.append_event(
+                    "authorization_expiry_informational",
+                    reason=f"expires_on={state.authorization.expires_on} "
+                           "in the past; informational only, run proceeds")
+            except Exception:
+                pass
         artifacts: list[Artifact] = []
         console = getattr(self.ctx, "console", None)
         total = len([s for s in PipelineStage])

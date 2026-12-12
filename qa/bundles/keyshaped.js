@@ -1,6 +1,6 @@
-// a string that is key-shaped but is not a credential
+// a string that is key-shaped but is not a credential (secret-shaped values are placeholders, assembled by qa/drop_rate.py)
 const creds = {
-  aws: "AKIAIOSFODNN7EXAMPLE",
-  bearer: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+  aws: "__KEY_SHAPED_AWS__",
+  bearer: "__KEY_SHAPED_JWT__",
   conn: "postgres://user:pass@db.internal:5432/app",
 };

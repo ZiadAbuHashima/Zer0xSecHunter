@@ -19,6 +19,7 @@ never blurs "httpx said 200" with "the built-in probe said 200".
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import random
 import re
@@ -120,17 +121,44 @@ def parse_subfinder_jsonl(path: str | Path | None) -> list[tuple[str, str]]:
     return names
 
 
+def valid_ips(values) -> list[str]:
+    """Every valid A/AAAA address, deduplicated, IPv4 first then IPv6.
+
+    Invalid strings from tool output are dropped (they are not assets);
+    no valid address is dropped - first-IP-only handling lost real
+    hosts behind round-robin / dual-stack DNS."""
+    found: set[str] = set()
+    for value in values or []:
+        try:
+            found.add(str(ipaddress.ip_address(str(value).strip())))
+        except ValueError:
+            continue
+    return sorted(found, key=lambda ip: (ipaddress.ip_address(ip).version, ip))
+
+
 def parse_dnsx_jsonl(path: str | Path | None) -> dict[str, dict]:
-    """dnsx -json -a -cname: name -> {a: [...], cname: [...], wildcard: bool}."""
+    """dnsx -json -a -aaaa -cname: name -> {a: [all A+AAAA], cname, wildcard}.
+
+    `a` holds every address (A and AAAA merged) so existing consumers of
+    host.ips inventory the full set; `aaaa` is kept separately too."""
     found: dict[str, dict] = {}
     for row in _jsonl(path):
         host = str(row.get("host") or "").strip().lower().rstrip(".")
         if not host:
             continue
-        a = [str(x) for x in (row.get("a") or []) if x]
+        a = valid_ips(row.get("a") or [])
+        aaaa = valid_ips(row.get("aaaa") or [])
         cname = [str(x).rstrip(".") for x in (row.get("cname") or []) if x]
+        existing = found.get(host)
+        if existing is not None:  # duplicate rows merge, never overwrite
+            a = valid_ips([*existing["a"], *a, *aaaa])
+            aaaa = valid_ips([*existing["aaaa"], *aaaa])
+            cname = sorted({*existing["cname"], *cname})
+        else:
+            a = valid_ips([*a, *aaaa])
         found[host] = {
             "a": a,
+            "aaaa": aaaa,
             "cname": cname,
             "wildcard": bool(row.get("wildcard") or row.get("wildcard_certificate")),
         }
@@ -175,6 +203,12 @@ def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
             # httpx -cdn emits cdn:true plus cdn_name; a bare boolean
             # must still read as "behind a CDN" for challenge detection.
             cdn=str(row.get("cdn_name") or ("cdn" if row.get("cdn") else ""))[:40],
+            # Challenge signals when httpx emits them (header dict /
+            # location); absent fields stay empty, never invented.
+            header_names=sorted(
+                str(k).lower() for k in (row.get("header") or {}))[:40]
+            if isinstance(row.get("header"), dict) else [],
+            location=str(row.get("location") or "")[:300],
         )
         # The state keys hosts as `host:port`, so the fingerprint has to answer to
         # that key. httpx reports `input` as the target it was given and `host` as
@@ -221,7 +255,8 @@ def parse_nmap_xml(path: str | Path | None) -> dict[str, list[PortFinding]]:
         return {}
     out: dict[str, list[PortFinding]] = {}
     for host_el in tree.findall("host"):
-        addresses = [a.get("addr", "") for a in host_el.findall("address") if a.get("addrtype") == "ipv4"]
+        addresses = [a.get("addr", "") for a in host_el.findall("address")
+                     if a.get("addrtype") in ("ipv4", "ipv6")]
         names = [
             n.get("name", "").lower()
             for n in host_el.findall("./hostnames/hostname")
@@ -288,7 +323,7 @@ def resolve_status(host: str) -> tuple[list[str], list[str], str]:
             return [], [], "nxdomain"
         except (socket.herror, OSError):
             return [], [], "error"
-        ips = sorted({info[4][0] for info in infos})
+        ips = valid_ips(info[4][0] for info in infos)
         return ips, [], "resolved" if ips else "nxdomain"
     return [], [], "temporary"  # pragma: no cover - loop always returns
 
@@ -451,6 +486,13 @@ def fingerprint_from_response(
     url: str, status: int, headers: dict[str, str], content_type: str, body: str
 ) -> HttpFingerprint:
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    from .challenge import body_markers_in
+
+    cookie_names = []
+    for chunk in lowered.get("set-cookie", "").split(","):
+        name = chunk.split("=", 1)[0].strip().lower()
+        if name and " " not in name:
+            cookie_names.append(name)
     return HttpFingerprint(
         url=url,
         status_code=status,
@@ -462,6 +504,11 @@ def fingerprint_from_response(
         # default-vhost comparison httpx fingerprints allow.
         body_sha256=hashlib.sha256((body or "").encode("utf-8", "replace")).hexdigest(),
         cdn=lowered.get("cf-ray", "") and "cloudflare" or "",
+        # Challenge signals (point 19): names/markers only, no values.
+        header_names=sorted(lowered)[:40],
+        cookie_names=sorted(set(cookie_names))[:20],
+        body_markers=body_markers_in(body or ""),
+        location=lowered.get("location", "")[:300],
     )
 
 

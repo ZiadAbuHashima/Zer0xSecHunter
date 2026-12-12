@@ -30,9 +30,12 @@ def test_httpx_emits_jsonl_with_hashes():
 
 
 def test_naabu_excludes_cdn_by_default():
+    # Point 9: -exclude-cdn alone restricts CDN IPs in naabu itself;
+    # there is no -ports flag, and no shared port restriction.
     args = naabu_args()
     assert "-exclude-cdn" in args
-    assert args[args.index("-ports") + 1] == "80,443"
+    assert "-ports" not in args and "-p" not in args
+    assert args[args.index("-top-ports") + 1] == "100"
     assert "-exclude-cdn" not in naabu_args(exclude_cdn=False)
 
 

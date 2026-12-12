@@ -125,6 +125,14 @@ def _header_findings(state: RunState) -> list[Finding]:
                 evidence=[check.url, *[f"missing: {name}" for name in check.missing_headers]],
                 note="security headers absent on the root response; a header that is not sent cannot protect the page",
             ))
+        if getattr(check, "weak_headers", None):
+            findings.append(_finding(
+                host=check.host,
+                category="weak_security_header",
+                classes=[IndicatorClass.HTTP],
+                evidence=[check.url, *check.weak_headers[:8]],
+                note="security header present but weak; the directive itself is the evidence",
+            ))
         if check.insecure_cookies:
             findings.append(_finding(
                 host=check.host,
@@ -159,6 +167,11 @@ def _finding(
     chosen = Confidence.CONFIRMED if confirmed else Confidence.INFERRED
     if confidence is not None and confidence is not Confidence.CONFIRMED:
         chosen = confidence
+    from .checks import catalogue_for
+
+    severity, status, impact, recommendation = catalogue_for(category)
+    if not status:
+        status = "confirmed" if chosen is Confidence.CONFIRMED else "verify"
     return Finding(
         host=host,
         endpoint_key=endpoint_key,
@@ -167,7 +180,72 @@ def _finding(
         indicator_classes=classes,
         evidence=[e for e in evidence if e][:8],
         note=note,
+        severity=severity,
+        status=status,
+        impact=impact,
+        recommendation=recommendation,
     )
+
+
+def _check_findings(state: RunState) -> list[Finding]:
+    """Findings from deterministic security checks.
+
+    Confirmed checks (dictionary disclosure, exposed file with
+    signature, exposed source map) and VERIFY checks (enumeration
+    surface, OTP policy, no rate-limit signal observed) become
+    findings with the check's own severity/status/impact/
+    recommendation. Positive controls, info context and not-checked
+    rows never become findings. Signal rows are surfaced only when
+    the API stage did not fold them into a final per-host check
+    (e.g. it was skipped at a checkpoint), so evidence is not lost
+    and never double-counted.
+    """
+    from .checks import FINDING_CHECK_KINDS
+
+    findings: list[Finding] = []
+    final_kinds = {(c.host, c.kind) for c in state.security_checks}
+    for check in state.security_checks:
+        category = check.kind
+        if category == "auth_error_signals":
+            if (check.host, "username_enumeration_surface") in final_kinds \
+                    or (check.host, "auth_surface") in final_kinds \
+                    or (check.host, "auth_generic_errors") in final_kinds:
+                continue
+            category = "username_enumeration_surface"
+        elif category == "otp_policy_signals":
+            if (check.host, "otp_policy") in final_kinds \
+                    or (check.host, "otp_policy_controls") in final_kinds:
+                continue
+            category = "otp_policy"
+        elif category not in FINDING_CHECK_KINDS:
+            continue
+        if check.status not in ("confirmed", "verify"):
+            continue
+        if category == "admin_login_public" and check.severity == "info":
+            continue  # public login page alone: context, not a finding
+        classes = [IndicatorClass.HTTP]
+        if category in ("admin_dictionary_disclosure",
+                        "username_enumeration_surface", "otp_policy"):
+            classes = [IndicatorClass.CONTENT, IndicatorClass.HTTP] \
+                if check.status == "confirmed" else [IndicatorClass.CONTENT]
+        finding = _finding(
+            host=check.host,
+            category=category,
+            classes=classes,
+            evidence=[check.title, *check.evidence],
+            note=("VERIFY: needs authorised server-side confirmation; "
+                  "not a confirmed vulnerability"
+                  if check.status == "verify" else
+                  "confirmed by the evidence observed"),
+        )
+        finding.severity = check.severity
+        finding.status = check.status
+        finding.impact = check.impact or finding.impact
+        finding.recommendation = check.recommendation or finding.recommendation
+        if check.status == "confirmed" and len(classes) >= 2:
+            finding.confidence = Confidence.CONFIRMED
+        findings.append(finding)
+    return findings
 
 
 def build_findings(state: RunState) -> list[Finding]:
@@ -175,6 +253,8 @@ def build_findings(state: RunState) -> list[Finding]:
     findings: list[Finding] = []
 
     for secret in state.secrets:
+        if secret.pattern == "public_site_key":
+            continue  # public by design: positive control, not a leak
         if secret.confidence is Confidence.UNKNOWN:
             # Demoted, not deleted: the AI called it a placeholder (secret
             # triage drop -> `ai:demoted`, result reality drop ->
@@ -350,7 +430,12 @@ def build_findings(state: RunState) -> list[Finding]:
     for endpoint in state.endpoints.values():
         status = str(endpoint.response_shape.get("status", ""))
         path = endpoint.key.split(" ", 1)[-1]
-        if (endpoint.auth == "none" and status.startswith("2")
+        # Point 8: only a probe that sent no auth and got a 2xx proves
+        # "unauthenticated". auth=="none" alone (spec declaration, legacy
+        # row, or a 2xx that carried config auth) proves nothing.
+        if (endpoint.auth_evidence == "unauthenticated_success"
+                and endpoint.probe_status == "probed"
+                and status.startswith("2")
                 and sensitive.search(path)):
             findings.append(
                 _finding(
@@ -362,12 +447,15 @@ def build_findings(state: RunState) -> list[Finding]:
                         f"{endpoint.key} -> {status}",
                         *[f"{i.name}={i.value}" for i in endpoint.indicators[:2]],
                     ],
-                    note="answered without authentication; one read-only GET, nothing else",
+                    note="answered 2xx to a probe that sent no authentication; one read-only GET, nothing else",
                 )
             )
 
     # Deterministic security-header findings (crawl stage checked the headers).
     findings.extend(_header_findings(state))
+    # Deterministic security checks (admin/auth/OTP/rate-limit/source
+    # map/exposed file), confirmed and VERIFY kept apart.
+    findings.extend(_check_findings(state))
 
     return findings
 
@@ -418,6 +506,7 @@ class CorrelateStage:
                     DecisionKind.SECRET_TRIAGE,
                     DecisionKind.RESULT_REALITY,
                 ],
+                stage="correlate",
             )
             if outcome.calls or outcome.skipped:
                 notes.append(outcome.summary())

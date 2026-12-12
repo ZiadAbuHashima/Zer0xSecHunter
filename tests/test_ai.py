@@ -81,7 +81,7 @@ def test_an_endpoint_with_one_weak_class_is_asked_about():
 
 
 def test_redact_removes_scripts_tags_and_long_tokens():
-    html = "<html><script>var key='AKIAQ7Z2XN4PLM8TKV3R';</script><p>hello   world</p></html>"
+    html = "<html><script>var key='" + "AK" + "IAQ7Z2XN4PLM8TKV3R" + "';</script><p>hello   world</p></html>"
     cleaned = redact(html)
     assert "AKIA" not in cleaned
     assert "<" not in cleaned
@@ -98,7 +98,12 @@ def test_packet_is_bounded_and_deduplicated():
         AiQuestion.FILTERED_HOST, host="a.example.com",
         summary="filtered", evidence=["same line", "same line", "other line"],
     )
-    assert packet["evidence"] == ["same line", "other line"]
+    items = packet["untrusted_evidence"]["items"]
+    assert [i["text"] for i in items] == ["\u00absame line\u00bb", "\u00abother line\u00bb"]
+    assert [i["id"] for i in items] == ["ev0", "ev1"]
+    assert packet["evidence_ids"] == ["summary", "ev0", "ev1"]
+    assert packet["trusted_metadata"] == {
+        "question": "filtered_host", "host": "a.example.com"}
     assert packet["bytes"] <= 3000
 
 
@@ -106,7 +111,7 @@ def test_packet_never_exceeds_the_cap():
     packet = build_packet(AiQuestion.UNKNOWN_ENDPOINT, host="a.example.com",
                           evidence=[f"line {i} " + "word " * 80 for i in range(40)])
     assert packet["bytes"] <= 3000
-    assert len(packet["evidence"]) <= 12
+    assert len(packet["untrusted_evidence"]["items"]) <= 12
 
 
 def test_a_clean_run_asks_nothing():

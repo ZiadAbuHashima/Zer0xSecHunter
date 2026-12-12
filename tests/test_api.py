@@ -33,12 +33,12 @@ SPEC = {
 def test_openapi_gives_methods_params_and_auth():
     endpoints = from_openapi(SPEC, host="api.example.com", spec_url="https://api.example.com/openapi.json")
     keys = {e.key: e for e in endpoints}
-    assert "GET /api/v1/users" in keys
-    assert keys["GET /api/v1/users"].params == ["page"]
-    assert keys["GET /api/v1/users"].auth == "required"
-    assert keys["POST /api/v1/users"].auth == "required"
-    assert keys["GET /health"].auth == "none"
-    assert keys["GET /api/v1/users"].response_shape["200"] == "application/json"
+    assert "GET https://api.example.com:443/api/v1/users" in keys
+    assert keys["GET https://api.example.com:443/api/v1/users"].params == ["page"]
+    assert keys["GET https://api.example.com:443/api/v1/users"].auth == "required"
+    assert keys["POST https://api.example.com:443/api/v1/users"].auth == "required"
+    assert keys["GET https://api.example.com:443/health"].auth == "none"
+    assert keys["GET https://api.example.com:443/api/v1/users"].response_shape["200"] == "application/json"
 
 
 def test_openapi_endpoints_are_external_evidence_only():
@@ -50,14 +50,14 @@ def test_openapi_endpoints_are_external_evidence_only():
 def test_js_fetch_and_axios_methods():
     js = 'fetch("/api/v1/users?page=2"); axios.post("/api/v1/login", body);'
     endpoints = {e.key: e for e in from_js(js, host="app.example.com", file="app.js")}
-    assert "GET /api/v1/users?page={v}" in endpoints
-    assert endpoints["POST /api/v1/login"].method == "POST"
+    assert "GET https://app.example.com:443/api/v1/users?page={v}" in endpoints
+    assert endpoints["POST https://app.example.com:443/api/v1/login"].method == "POST"
 
 
 def test_js_template_literal_becomes_a_parameter():
     js = "fetch(`/api/v2/items/${item.id}/detail`);"
     endpoint = from_js(js, host="app.example.com", file="app.js")[0]
-    assert endpoint.key == "GET /api/v2/items/{param}/detail"
+    assert endpoint.key == "GET https://app.example.com:443/api/v2/items/{param}/detail"
     assert endpoint.params == ["id"]
 
 
@@ -71,13 +71,13 @@ def test_js_full_url_to_another_host_is_marked_external():
     js = 'fetch("https://api.other.test/v1/things");'
     endpoint = from_js(js, host="app.example.com", file="app.js")[0]
     assert endpoint.origin == "external"
-    assert endpoint.key.startswith("GET /v1/things")
+    assert endpoint.key == "GET https://api.other.test:443/v1/things"
 
 
 def test_html_form_method_and_action():
     html = '<form action="/api/v1/login" method="post"><input name="u"></form>'
     endpoint = from_html(html, host="app.example.com", page_url="https://app.example.com/login")[0]
-    assert endpoint.key == "POST /api/v1/login"
+    assert endpoint.key == "POST https://app.example.com:443/api/v1/login"
     assert endpoint.discovery is DiscoveryMethod.HTML_LINK
 
 
@@ -96,8 +96,8 @@ def test_merge_promotes_an_endpoint_seen_by_two_sources():
     js = from_js('fetch("/api/v1/users");', host="api.example.com", file="a.js")
     spec = from_openapi(SPEC, host="api.example.com", spec_url="s")
     merged = {e.key: e for e in merge([*js, *spec])}
-    assert merged["GET /api/v1/users"].confidence is Confidence.CONFIRMED
-    assert len(merged["GET /api/v1/users"].indicators) == 2
+    assert merged["GET https://api.example.com:443/api/v1/users"].confidence is Confidence.CONFIRMED
+    assert len(merged["GET https://api.example.com:443/api/v1/users"].indicators) == 2
 
 
 def test_merge_keeps_one_row_per_identity():
@@ -109,9 +109,14 @@ def test_merge_keeps_one_row_per_identity():
 
 
 def test_auth_classification():
-    assert classify_probe(status_code=401, headers={}, content_type="application/json")[0] == "required"
-    assert classify_probe(status_code=403, headers={}, content_type="text/html")[0] == "required"
-    assert classify_probe(status_code=200, headers={}, content_type="application/json")[0] == "none"
+    # Point 8: evidence values separate auth context from requirement.
+    assert classify_probe(status_code=401, headers={}, content_type="application/json")[0] == "authentication_required"
+    assert classify_probe(status_code=403, headers={}, content_type="text/html")[0] == "authentication_required"
+    assert classify_probe(status_code=200, headers={}, content_type="application/json",
+                          auth_sent=False)[0] == "unauthenticated_success"
+    assert classify_probe(status_code=200, headers={}, content_type="application/json",
+                          auth_sent=True)[0] == "authenticated_success"
+    assert classify_probe(status_code=200, headers={}, content_type="application/json")[0] == "unknown"
     assert classify_probe(status_code=404, headers={}, content_type="text/html")[0] == "unknown"
 
 

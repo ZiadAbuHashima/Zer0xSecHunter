@@ -104,7 +104,8 @@ def make_state() -> RunState:
         key="GET /api/v1/users",
         host="a.example.com",
         discovery=DiscoveryMethod.OPENAPI,
-        auth="none",
+        auth="none", auth_context="unauthenticated",
+        auth_evidence="unauthenticated_success", probe_status="probed",
         response_shape={"status": "200"},
     )
     return state
@@ -143,7 +144,8 @@ def test_an_open_endpoint_is_a_finding_and_a_protected_one_is_not():
         key="GET /api/v1/orders",
         host="a.example.com",
         discovery=DiscoveryMethod.OPENAPI,
-        auth="required",
+        auth="required", auth_context="unauthenticated",
+        auth_evidence="authentication_required", probe_status="probed",
         response_shape={"status": "401"},
     )
     categories = [f.category for f in build_findings(state)]

@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 #: Where Kali puts SecLists, and where his Kiterunner wordlist sits.
 SECLISTS_DEFAULT = "/usr/share/seclists"
@@ -209,12 +209,44 @@ class KiterunnerSettings(BaseModel):
         return found
 
 
+class NmapSettings(BaseModel):
+    """nmap fingerprinting settings from config.json (point 16).
+
+    ``{"nmap": {"profile": "service", "extra_args": ["-T4"]}}`` - the
+    state-field spellings ``nmap_profile`` / ``nmap_extra_args`` are
+    accepted as aliases. Both fields default to None = "not set", so
+    an absent section leaves the state profile / safe default exactly
+    as it was. Validation (profile name, extra-args allowlist) happens
+    at load: a dangerous extra arg is a clear config error before any
+    target is touched, never a surprise mid-stage.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    profile: str | None = Field(
+        default=None, validation_alias=AliasChoices("profile", "nmap_profile"))
+    extra_args: list[str] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("extra_args", "nmap_extra_args"))
+
+    @model_validator(mode="after")
+    def _valid_nmap(self) -> "NmapSettings":
+        from .toolargs import validate_nmap_extra_args, validate_nmap_profile
+
+        if self.profile is not None:
+            self.profile = validate_nmap_profile(self.profile)
+        if self.extra_args is not None:
+            self.extra_args = validate_nmap_extra_args(self.extra_args)
+        return self
+
+
 class ToolConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     wordlists: Wordlists = Field(default_factory=Wordlists)
     kiterunner: KiterunnerSettings = Field(default_factory=KiterunnerSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    nmap: NmapSettings = Field(default_factory=NmapSettings)
     #: Binary name/path overrides per tool, e.g. {"httpx": "httpxz"} when
     #: ProjectDiscovery httpx is installed under another name. Empty/absent
     #: means auto-discovery (alternative names, identity-verified).
@@ -239,6 +271,8 @@ class ToolConfig(BaseModel):
             raw["auth"].pop("_comment", None)  # template documentation, not a setting
         if isinstance(raw.get("tools"), dict):
             raw["tools"].pop("_comment", None)
+        if isinstance(raw.get("nmap"), dict):
+            raw["nmap"].pop("_comment", None)
         return cls.model_validate(raw)
 
     def template(self) -> dict:
@@ -260,6 +294,20 @@ class ToolConfig(BaseModel):
                     "Cookie header sent on every crawl request so authenticated areas "
                     "are crawled. Values are never stored in run.db and never printed "
                     "in full (masked in reports). Leave both empty for unauthenticated runs."
+                ),
+            },
+            "nmap": {
+                "profile": None,
+                "extra_args": None,
+                "_comment": (
+                    "Optional nmap fingerprinting settings. profile: safe "
+                    "(default, -sV --version-light on open ports only) | "
+                    "service (deeper version detection) | vuln_opt_in "
+                    "(adds --script vuln probes). extra_args is an "
+                    "allowlist of tuning flags only (e.g. [\"-T4\", "
+                    "\"--max-retries\", \"1\"]); output/input/script/"
+                    "port/target flags are rejected at load. null = "
+                    "not set, defaults unchanged."
                 ),
             },
             "tools": {

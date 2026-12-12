@@ -36,7 +36,9 @@ class SelfTestResult:
 def run_self_test(workdir: str | Path, *, keep_servers: bool = False,
                   ai_single_shot: bool = False, console=None) -> SelfTestResult:
     workdir = Path(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
+    from .cleaner import write_run_marker
+
+    write_run_marker(workdir, kind="selftest")
     site_root = workdir / "site"
     write_site(site_root)
     site, site_port = start_site(site_root)

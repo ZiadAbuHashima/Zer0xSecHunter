@@ -26,7 +26,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
-from .secrets import RULES, shannon
+from .secrets import RULES, is_public_site_key, shannon
 from .state import (
     ComponentVersion,
     Confidence,
@@ -412,6 +412,10 @@ def find_candidates(
         value = value.strip().strip("'\"`,;")
         if len(value) < 6 or value in seen or _is_noise(value):
             return
+        # Public site/publishable keys are not secret candidates: no AI
+        # triage spent on an identifier designed to be public.
+        if is_public_site_key(value, text[max(0, offset - 80):offset]):
+            return
         if hint in {"unknown", "key", "token"} and _DOTTED_CHAIN_RE.match(value) \
                 and not (value.startswith("eyJ") and value.count(".") == 2
                          or value.startswith("SG.") and value.count(".") == 2):
@@ -493,6 +497,9 @@ def extract_versions(text: str, *, url: str = "") -> list[ComponentVersion]:
             version=version,
             source=source,
             evidence_ref=ref,
+            # A version read out of a JS bundle/manifest is an npm
+            # package version (point 15 ecosystem separation).
+            ecosystem="npm",
             confidence=Confidence.INFERRED,
         )
 

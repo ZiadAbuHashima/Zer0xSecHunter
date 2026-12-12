@@ -62,6 +62,100 @@ def _counts_by(values) -> dict[str, int]:
     return dict(sorted(out.items()))
 
 
+def _highlight(key: str) -> str:
+    from .checks import is_highlight_endpoint
+
+    return is_highlight_endpoint(key)
+
+
+def _finding_payload(f) -> dict:
+    from .checks import catalogue_for
+
+    severity, status, impact, recommendation = catalogue_for(f.category)
+    return {
+        "id": f.id,
+        "host": f.host,
+        "endpoint": f.endpoint_key,
+        "category": f.category,
+        "confidence": f.confidence.value,
+        "classes": sorted({c.value for c in f.indicator_classes}),
+        "evidence": f.evidence,
+        "note": f.note,
+        "severity": getattr(f, "severity", "") or severity,
+        "status": getattr(f, "status", "") or status or (
+            "confirmed" if f.confidence is Confidence.CONFIRMED
+            else "verify"),
+        "impact": getattr(f, "impact", "") or impact,
+        "recommendation": getattr(f, "recommendation", "") or recommendation,
+        "explanation": f.explanation,
+        "explanation_source": f.explanation_source,
+    }
+
+
+def _positive_controls(state: RunState) -> list[dict]:
+    """Protections actually observed, with evidence. State checks plus
+    two derived rows (public-by-design keys, auth-required API
+    endpoints) that are read straight from state, never invented."""
+    rows = [
+        {"host": c.host, "kind": c.kind, "target": c.target,
+         "title": c.title, "evidence": c.evidence}
+        for c in sorted(state.security_checks,
+                        key=lambda c: (c.host, c.kind, c.target))
+        if c.status == "positive_control"
+    ]
+    public_keys = [s for s in state.secrets
+                   if s.pattern == "public_site_key"]
+    if public_keys:
+        rows.append({
+            "host": public_keys[0].host, "kind": "public_by_design_keys",
+            "target": "", "title": "Public-by-design keys only in client code",
+            "evidence": [
+                f"{len(public_keys)} public site/publishable key(s) "
+                "classified public, not counted as secret leaks",
+                *[f"{s.file}:{s.line or '-'}" for s in public_keys[:5]],
+            ]})
+    auth_required = [e for e in state.endpoints.values()
+                     if e.auth_evidence == "authentication_required"]
+    if auth_required:
+        rows.append({
+            "host": auth_required[0].host, "kind": "api_auth_required",
+            "target": "", "title": "API endpoints require authentication",
+            "evidence": [
+                f"{len(auth_required)} endpoint(s) answered "
+                "authentication_required to a read-only probe",
+                *[e.key for e in sorted(
+                    auth_required, key=lambda e: e.key)[:5]],
+            ]})
+    return rows
+
+
+def _checks_not_checked(state: RunState) -> list[str]:
+    """Check families with no recorded result: stated, never implied
+    clean. A family counts as checked only when a check row exists."""
+    kinds = {c.kind for c in state.security_checks}
+    families = [
+        ({"security_headers", "security_headers_present"},
+         "security headers / CSP / cookie flags"),
+        ({"exposed_file", "exposed_file_absent", "exposed_file_possible"},
+         "exposed well-known files"),
+        ({"source_map_exposed", "source_map_absent"}, "source maps"),
+        ({"admin_login_public", "admin_auth_required",
+          "admin_dictionary_disclosure"}, "admin panel surface"),
+        ({"username_enumeration_surface", "auth_surface",
+          "auth_generic_errors", "auth_error_signals"},
+         "auth / username-enumeration surface"),
+        ({"otp_policy", "otp_policy_controls", "otp_policy_signals"},
+         "OTP policy signals"),
+        ({"rate_limit_controls", "rate_limit_signal_absent"},
+         "public-endpoint rate-limit signals"),
+    ]
+    out = [label for wanted, label in families if not (kinds & wanted)]
+    out.extend(
+        f"{c.title} ({c.host})" for c in state.security_checks
+        if c.status == "not_checked")
+    return out
+
+
 def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
     """Everything the report says, as data. Built from state only.
 
@@ -138,6 +232,15 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "scope_text": state.authorization.scope_text,
             "issued_on": state.authorization.issued_on.isoformat(),
             "expires_on": state.authorization.expires_on.isoformat() if state.authorization.expires_on else "",
+            # Point 17: informational only, never a gate (operator
+            # decision - no paperwork flags, simple -d/-s).
+            "expiry_note": (
+                "authorization expiry date in saved state is in the "
+                f"past ({state.authorization.expires_on.isoformat()}): "
+                "informational only, run proceeded"
+                if state.authorization.expires_on and not
+                state.authorization.covers(
+                    datetime.now(timezone.utc).date()) else ""),
         },
         "totals": {
             "hosts": len(hosts),
@@ -164,7 +267,12 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "secrets_likely": sum(1 for s in state.secrets
                                   if s.confidence is Confidence.INFERRED),
             "secret_candidates_unknown": sum(
-                1 for s in state.secrets if s.confidence is Confidence.UNKNOWN),
+                1 for s in state.secrets if s.confidence is Confidence.UNKNOWN
+                and s.pattern != "public_site_key"),
+            #: Public identifiers (captcha site keys, publishable keys):
+            #: designed to ship in client code, not secret leaks.
+            "public_site_keys": sum(
+                1 for s in state.secrets if s.pattern == "public_site_key"),
             "secret_candidates_pending": len(state.js_candidates),
             "cve_candidates": sum(len(h.cves) for h in hosts),
             "advisory_leads": sum(len(h.advisory_leads) for h in hosts),
@@ -178,6 +286,17 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "parameters_site": sum(1 for p in state.parameters if p.origin == "site"),
             "parameters_api": sum(1 for p in state.parameters if p.origin == "api"),
             "js_weaknesses": len(state.js_weaknesses),
+            "security_checks": len(state.security_checks),
+            "checks_confirmed": sum(
+                1 for c in state.security_checks if c.status == "confirmed"),
+            "checks_verify": sum(
+                1 for c in state.security_checks if c.status == "verify"),
+            "positive_controls": sum(
+                1 for c in state.security_checks
+                if c.status == "positive_control"),
+            "checks_not_checked": sum(
+                1 for c in state.security_checks
+                if c.status == "not_checked"),
         },
         "risk_by_band": by_band,
         "hosts": [
@@ -185,6 +304,8 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "host": h.host,
                 "state": h.state.value,
                 "reason": h.state_reason,
+                "ips": list(h.ips),
+                "cnames": list(h.cnames),
                 "kind": h.kind,
                 "risk": h.risk.model_dump(mode="json") if h.risk else None,
                 "ports": [
@@ -226,19 +347,40 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
         "adaptive_rate_events": list(
             getattr(state, "adaptive_rate_events", []) or []),
         "findings": [
+            _finding_payload(f) for f in findings
+        ],
+        "security_checks": [
             {
-                "id": f.id,
-                "host": f.host,
-                "endpoint": f.endpoint_key,
-                "category": f.category,
-                "confidence": f.confidence.value,
-                "classes": sorted({c.value for c in f.indicator_classes}),
-                "evidence": f.evidence,
-                "note": f.note,
-                "explanation": f.explanation,
-                "explanation_source": f.explanation_source,
+                "id": c.id, "host": c.host, "kind": c.kind,
+                "target": c.target, "status": c.status,
+                "severity": c.severity, "title": c.title,
+                "evidence": c.evidence, "impact": c.impact,
+                "recommendation": c.recommendation,
+                "checked": c.checked, "details": c.details,
             }
-            for f in findings
+            for c in sorted(state.security_checks,
+                            key=lambda c: (c.host, c.kind, c.target))
+        ],
+        "positive_controls": _positive_controls(state),
+        "checks_not_checked": _checks_not_checked(state),
+        "header_checks": [
+            {
+                "host": c.host, "url": c.url,
+                "missing_headers": c.missing_headers,
+                "present_headers": getattr(c, "present_headers", []),
+                "weak_headers": getattr(c, "weak_headers", []),
+                "insecure_cookies": c.insecure_cookies,
+                "cookie_checks": getattr(c, "cookie_checks", []),
+                "csp_directives": getattr(c, "csp_directives", {}),
+            }
+            for c in state.header_checks
+        ],
+        "highlighted_endpoints": [
+            {"key": e.key, "host": e.host, "highlight": _highlight(e.key),
+             "auth_evidence": e.auth_evidence,
+             "probe_status": e.probe_status}
+            for e in sorted(state.endpoints.values(), key=lambda e: e.key)
+            if _highlight(e.key)
         ],
         "secret_values_visible": not mask_secrets,
         "secrets": [
@@ -261,11 +403,24 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "origin": a.origin,
                 "spec_url": a.spec_url,
                 "auth_schemes": a.auth_schemes,
-                "active_tested": a.active_tested,
+                # Point 8: never claim a probe that did not happen - a
+                # legacy/config-derived active_tested with zero recorded
+                # probes reads as not probed.
+                "active_tested": bool(a.active_tested and a.probed_endpoints > 0),
+                "probed_endpoints": a.probed_endpoints,
+                "total_endpoints": a.total_endpoints or len(a.endpoint_keys),
                 "evidence": a.evidence.value,
                 "endpoints": [k for k in a.endpoint_keys
                               if k in state.endpoints
                               and is_api_endpoint(state.endpoints[k])],
+                "endpoint_details": [
+                    {"key": k,
+                     "auth": state.endpoints[k].auth,
+                     "auth_context": state.endpoints[k].auth_context,
+                     "auth_evidence": state.endpoints[k].auth_evidence,
+                     "probe_status": state.endpoints[k].probe_status,
+                     "source_class": state.endpoints[k].source_class}
+                    for k in a.endpoint_keys if k in state.endpoints],
             }
             for a in sorted(state.api_surfaces.values(), key=lambda a: a.host)
         ],
@@ -296,6 +451,12 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                 {"host": w.host, "file": w.file, "line": w.line, "kind": w.kind,
                  "severity": w.severity, "evidence": w.evidence, "detail": w.detail}
                 for w in sorted(state.js_weaknesses, key=lambda w: (w.host, w.file, w.line))
+            ],
+            "js_truncated": [
+                {"url": j.url, "host": j.host, "bytes": j.bytes,
+                 "max_bytes": j.max_bytes, "partial": True}
+                for j in sorted(state.js_assets.values(), key=lambda j: j.url)
+                if getattr(j, "truncated", False)
             ],
             "js_backend": [
                 {"url": j.url, "host": j.host, "api_bases": j.api_bases,
@@ -328,6 +489,16 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                 if row.reason.startswith("ai_limit_exhausted")
                 or row.reason.startswith("no model in this run")
             ],
+            #: Items whose model answer was missing/invalid after one
+            #: retry (point 12): pending for `zer0x resume`/`reask`,
+            #: never padded into an answer or dropped.
+            "pending_ai_review": [
+                {"kind": row.kind, "item": row.item, "reason": row.reason}
+                for row in state.skipped_decisions
+                if row.reason.startswith("pending_ai_review")
+            ],
+            #: Applied decisions linked to their evidence ids (point 13).
+            "ai_decisions": state.ai_decisions,
             "ai_calls": state.ai_calls,
             "ai_tokens": state.ai_tokens,
             "ai_token_counter": state.ai_token_counter,
@@ -339,12 +510,22 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "ai_cache_hits": state.ai_cache_hits,
             "ai_cache_misses": state.ai_cache_misses,
             "ai_usage": state.ai_usage,
+            #: Provider-reported vs estimated totals, kept apart, with
+            #: preflight/probe/remedy calls included (point 18).
+            "ai_usage_summary": state.ai_usage_summary,
             "ai_single_shot": state.ai_single_shot,
             "ai_single_shot_calls": state.ai_single_shot_calls,
             "ai_single_shot_chunks": state.ai_single_shot_chunks,
             "ai_single_shot_split": state.ai_single_shot_split,
             "ai_single_shot_items": state.ai_single_shot_items,
             "caps": state.budgets.model_dump(mode="json"),
+            # Point 16: the nmap settings on the state profile; the
+            # actual resolved command per host is in the portscan
+            # stage notes + manifest tool invocations.
+            "nmap": {
+                "profile": state.profile.nmap_profile,
+                "extra_args": list(state.profile.nmap_extra_args),
+            },
         },
     }
 
@@ -491,6 +672,8 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         f"> Run `{payload['run_id']}` · {payload['generated_at'][:19]} UTC · "
         f"{auth_line}"
     )
+    if auth.get("expiry_note"):
+        add(f"> Note: {auth['expiry_note']}.")
     add(">")
     add("> Everything in this report is built from the state file; nothing is written from memory.")
     if payload.get("secret_values_visible", True):
@@ -569,6 +752,15 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         f"(confirmed {totals['findings_confirmed']} - inferred {totals['findings_inferred']})."
     )
     add(
+        f"- Deterministic security checks: **{totals.get('security_checks', 0)}** "
+        f"(confirmed {totals.get('checks_confirmed', 0)} · "
+        f"VERIFY {totals.get('checks_verify', 0)} · "
+        f"positive controls {totals.get('positive_controls', 0)} · "
+        f"not checked {totals.get('checks_not_checked', 0)}). "
+        "VERIFY items need authorised server-side confirmation; they are "
+        "not confirmed vulnerabilities."
+    )
+    add(
         f"- Secrets: **{totals['secrets']}** "
         f"(confirmed {totals.get('secrets_confirmed', 0)} · likely {totals.get('secrets_likely', 0)}; "
         f"unknown candidates needing review: {totals.get('secret_candidates_unknown', 0)}"
@@ -635,12 +827,33 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         )
         + (
             f" - calls: {payload['coverage']['ai_calls']}"
-            f" - input tokens: {payload['coverage']['ai_tokens']} "
+            f" - charged tokens (input estimate + output reserve): "
+            f"{payload['coverage']['ai_tokens']} "
             f"(counted with `{payload['coverage']['ai_token_counter']}`)"
             if payload["coverage"]["ai_calls"]
             else ""
         )
     )
+    usage_summary = payload["coverage"].get("ai_usage_summary") or {}
+    if usage_summary:
+        add(
+            "- AI token accounting: "
+            f"estimated input {usage_summary.get('input_tokens_estimated', 0)} / "
+            f"output {usage_summary.get('output_tokens_estimated', 0)} / "
+            f"total {usage_summary.get('total_tokens_estimated', 0)}; "
+            f"provider-reported input {usage_summary.get('input_tokens_provider', 0)} / "
+            f"output {usage_summary.get('output_tokens_provider', 0)} / "
+            f"total {usage_summary.get('total_tokens_provider', 0)} "
+            f"({usage_summary.get('provider_calls', 0)} call(s) with provider usage, "
+            f"{usage_summary.get('estimated_only_calls', 0)} estimate-only; "
+            f"by purpose: {usage_summary.get('by_purpose', {})})"
+        )
+    pending_review = payload["coverage"].get("pending_ai_review") or []
+    if pending_review:
+        add(
+            f"- Decisions pending AI review (missing/invalid model answer): "
+            f"**{len(pending_review)}** — resume with `zer0x reask run.db`"
+        )
     limit_pending = payload["coverage"].get("ai_limit_pending") or []
     if limit_pending:
         add(
@@ -784,17 +997,23 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         add("")
         lines.extend(
             _table(
-                ["ID", "Category", "Confidence", "Evidence"],
+                ["ID", "Category", "Severity", "Status", "Confidence", "Evidence"],
                 [
-                    [f"`{f['id']}`", f["category"], f["confidence"], f["evidence"][0] if f["evidence"] else "—"]
+                    [f"`{f['id']}`", f["category"], f.get("severity", "info"),
+                     "VERIFY", f["confidence"],
+                     f["evidence"][0] if f["evidence"] else "—"]
                     for f in candidates
                 ],
             )
         )
-    for finding in detailed:
-        add(f"### `{finding['id']}` — {finding['category']} on `{finding['host']}`")
+
+    def _finding_block(finding):
+        add(f"#### `{finding['id']}` — {finding['category']} on `{finding['host']}`")
         add("")
-        add(f"- Confidence: **{finding['confidence']}** - indicator classes: {', '.join(finding['classes']) or '—'}")
+        add(f"- Severity: **{finding.get('severity', 'info')}** - status: "
+            f"**{str(finding.get('status', '')).upper() or finding['confidence']}** - "
+            f"confidence: **{finding['confidence']}** - indicator classes: "
+            f"{', '.join(finding['classes']) or '—'}")
         if finding["endpoint"]:
             add(f"- Endpoint: `{finding['endpoint']}`")
         add("- Evidence:")
@@ -802,21 +1021,98 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             add(f"  - `{item}`")
         if finding["note"]:
             add(f"- Note: {finding['note']}")
+        if finding.get("impact"):
+            add(f"- Impact: {finding['impact']}")
+        if finding.get("recommendation"):
+            add(f"- Recommendation: {finding['recommendation']}")
+        add("")
+
+    confirmed_findings = [f for f in detailed if f.get("status") == "confirmed"]
+    verify_findings = [f for f in detailed if f.get("status") != "confirmed"]
+    if confirmed_findings:
+        add("### Confirmed findings (evidence observed)")
+        add("")
+        for finding in confirmed_findings:
+            _finding_block(finding)
+    if verify_findings:
+        add("### VERIFY items (need authorised server-side confirmation)")
+        add("")
+        add("> These are surfaces/signals, not confirmed vulnerabilities. "
+            "No credential guessing, account probing or OTP request was performed.")
+        add("")
+        for finding in verify_findings:
+            _finding_block(finding)
+
+    # Deterministic checks + positive controls + not-checked honesty.
+    checks = payload.get("security_checks") or []
+    add("### Deterministic security checks")
+    add("")
+    if checks:
+        lines.extend(_table(
+            ["Check", "Host", "Status", "Severity", "Target", "Evidence"],
+            [[c["kind"], f"`{c['host']}`", c["status"], c["severity"],
+              f"`{c['target']}`" if c["target"] else "—",
+              "; ".join(c["evidence"][:3])] for c in checks[:80]]))
+        if len(checks) > 80:
+            add(f"_... and {len(checks) - 80} more check(s) in `report.json`._")
+            add("")
+    else:
+        add("_No deterministic security checks were recorded in this run._")
+        add("")
+    add("### Positive controls observed")
+    add("")
+    controls = payload.get("positive_controls") or []
+    if controls:
+        for control in controls:
+            add(f"- **{control['title']}** (`{control['host']}`): "
+                + "; ".join(control["evidence"][:4]))
+        add("")
+    else:
+        add("_No positive controls were observed (or the checks that "
+            "would observe them did not run - see not checked below)._")
+        add("")
+    not_checked = payload.get("checks_not_checked") or []
+    if not_checked:
+        add("**Not checked:** " + "; ".join(not_checked)
+            + ". Absence of a result here is not evidence of absence.")
         add("")
 
     # 5. secrets
     add("## 5. Secrets")
     add("")
-    add(
-        "> **Warning:** secrets found on an authorised target may be real keys. "
-        "Values are **masked** by default (first 4 + last 4 chars); full values "
-        "live only in `run.db` - never share or upload `run.db` or `config.yaml` "
-        "to GitHub. To show full values in your own copy only, use "
-        "`zer0x report --include-secret-values`."
-    )
+    if payload.get("secret_values_visible", True):
+        add(
+            "> **Warning:** secret values are shown **in full** so each can be "
+            "judged real-or-garbage at once. Do not share or upload this "
+            "report, `run.db` or `config.yaml`. Masking is opt-in "
+            "(`--mask-secrets`) for a shared copy."
+        )
+    else:
+        add(
+            "> Secret values are **masked** in this copy (`--mask-secrets`); "
+            "full values live only in `run.db` - never share it."
+        )
     add("")
-    _known_secrets = [s for s in payload["secrets"] if s["confidence"] != "unknown"]
-    _unknown_candidates = [s for s in payload["secrets"] if s["confidence"] == "unknown"]
+    _known_secrets = [s for s in payload["secrets"]
+                      if s["confidence"] != "unknown"
+                      and s["pattern"] != "public_site_key"]
+    _unknown_candidates = [s for s in payload["secrets"]
+                           if s["confidence"] == "unknown"
+                           and s["pattern"] != "public_site_key"]
+    _public_keys = [s for s in payload["secrets"]
+                    if s["pattern"] == "public_site_key"]
+    if _public_keys:
+        add(f"Public site/publishable keys: **{len(_public_keys)}** "
+            "(designed to ship in client code - not secret leaks, not "
+            "counted as secrets). Confirm each is restricted to the "
+            "target's domains in the provider console.")
+        add("")
+        lines.extend(_table(
+            ["Host", "File", "Line", "Classification", "Value"],
+            [[f"`{s['host']}`", f"`{s['file']}`", str(s["line"] or "—"),
+              "public by design", f"`{s['value']}`"]
+             for s in _public_keys]))
+        add("")
     if _unknown_candidates:
         add(f"Unknown secret candidates needing review: **{len(_unknown_candidates)}** "
             "(demoted/unreviewed strings, shown in full below so each can be "
@@ -897,6 +1193,18 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     # 7. api
     add("## 7. API surface")
     add("")
+    highlighted = payload.get("highlighted_endpoints") or []
+    if highlighted:
+        add("### Highlighted auth / admin / OTP endpoints")
+        add("")
+        lines.extend(_table(
+            ["Highlight", "Endpoint", "Auth evidence", "Probe"],
+            [[row["highlight"], f"`{row['key']}`",
+              row["auth_evidence"] or "unknown", row["probe_status"]]
+             for row in highlighted[:60]]))
+        if len(highlighted) > 60:
+            add(f"_... and {len(highlighted) - 60} more in `report.json`._")
+            add("")
     for surface in payload["api"]:
         add(f"### `{surface['host']}`")
         add("")
@@ -905,9 +1213,22 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             f"{('`' + surface['spec_url'] + '`') if surface['spec_url'] else 'no spec document'} · "
             f"auth schemes: {', '.join(surface['auth_schemes']) or 'unknown'}"
         )
-        add(f"- Actively probed: {'yes, read-only' if surface['active_tested'] else 'no'} - evidence: {surface['evidence']}")
+        add(f"- Actively probed: "
+            f"{'yes, read-only' if surface['active_tested'] else 'no'} "
+            f"({surface.get('probed_endpoints', 0)} of "
+            f"{surface.get('total_endpoints', 0)} endpoint(s) actually probed) "
+            f"- evidence: {surface['evidence']}")
+        _evidence_counts: dict[str, int] = {}
+        for _detail in surface.get("endpoint_details", []):
+            _label = _detail.get("auth_evidence") or "not_probed"
+            _evidence_counts[_label] = _evidence_counts.get(_label, 0) + 1
+        if _evidence_counts:
+            add("- Auth evidence: " + ", ".join(
+                f"{name}={count}" for name, count in sorted(_evidence_counts.items()))
+                + " (authenticated_success is not public: auth was sent)")
         for key in surface["endpoints"][:40]:
-            add(f"  - `{key}`")
+            mark = _highlight(key)
+            add(f"  - `{key}`" + (f" **[{mark}]**" if mark else ""))
         if len(surface["endpoints"]) > 40:
             add(f"  - ... and {len(surface['endpoints']) - 40} more in `report.json`")
         add("")
@@ -995,7 +1316,7 @@ class ReportStage:
             # model calls on prose: the section stays empty, honestly.
             notes.append("explanations off (default): prose is opt-in only (--explain)")
         else:
-            outcome = run_decisions(ctx, [DecisionKind.EXPLAIN])
+            outcome = run_decisions(ctx, [DecisionKind.EXPLAIN], stage="report")
             if outcome.calls or outcome.skipped:
                 notes.append(outcome.summary())
 
@@ -1046,10 +1367,9 @@ def write_report(state: RunState, workdir: str | Path, *, mask_secrets: bool = F
     import json, os
 
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    if not mask_secrets:
-        for path in (md_path, json_path):
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+    for path in (md_path, json_path):  # sensitive either way: 0600
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     return md_path, json_path

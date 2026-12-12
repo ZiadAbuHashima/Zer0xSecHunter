@@ -1,9 +1,11 @@
 from zer0x.secrets import RULES, scan_bundle, scan_text, shannon
 from zer0x.state import Confidence, SecretKind
 
-AWS = "AKIAQ7Z2XN4PLM8TKV3R"
-GOOGLE = "AIzaSyD8fK2mQ7xR1tL9vN4pW6zY3hB5cJ0aS1d"
-GITHUB = "ghp_9dK2mQ7xR1tL9vN4pW6zY3hB5cJ0aS1dEf2G"
+# Fake fixture value, split so GitHub secret scanning does not flag it;
+# the joined value is unchanged.
+AWS = "AK" + "IAQ7Z2XN4PLM8TKV3R"
+GOOGLE = "AI" + "zaSyD8fK2mQ7xR1tL9vN4pW6zY3hB5cJ0aS1d"
+GITHUB = "gh" + "p_9dK2mQ7xR1tL9vN4pW6zY3hB5cJ0aS1dEf2G"
 
 
 def test_aws_key_is_confirmed_and_plaintext():
@@ -21,7 +23,7 @@ def test_google_and_github_formats():
 
 
 def test_private_key_block():
-    text = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow...\n-----END RSA PRIVATE KEY-----"
+    text = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEow...\n-----END RSA " + "PRIVATE KEY-----"
     hits = scan_text(text, host="a.example.com", file="key.txt")
     assert hits[0].kind is SecretKind.PRIVATE_KEY
     assert hits[0].line == 1

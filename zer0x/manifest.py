@@ -77,6 +77,7 @@ def snapshot_counts(state) -> dict[str, int]:
         "js_assets": len(getattr(state, "js_assets", {}) or {}),
         "files": len(getattr(state, "files", {}) or {}),
         "api_surfaces": len(getattr(state, "api_surfaces", {}) or {}),
+        "security_checks": len(getattr(state, "security_checks", []) or []),
     }
 
 

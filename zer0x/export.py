@@ -58,6 +58,18 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
             "program": state.authorization.program,
             "scope_text": state.authorization.scope_text,
             "issued_on": state.authorization.issued_on.isoformat(),
+            "expires_on": (state.authorization.expires_on.isoformat()
+                           if state.authorization.expires_on else ""),
+            "expiry_note": (
+                "authorization expiry date in saved state is in the "
+                f"past ({state.authorization.expires_on.isoformat()}): "
+                "informational only, run proceeded"
+                if state.authorization.expires_on and not
+                state.authorization.covers(utcnow().date()) else ""),
+        },
+        "nmap": {
+            "profile": state.profile.nmap_profile,
+            "extra_args": list(state.profile.nmap_extra_args),
         },
         "summary": {
             "hosts": len(hosts),
@@ -77,6 +89,14 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                         "contains full secret values - do not share or upload"),
             "inventory": inventory_summary(state),
             "takeover_suspects": len(state.takeover_suspects),
+            "security_checks": len(state.security_checks),
+            "checks_confirmed": sum(
+                1 for c in state.security_checks if c.status == "confirmed"),
+            "checks_verify": sum(
+                1 for c in state.security_checks if c.status == "verify"),
+            "positive_controls": sum(
+                1 for c in state.security_checks
+                if c.status == "positive_control"),
         },
         "hosts": [
             {
@@ -102,6 +122,9 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                     {"id": m.cve_id, "component": m.component, "version": m.version,
                      "version_source": m.version_source.value, "severity": m.severity,
                      "range": m.matched_range, "confidence": m.confidence.value,
+                     "package_match": m.package_match, "ecosystem": m.ecosystem,
+                     "ecosystem_match": m.ecosystem_match,
+                     "version_in_range": m.version_in_range,
                      "url": m.advisory_url}
                     for m in h.cves
                 ],
@@ -123,6 +146,11 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "indicator_classes": sorted(c.value for c in e.independent_classes()),
                 "params": e.params,
                 "auth": e.auth,
+                "auth_context": e.auth_context,
+                "auth_evidence": e.auth_evidence,
+                "probe_status": e.probe_status,
+                "source_class": e.source_class,
+                "dynamic_candidate": e.dynamic_candidate,
                 "response_shape": e.response_shape,
                 "origin": e.origin,
                 "notes": e.notes,
@@ -137,6 +165,10 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "endpoint": f.endpoint_key,
                 "category": f.category,
                 "confidence": f.confidence.value,
+                "severity": getattr(f, "severity", "info"),
+                "status": getattr(f, "status", ""),
+                "impact": getattr(f, "impact", ""),
+                "recommendation": getattr(f, "recommendation", ""),
                 "promotable": f.promotable,
                 "evidence": f.evidence,
                 "note": f.note,
@@ -152,7 +184,9 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "origin": a.origin,
                 "spec_url": a.spec_url,
                 "auth_schemes": a.auth_schemes,
-                "active_tested": a.active_tested,
+                "active_tested": bool(a.active_tested and a.probed_endpoints > 0),
+                "probed_endpoints": a.probed_endpoints,
+                "total_endpoints": a.total_endpoints or len(a.endpoint_keys),
                 "evidence": a.evidence.value,
                 "endpoints": a.endpoint_keys,
             }
@@ -204,6 +238,14 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                 for w in sorted(state.js_weaknesses, key=lambda w: (w.host, w.file, w.line))
             ],
         },
+        "security_checks": [
+            c.model_dump(mode="json")
+            for c in sorted(state.security_checks,
+                            key=lambda c: (c.host, c.kind, c.target))
+        ],
+        "header_checks": [
+            c.model_dump(mode="json") for c in state.header_checks
+        ],
         "advisories": state.advisory_source,
         "tool_paths": state.tool_paths,
         "stages": [
@@ -228,9 +270,8 @@ def export_run_json(
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = build_export(state, mask_secrets=mask_secrets)
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False), encoding="utf-8")
-    if not mask_secrets:
-        try:
-            target.chmod(0o600)
-        except OSError:
-            pass
+    try:  # sensitive either way: 0600
+        target.chmod(0o600)
+    except OSError:
+        pass
     return target

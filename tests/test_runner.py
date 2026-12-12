@@ -53,7 +53,8 @@ def test_the_key_never_travels_in_the_url():
 
     client = GeminiClient(config(), transport=transport)
     answers = client.decide(request())
-    assert answers == [{"action": "keep_result"}]
+    assert answers[0]["action"] == "keep_result"
+    assert answers[0]["item_id"] == "secret_triage:item-0"
     assert "test-key" not in seen["url"]
     assert seen["url"].endswith(":generateContent")
 
@@ -63,9 +64,8 @@ def test_a_fenced_json_answer_is_parsed():
         text = '```json\n[{"action": "drop_result"}]\n```'
         return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
 
-    assert GeminiClient(config(), transport=transport).decide(request()) == [
-        {"action": "drop_result"}
-    ]
+    answers = GeminiClient(config(), transport=transport).decide(request())
+    assert [a["action"] for a in answers] == ["drop_result"]
 
 
 def test_a_garbage_answer_becomes_empty_answers_not_an_exception():
@@ -90,7 +90,10 @@ def test_the_offline_client_produces_no_prose():
     answers = client.decide(
         AiRequest(kind=DecisionKind.EXPLAIN, items=["fnd_1"], packets=[{"summary": "x", "bytes": 10}])
     )
-    assert answers == [{}]
+    # No prose: the item echoes its id with no action, so validation
+    # records it pending instead of treating {} as an answer.
+    assert answers[0]["item_id"] == "explain:fnd_1"
+    assert "action" not in answers[0]
     assert client.remedy({"tool": "nmap"}) is None
 
 

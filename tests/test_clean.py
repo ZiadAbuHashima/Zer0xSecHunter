@@ -26,6 +26,7 @@ def _tree(tmp_path: Path) -> Path:
     selftest = tmp_path / "zer0x-selftest"
     selftest.mkdir()
     (selftest / "run.db").write_bytes(b"d" * 10)
+    (selftest / "report-run_9.md").write_text("# legacy selftest\n")
     (tmp_path / ".pytest_cache").mkdir()
     (tmp_path / ".pytest_cache" / "x").write_text("x")
     (tmp_path / "notes.txt").write_text("mine, keep\n")
@@ -86,6 +87,8 @@ def test_never_deletes_tool_folder_or_config_inside(tmp_path):
     # A config that somehow sits inside a run folder is preserved.
     (root / "zer0x-run").mkdir(exist_ok=True)
     (root / "zer0x-run" / "run.db").write_bytes(b"d")
+    (root / "zer0x-run" / ".zer0x-run.json").write_text(
+        '{"tool": "zer0x", "kind": "run"}\n')
     (root / "zer0x-run" / "config.yaml").write_text("api_key: secret\n")
     assert clean(root, yes=True, out=lambda s: None) == 0
     assert (root / "zer0x-run" / "config.yaml").exists()

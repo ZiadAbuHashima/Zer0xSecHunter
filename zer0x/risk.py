@@ -170,9 +170,15 @@ def score_endpoints(state: RunState, score: RiskScore, host: Host) -> RiskScore:
         if endpoint.host != host.host:
             continue
         status = endpoint.response_shape.get("status", "")
-        if endpoint.auth == "none" and str(status).startswith("2"):
+        # Point 8: open = probed without auth and answered 2xx;
+        # protected = a probe actually met an auth wall. A spec
+        # declaration or an authenticated 2xx is neither.
+        if (endpoint.auth_evidence == "unauthenticated_success"
+                and endpoint.probe_status == "probed"
+                and str(status).startswith("2")):
             open_endpoints += 1
-        elif endpoint.auth == "required":
+        elif (endpoint.auth_evidence == "authentication_required"
+                and endpoint.probe_status == "probed"):
             protected += 1
     if open_endpoints:
         factors.append(

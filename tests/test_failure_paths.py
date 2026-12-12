@@ -247,17 +247,21 @@ def test_a_declined_checkpoint_stops_the_pipeline(tmp_path):
         runner.run()
 
 
-def test_an_expired_authorization_refuses_to_run(tmp_path):
+def test_an_expired_authorization_is_informational_not_a_gate(tmp_path):
+    # Phase-4 point 17: REJECTED by operator decision - no paperwork
+    # gate (--program/--issued/--scope-text were removed for simple
+    # -d/-s). A stale expiry in a saved state is noted, run proceeds.
     state = _state_with_a_finding()
     state.authorization.expires_on = date.today() - timedelta(days=1)
     store = StateStore(tmp_path / "run.db")
     store.initialise(state)
     ctx = build_context(state=state, store=store, workdir=tmp_path)
     runner = PipelineRunner(
-        store=store, ctx=ctx, stages=[OneStage()], checkpoint=ManualCheckpoint(answers={})
+        store=store, ctx=ctx, stages=[OneStage()],
+        checkpoint=ManualCheckpoint(answers={PipelineStage.ENUMERATE: True}),
     )
-    with pytest.raises(PermissionError):
-        runner.run()
+    artifacts = runner.run()  # proceeds, no PermissionError
+    assert artifacts
 
 
 # -- an empty result -------------------------------------------------------- #

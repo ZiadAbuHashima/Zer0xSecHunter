@@ -89,7 +89,8 @@ class KeepAi:
 
     def decide(self, request):
         self.calls += 1
-        return [{"action": "keep_result"} for _ in request.items]
+        return [{"action": "keep_result", "item_id": request.item_id(i), "index": i}
+                for i in range(len(request.items))]
 
     def remedy(self, packet):
         return None
@@ -147,13 +148,16 @@ def test_output_caps_are_set_per_kind():
 def test_parse_answers_reports_malformed_json():
     answers, ok = _parse_answers("this is not json", expected=2)
     assert ok is False
-    assert answers == [{}, {}]
+    assert answers == []
 
 
-def test_parse_answers_pads_a_short_list():
+def test_parse_answers_never_pads_a_short_list():
+    # Phase-3 point 12: padding hid missing items from the caller.
+    # The raw array is returned as received; validate_answers
+    # accounts for the missing ids downstream.
     answers, ok = _parse_answers('[{"action": "keep_result"}]', expected=3)
     assert ok is True
-    assert answers == [{"action": "keep_result"}, {}, {}]
+    assert answers == [{"action": "keep_result"}]
 
 
 def test_malformed_answer_is_recorded_skipped_not_dropped(tmp_path):

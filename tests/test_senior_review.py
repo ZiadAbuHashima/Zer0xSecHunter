@@ -560,10 +560,11 @@ def test_katana_receives_the_auth_header_and_the_built_in_crawler_sends_it(tmp_p
         captured["headers"] = dict(request.header_items())
         return FakeResponse()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     from zer0x.http import UrllibTransport
 
     transport = UrllibTransport([], extra_headers={"Authorization": "Bearer secret-token-1234"})
+    # Own no-redirect opener is the capture point (audit point 2).
+    monkeypatch.setattr(transport._opener, "open", fake_urlopen)
     response = transport.get("https://app.example.com/")
     assert response.status == 200
     assert captured["headers"]["Authorization"] == "Bearer secret-token-1234"

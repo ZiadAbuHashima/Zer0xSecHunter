@@ -97,7 +97,10 @@ def _stub_transport(counter, *, answers_by_kind=None, usage=None):
         except (IndexError, ValueError):
             items = [{"kind": "host_kind"}]
         answers = [
-            dict(table.get(str(item.get("kind") or kind), {})) for item in items
+            {**table.get(str(item.get("kind") or kind), {}),
+             "item_id": item.get("item_id", ""), "index": i,
+             "evidence_ids": item.get("evidence_ids", [])}
+            for i, item in enumerate(items)
         ]
         body = {"candidates": [{"content": {"parts": [{"text": json.dumps(answers)}]}}]}
         if usage is not None:
@@ -296,7 +299,8 @@ def test_a_failed_answer_is_retried_once_then_split_in_half(tmp_path):
             return {"candidates": [{"content": {"parts": [{"text": "not json"}]}}]}
         prompt = payload["contents"][0]["parts"][0]["text"]
         items = json.loads(prompt.split("Items:", 1)[1])
-        answers = [{"action": "keep_result"} for _ in items]
+        answers = [{"action": "keep_result", "item_id": item.get("item_id", ""),
+                    "index": i} for i, item in enumerate(items)]
         return {"candidates": [{"content": {"parts": [{"text": json.dumps(answers)}]}}]}
 
     config = ApiConfig.create(api_key="k" * 32, model=MODEL_CLASSIFY, source="test")
@@ -375,9 +379,9 @@ def test_cache_key_changes_with_the_model_but_not_with_key_order():
         "secret_triage", "c1", packet, model=MODEL_SYNTHESIS
     )
     assert cache_key("secret_triage", "c1", packet, model=MODEL_CLASSIFY) != cache_key(
-        "secret_triage", "c1", packet, model=MODEL_CLASSIFY, schema="v2"
+        "secret_triage", "c1", packet, model=MODEL_CLASSIFY, schema="v3"
     )
-    assert SCHEMA_VERSION == "v1"
+    assert SCHEMA_VERSION == "v2"
 
 
 def test_a_different_model_re_asks_instead_of_reusing_the_answer(tmp_path):
@@ -440,7 +444,8 @@ def test_a_single_classification_call_uses_text_x_enum(tmp_path):
                               summary="App | nginx", evidence=["App"])],
     )
     answers = client.decide(request)
-    assert answers == [{"action": "crawl_deep"}]
+    assert answers[0]["action"] == "crawl_deep"
+    assert answers[0]["item_id"] == "deep_crawl:a.example.com"
     payload = counter["payloads"][0]
     generation = payload["generationConfig"]
     assert generation["responseMimeType"] == "text/x.enum"
@@ -465,7 +470,9 @@ def test_a_json_array_answer_is_still_accepted_for_an_enum_call(tmp_path):
         packets=[build_packet(AiQuestion.DEEP_CRAWL, host="a.example.com",
                               summary="App | nginx", evidence=["App"])],
     )
-    assert client.decide(request) == [{"action": "crawl_deep"}]
+    answers = client.decide(request)
+    assert answers[0]["action"] == "crawl_deep"
+    assert answers[0]["item_id"] == "deep_crawl:a.example.com"
 
 
 def test_a_batch_call_stays_a_json_array_not_an_enum(tmp_path):

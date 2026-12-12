@@ -308,8 +308,20 @@ def _main(argv: list[str] | None = None) -> int:
                 budgets.max_kiterunner_requests = tool_config.kiterunner.max_requests
                 console.info(f"kiterunner enabled, cap {budgets.max_kiterunner_requests} requests")
 
-        profile = ScanProfile(frugal=args.frugal, ai_single_shot=args.ai_single_shot,
-                              explain_enabled=args.explain)
+        # Point 16: config.json nmap settings reach the state profile
+        # (and from there the resolver in the portscan stage). Absent
+        # section / null fields = safe default, unchanged.
+        nmap_cfg = getattr(tool_config, "nmap", None)
+        profile = ScanProfile(
+            frugal=args.frugal, ai_single_shot=args.ai_single_shot,
+            explain_enabled=args.explain,
+            nmap_profile=(getattr(nmap_cfg, "profile", None) or "safe"),
+            nmap_extra_args=(getattr(nmap_cfg, "extra_args", None) or []))
+        if profile.nmap_profile != "safe" or profile.nmap_extra_args:
+            console.info(
+                f"nmap: profile={profile.nmap_profile} "
+                f"extra_args={' '.join(profile.nmap_extra_args) or '(none)'} "
+                "(config.json)")
         if scope_only:
             profile.crawl_field_scope = "fqdn"
         config = RunConfig(
@@ -378,6 +390,12 @@ def _main(argv: list[str] | None = None) -> int:
                          if row.reason.startswith("ai_limit_exhausted")]
         if limit_pending:
             console.warn(f"AI limit exhausted: {len(limit_pending)} decision(s) pending — "
+                         f"zer0x reask {config.workdir}/run.db")
+        review_pending = [row for row in state.skipped_decisions
+                          if row.reason.startswith("pending_ai_review")]
+        if review_pending:
+            console.warn(f"{len(review_pending)} decision(s) pending AI review "
+                         f"(missing/invalid model answer) — "
                          f"zer0x reask {config.workdir}/run.db")
         elif args.no_ai and state.skipped_decisions:
             console.warn(f"{len(state.skipped_decisions)} decision(s) pending AI — "
@@ -499,6 +517,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "inventory":
+        from .checks import is_highlight_endpoint
         from .inventory import inventory_summary, split_parameters
 
         with StateStore(args.db, read_only=True) as store:
@@ -515,6 +534,12 @@ def _main(argv: list[str] | None = None) -> int:
                 "parameters_site": [p.model_dump(mode="json") for p in params["site"]],
                 "parameters_api": [p.model_dump(mode="json") for p in params["api"]],
                 "endpoints": [e.key for e in sorted(state.endpoints.values(), key=lambda e: (e.host, e.key))],
+                "highlighted_endpoints": [
+                    {"key": e.key, "highlight": is_highlight_endpoint(e.key)}
+                    for e in sorted(state.endpoints.values(), key=lambda e: e.key)
+                    if is_highlight_endpoint(e.key)],
+                "security_checks": [
+                    c.model_dump(mode="json") for c in state.security_checks],
                 "js_weaknesses": [w.model_dump(mode="json") for w in state.js_weaknesses],
             }, ensure_ascii=False, indent=2))
             return 0
@@ -533,6 +558,13 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"  param api  [{param.source}] {param.name} ({param.endpoint_key or param.url})")
         for weakness in state.js_weaknesses:
             print(f"  js-weakness [{weakness.severity}] {weakness.kind} {weakness.file}:{weakness.line}")
+        for endpoint in sorted(state.endpoints.values(), key=lambda e: e.key):
+            mark = is_highlight_endpoint(endpoint.key)
+            if mark:
+                print(f"  endpoint [{mark}] {endpoint.key}")
+        for check in state.security_checks:
+            print(f"  check [{check.status}/{check.severity}] "
+                  f"{check.kind} {check.target}")
         return 0
 
     with StateStore(args.db, read_only=True) as store:
@@ -556,7 +588,7 @@ def _main(argv: list[str] | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     """The command line never answers a person with a traceback.
 
-    A stop at a human checkpoint, an expired authorization, a missing file and a
+    A stop at a human checkpoint, a missing file and a
     broken run database are all expected conditions of a real run. Each one gets
     a one-line message and a distinct exit code: 3 for a checkpoint, 1 for a
     condition the operator has to fix, 2 for a bad command line (argparse).

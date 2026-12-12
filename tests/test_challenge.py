@@ -34,8 +34,13 @@ def test_other_wafs():
 
 
 def test_cdn_without_markers_needs_a_challenge_status():
+    # Point 19: CDN + challenge status alone is possible, not challenged.
+    from zer0x.challenge import classify_challenge
     assert detect_challenge(status_code=200, headers={}, cdn="cloudflare") is None
-    assert detect_challenge(status_code=503, headers={}, cdn="cloudflare").provider is ChallengeProvider.OTHER
+    assert detect_challenge(status_code=503, headers={}, cdn="cloudflare") is None
+    assessment = classify_challenge(status_code=503, headers={}, cdn="cloudflare")
+    assert assessment.classification == "possible"
+    assert assessment.evidence
 
 
 def test_next_action_rules():

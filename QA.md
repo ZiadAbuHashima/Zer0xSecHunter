@@ -856,3 +856,461 @@ E2E after audit: endpoints 11, findings 9, secrets 3, pages 247
 - tests/test_clean.py (4): outputs-only deletion with config/code/
   operator files intact, dry-run and declined confirmation delete
   nothing, --all/--out run folders, tool-folder/config protection.
+
+## Phase-1 audit fix (points 1-7, 10, 11) + public-key benchmark
+
+Each claim was checked against the code first. Verdicts and fixes:
+
+1. **Auth leak to passive services - REAL, fixed.** One shared transport
+   carried config Authorization/Cookie to crt.sh/Wayback via
+   `GovernedClient.passive()`. Now separate target/external transports in
+   `runner.build_context`, explicit per-request header sets in
+   `zer0x/http.py`: auth only on in-scope target requests, `{}` on every
+   passive/external request (even with a legacy shared transport).
+2. **Redirects not revalidated - REAL, fixed.** urllib auto-followed and
+   forwarded headers cross-host. The transport now returns 3xx unfollowed;
+   `GovernedClient` follows manually (max 10), scope-checks every hop,
+   strips auth on host change / https->http downgrade, records the chain
+   (`Response.redirect_chain`, request records), and returns the 3xx
+   itself (hop recorded, never requested) when a redirect would leave
+   scope or the passive allowlist. Same-host crawling unchanged.
+3. **DNS first-IP-only - PARTLY REAL, fixed.** Builtin `getaddrinfo`
+   already collected all addresses; dnsx asked only `-a` (no AAAA) and
+   portscan/naabu/nmap/builtin used `ips[0]` only. Now dnsx asks
+   `-aaaa`, the parser merges+validates all A/AAAA, `host.ips` unions
+   every source, portscan targets every deduplicated address (ports
+   unioned per host), nmap groups per (address, port-set), IPv6 infra
+   grouping is /64, and the report payload lists all IPs/CNAMEs for
+   answering hosts (rejects/export already did).
+4. **API scope classification - REAL, fixed.** External API hosts were
+   spec-probed and Kiterunner-scanned whenever not scope-only (the HTTP
+   gate refused the probes, but Kiterunner bypasses it). Every API base
+   and endpoint host is now classified uniformly
+   in-scope/external/unknown (`apidetect.classify_api_base/host`);
+   external/unknown are documented only - never spec-probed, endpoint-
+   probed or Kiterunner-scanned in any mode - with the decision noted.
+   This intentionally reverses the old "external spec is checked"
+   behaviour; its tests were updated to the new policy.
+5. **Endpoint identity lacks host - REAL, fixed.** `endpoint_key` is now
+   `METHOD scheme://host:port/path?params`, path case preserved
+   (`/api/Admin` != `/api/admin`). Relative JS paths inherit the bundle's
+   scheme (no phantom https duplicate of an http endpoint); duplicate
+   hosts canonicalise to one endpoint. Old run.db files load tolerantly:
+   legacy `METHOD /path` keys are rekeyed from raw URL/host on load and
+   finding/parameter/surface references remapped.
+6. **`from_js` origin mutation - REAL, fixed.** The loop-shared `origin`
+   variable made every local endpoint after an external one external.
+   Origin is per-endpoint now; both orders tested.
+7. **Response size limits - REAL, fixed.** `_fetch` dropped `max_bytes`
+   (JS 8MB limit silently became the transport's 2MB, truncation
+   undetectable). Limits now flow explicitly through every governed
+   method; `Response` carries bytes read / limit / truncated /
+   content-type / final URL / redirect chain (transport reads limit+1,
+   so exact-fit is not truncation). Truncated JS bundles are marked
+   partial on the asset, in stage notes and in the report inventory;
+   truncated spec/probe reads are noted, never silent.
+10. **Cleaner `--out` ownership - REAL, fixed.** Any named folder was
+    deletable. Run folders now carry a `.zer0x-run.json` marker written
+    at creation (run + self-test); `clean` only deletes marker folders
+    or legacy folders with run.db + report/ai-cache/crawl-urls evidence
+    (documented in `cleaner.py`). Name alone / `--out` alone is refused
+    and listed as kept; dry-run/preview unchanged; config never deleted.
+11. **Sensitive file permissions - PARTLY REAL, fixed.** Report/export
+    were already 0600 (now always, masked or not); run dir, run.db
+    (+WAL/SHM) and ai-cache were not. Now run dir 0700, those files
+    0600 (`zer0x/perms.py`, POSIX best-effort). Secret values remain
+    visible in the report, as the operator requires.
+
+Benchmark (generic patterns only, no client data): public site keys -
+captcha site keys by name/context and publishable (`pk_live_`) keys -
+are classified `public_site_key`, excluded from secret/unknown counts
+and from AI candidate triage; a captcha *secret* key stays a secret.
+Seeded admin/auth/OTP/wallet endpoints are found; framework-file sinks
+and framework secret noise stay unreported (existing tests + new ones).
+
+Tests: `tests/test_phase1_audit.py` (24) covers every point above plus
+the benchmark patterns. Existing tests updated where behaviour
+intentionally changed: hostful endpoint keys, external-API documented-
+only, cleaner ownership, urllib opener capture point. Full suite: **785 passed** (baseline 761; +24 new), 0 failed.
+
+## Phase-2 audit fix (points 8, 9, 14, 15, 19) + benchmark scope note
+
+Benchmark scope (corrected): the benchmark is about detection/check
+*features* for a later phase (admin-panel surface, username-enumeration
+surface, OTP policy signals, public-endpoint rate-limit signals,
+CSP/security headers, source maps, exposed files, public-by-design key
+classification, positive controls) - safe, read-only, evidence-based,
+generic patterns only. This phase does not implement those checks; it
+keeps the interfaces they will feed: per-endpoint `auth_context` /
+`auth_evidence` / `probe_status`, JS `source_class` /
+`dynamic_candidate`, challenge `classification` + `evidence`, and
+decomposed CVE match evidence, all in state, report payload and export.
+Report changes here only present those results clearly (probed counts,
+auth-evidence counts), no report-structure cosmetics.
+
+Each claim was checked against the code first. Verdicts and fixes:
+
+8. **API auth classification - REAL, fixed.** `classify_probe` called
+   every 2xx auth="none" even when the request carried config
+   Cookie/Authorization, and `ApiSurface.active_tested` was set from
+   `api_active` config + scope, not execution. Now three separate
+   facts per endpoint: `auth_context` (authenticated/unauthenticated/
+   unknown - was auth sent, from the governed client's auth set or
+   config), `auth_evidence` (authenticated_success /
+   unauthenticated_success / authentication_required / unknown;
+   401/403, WWW-Authenticate kin, login redirect incl. followed
+   redirect chains), and `probe_status` (probed/failed/not_probed_*).
+   `auth="none"` is earned only by unauthenticated success or a spec
+   declaring no security; an authenticated 2xx keeps a declared
+   requirement or "unknown", never "public". Unauthenticated findings
+   and open-endpoint risk require unauthenticated_success + probed.
+   `active_tested` counts endpoints actually probed and answered
+   (`probed_endpoints`/`total_endpoints` on the surface, in report and
+   export; legacy config-derived values with zero probes read as not
+   probed). Found while fixing: probe URLs with an explicit port had
+   their scheme rewritten to https, so fixture probes failed and the
+   failure was masked by spec-declared auth - explicit-port URLs now
+   keep their scheme, and absolute JS URLs keep scheme/port identity.
+9. **Portscan/naabu - REAL (worse than claimed), fixed.** First-IP-only
+   was already fixed in phase 1 (verified: all A/AAAA targeted,
+   deduplicated, ports unioned). The shared naabu invocation appended
+   `-ports 80,443`: verified against naabu's documented flags, there
+   is no `-ports` flag (it is `-port`/`-p`), and `-exclude-cdn` alone
+   restricts CDN IPs to 80/443. Now per-target argument builder
+   (`naabu_args_for_target`) with one invocation per CDN-classification
+   group in the same run: CDN targets (every host sharing the target
+   CDN-classified) get `-p 80,443 -exclude-cdn`; non-CDN targets get
+   the full `-top-ports 100` with no restriction; operator opt-out
+   gives everyone the full set. Actual command and port settings per
+   group are recorded in stage notes, and each invocation is recorded
+   in the manifest by RecordingToolRunner.
+14. **JS/OpenAPI discovery - REAL, fixed.** JS extraction was one regex
+   (fetch/axios/.open with the URL as first argument, so
+   `xhr.open("POST", url)` was missed entirely). Now a small balanced
+   scanner (no AST dependency): fetch (incl. options method),
+   XMLHttpRequest.open(method, url), axios verb/config/request,
+   $.ajax config + $.get/$.post/$.getJSON (jQuery too), template
+   literals and concatenation. Every endpoint records `source_class`
+   (static_string/fetch/xhr/library/dynamic_candidate); a dynamic base
+   or partial-segment skeleton is a `dynamic_candidate` for manual
+   recheck - UNKNOWN confidence, never probed, never headline-counted,
+   and a bare variable invents no endpoint. OpenAPI: `servers` with
+   variables (default/enum; unresolved documented, never probed),
+   relative servers resolved against the spec, path/operation server
+   overrides, Swagger 2 host/basePath/schemes, scheme/host/port from
+   the server URL in endpoint identity, $ref parameters/requestBody/
+   schemas (body property names are parameters), securitySchemes
+   recorded with type/scheme; an external server is documented only
+   (uniform scope classification in the stage, never probed).
+   Seeded generic admin/auth/OTP/wallet discovery kept working.
+15. **OSV/CVE matching - REAL, fixed.** Open-ended ranges
+   (introduced, no fix) were dropped in `_advisory_from_entry`; the
+   feed importer collapsed each OSV range to its first
+   introduced/fixed pair and dropped the package ecosystem. Now
+   `parse_osv_events` walks events in order (multiple
+   introduced/fixed/last_affected/limit pairs, trailing open-ended
+   kept and labelled), SEMVER+ECOSYSTEM ranges and explicit version
+   lists import, GIT ranges are skipped rather than compared as
+   versions. Match evidence is decomposed in `assess_match` and on
+   every CveMatch: package_match, ecosystem + ecosystem_match
+   (matched/mismatched/unknown - a same-named package in another
+   ecosystem is not affected), version_in_range (True/False/None),
+   confidence separate. Name-only and unknown/unparseable versions
+   produce no match; no CVE is invented.
+19. **Challenge detection - REAL, fixed.** Detection was single-signal
+   (cf-ray+403, or CDN+403/429/503 = challenged) and liveness passed
+   only the Server header, discarding body/cookies/content-type.
+   Now `classify_challenge` is multi-signal (status, edge headers,
+   content-type, body signatures, challenge cookies, redirect
+   patterns, CDN) returning confirmed/probable/possible/none/unknown
+   with the evidence list recorded on the record. Plain CDN+403 is
+   possible, never confirmed/challenged; a JSON API error behind a
+   CDN is not an interstitial; a captcha widget on a 200 is possible
+   and the host stays ALIVE. Only confirmed/probable make a host
+   CHALLENGED; possible is attached as evidence with state still
+   decided by status (distinct 2xx/3xx = ALIVE, unchanged).
+   Fingerprints now keep header/cookie names, body markers and
+   redirect Location (names/markers only, no values) so liveness
+   classifies on the full signal set.
+
+Existing tests updated where behaviour intentionally changed:
+classify_probe evidence values, CDN-only challenge = possible, naabu
+flag format, unauthenticated finding/risk fixtures now carry probe
+evidence, public-page finding fixture likewise.
+
+E2E self-test after the fix: endpoints 11, findings 8 (was 9: one
+"unauthenticated" finding had rested on spec declaration while its
+probe actually failed/was not 2xx - now evidence-based), secrets 3,
+cve_candidates 20, pages 247, js_assets 4, api surface 7 of 11
+endpoints actually probed.
+
+Tests: `tests/test_phase2_audit.py` (36) covers every point above plus
+the seeded-endpoint benchmark patterns. Full suite: **821 passed**
+(baseline 785; +36 new), 0 failed.
+
+## Phase-3 audit fix (points 12, 13, 18)
+
+Each claim was checked against the code first. Verdicts and fixes:
+
+12. **Missing Gemini answers padded silently - REAL (worse than
+    claimed), fixed.** `_parse_answers` padded a short array with {}
+    to full length, so decide's "record the missing tail" branch could
+    never fire for the real client; non-object entries and
+    index-mismatched answers also became {} and vanished with no
+    record, and extra answers were truncated by zip. Now a validation
+    layer (`ai.validate_answers`) sits between model and decision
+    engine: expected vs received count, every item id (`kind:item`,
+    echoed by the model) present exactly once, no duplicate/unknown
+    ids, index/action/kind-field/evidence-id structure valid, all
+    other fields stripped. Missing/invalid items retry once as just
+    that subset (JSON-array protocol kept even at one item, inside the
+    existing budget), then are recorded `pending_ai_review` skipped
+    decisions that survive reload for `zer0x resume`/`reask` (report
+    `coverage.pending_ai_review`, CLI warning). Unknown extra ids are
+    recorded in the validation summary/event, never applied; a
+    duplicated id applies neither copy. Budget/limit stops now record
+    every queued item too. Offline/no-AI mode is unaffected: rule
+    answers echo ids and pass the same validation, unanswerable items
+    stay pending with the offline/limit reason, no retry against the
+    rule. Cache schema bumped to v2 (answers echo ids); a cached answer
+    that does not validate for its item is not reused.
+13. **Untrusted data isolation in AI prompts - REAL, fixed.** Only
+    the summary was guillemet-framed; evidence items were bare strings
+    and a guillemet inside evidence could close the frame.
+    `build_packet` now separates `trusted_metadata` (tool-produced
+    question/host) from `untrusted_evidence`, frames the summary and
+    every evidence item the same way (scrubbed, redacted, frame
+    characters and controls stripped from the text so it cannot break
+    out, JSON-encoded in the prompt), and gives each an id
+    (`summary`, `ev0`, ...). Prompt headers state the separation;
+    hand-built/legacy packets are wrapped the same way by
+    `packet_for_prompt`, and the tool-remedy prompt frames stderr
+    identically. `scrub_instruction` checks a normalised copy (NFKC,
+    zero-width stripped) against an expanded marker list. Each applied
+    decision is recorded in `state.ai_decisions` linked to its
+    evidence ids (answers citing unsent evidence ids are invalid).
+    Deterministic guards verified and tested with injection payloads:
+    closed action sets only, authority fields (confidence/scope/state/
+    host) stripped by validation, CONFIRMED only from a deterministic
+    provider pattern (recorded in `validated_by`), never from the
+    answer; scope and host state untouched by answers. Secret values
+    remain visible in the report and are never sent to the model
+    unredacted (redacted windows + long-token redaction, tested).
+18. **Gemini token accounting - REAL, fixed.** Budget and report
+    counted prompt tokens only, so every answer was uncharged;
+    preflight and doctor/recommendation probes bypassed usage and the
+    call log via direct `_post_json`. Now one unified usage row per
+    call: purpose (decision/tool_remedy/preflight/probe/count_tokens),
+    decision kinds, stage, model, items, input/output/total tokens
+    with provider `usageMetadata` actuals kept apart from local
+    estimates (`tokens_source` labels each row; report/coverage and
+    call-log summary keep the totals separate, never blended).
+    Budget charging is input estimate + conservative output reserve
+    (the call's output cap; enum 16, remedy 256, preflight 4), so the
+    budget is not understated by answers; `state.ai_tokens` is that
+    charged total, which is what `reask` seeds the cap with, and
+    resume merges its usage rows into the run accounting. Preflight
+    is charged and recorded (countTokens recorded charged 0, free
+    endpoint); doctor and model-recommendation probes go through the
+    same accounting/call log. A 429 latch archives usage rows so
+    pre-limit calls still count in the report. No extra model calls
+    are made for accounting. Single-shot/frugal/cache behaviour and
+    AI-limit resilience (429 -> deterministic completion + pending +
+    resume) are preserved and tested; no time limits added.
+
+Tests: `tests/test_phase3_audit.py` (29) covers short/duplicate/
+unknown/malformed answers, subset retry, pending records surviving
+reload and reask, offline mode, delimiter/scrub injection, prompt
+separation, secret non-disclosure to the model, authority-field
+stripping, and accounting with and without `usageMetadata`
+(preflight/doctor/probe/remedy included, provider vs estimate
+separated). Existing tests updated where behaviour intentionally
+changed: packet structure, answer id echo in stubs, price = prompt +
+output reserve, cache schema v2, single-shot client calls = preflight
++ decision. Full suite: **850 passed** (baseline 821; +29 new),
+0 failed.
+
+## Phase-4 audit fix (points 16, 20, 17) — v1.10.0
+
+Each claim was checked against the code first. Verdicts and fixes:
+
+16. **Nmap config not wired - REAL, fixed.** `ScanProfile.nmap_profile`
+    / `nmap_extra_args` existed in state and `Environment.nmap_args`
+    read them, but nothing called it: the portscan stage used
+    `nmap_service_args(open_ports)` with fixed args, and config.json
+    had no nmap section at all. Now one resolver
+    (`toolargs.resolve_nmap_args`): config.json `nmap`
+    (`profile`/`extra_args`, aliases `nmap_profile`/`nmap_extra_args`)
+    over the state profile over the `safe` default; the CLI merges
+    config into the state profile at startup, and the stage resolves
+    per host group. Profiles actually change the command: `safe` is
+    the historical default byte-identical (`-Pn --open -sV
+    --version-light -T3 --max-retries 2 --host-timeout 60s
+    --max-parallelism 10 -p <open ports only>`), `service` uses
+    `--version-intensity 7`, `vuln_opt_in` adds `--script vuln`;
+    `-O --osscan-limit` joins the non-safe profiles only when raw
+    sockets are usable (unprivileged `nmap -O` refuses to run).
+    Extra args are an **allowlist** (argv list, no shell - but config
+    must not redirect output, run scripts, read target files, widen
+    ports or add targets): version depth, timing/rate/retry tuning
+    with validated values, `-n`, `-6`, `-O`, `-v`. Rejected with a
+    clear named reason at config load / state entry / resolve time:
+    `-oN`/`-oX`/any `-o*`, `--script*` (any path or category - vuln
+    comes from the profile only), `-sC`, `-A`, `-iL`/`-iR`,
+    `--exclude*`, `--resume`, `-p`/`--top-ports`/`--port-ratio`/`-F`,
+    positional targets, scan types other than `-sV`, decoy/spoof/
+    proxy/DNS-redirection/fragmentation/payload flags, file-path
+    flags (`--stylesheet`, `--datadir`, ...), unknown flags and
+    out-of-range values. Actual settings (`profile`, `extra_args`,
+    source) and the actual command per host are recorded in portscan
+    stage notes; each invocation is in the manifest via
+    RecordingToolRunner; profile/extra_args are in the report
+    (`coverage.nmap`) and export. An invalid setting reaching the
+    stage is a clear note + no nmap (ports kept), never a silent
+    default. Defaults unchanged when config absent (tested exact).
+20. **Auto-update origin not verified - REAL, fixed.** The updater
+    fetched from whatever `origin` happened to be configured.
+    `updater.verify_origin` now runs **before** init/fetch/reset:
+    an existing origin must normalize to
+    `github.com/ziadabuhashima/zer0xsechunter` (https/http/git/ssh
+    and scp-like forms, with/without `.git`, case-insensitive -
+    userinfo never kept or printed) and the local branch must be
+    `main`; mismatch is one clear line, nothing touched (no fetch,
+    no refs, config/runs preserved - asserted). The raw configured
+    URL is checked, not `remote get-url`, so insteadOf rewrites
+    cannot mask the real origin. The fetched HEAD must be a
+    descendant of local HEAD (merge-base --is-ancestor, proven
+    before backups/state are written; `--ff-only` kept as the
+    second lock). Commits before/after, origin and branch are
+    recorded in `.zer0x/last-update.json` and printed. **No
+    signature scheme exists** - no signed commits/tags are
+    published, so none is verified or invented; trust is git
+    transport authentication to github.com plus this origin check,
+    documented honestly in README/updater docstring. Tests use
+    local bare-repo fixtures: correct origin updates, wrong origin
+    refused untouched (update and --check), ssh-form and
+    https-without-.git origins accepted (fetch transport redirected
+    to the fixture via GIT_CONFIG insteadOf env; the origin under
+    verification is the real GitHub URL), wrong branch and diverged
+    history refused.
+17. **Authorization expiry - REJECTED (operator decision), not
+    implemented as a gate.** See adopted/rejected table below. The
+    pre-existing hard block (`PipelineRunner` raising
+    `authorization expired: refusing to run`) was removed: a stale
+    expiry date in an old saved state now produces an informational
+    note (scope-stage/manifest note, console warning, store event,
+    report `authorization.expiry_note` + markdown line, export) and
+    the run proceeds. No mandatory authorization input, no
+    preflight blocking, `-d`/`-s` unchanged.
+
+### Adopted / rejected (phase 4)
+
+| Item | Verdict | Reason |
+| --- | --- | --- |
+| 16 nmap profile/extra_args wiring via resolver + allowlist | Adopted | Config that silently does nothing is a lie; allowlist because output/script/input/port/target flags are not tuning |
+| 20 origin + branch verification, ff-only, commit recording | Adopted | A repointed origin would silently replace the tool |
+| 20 signature verification | Not adopted - nothing to verify | No signed commits/tags are published; inventing a scheme would be theatre. Documented honestly instead |
+| 17 authorization expiry gate / mandatory paperwork (`--program`/`--issued`/`--scope-text`) | **Rejected by operator decision** | He explicitly removed those flags and wants simple `-d`/`-s`; scope is operator-confirmed at run start (one safety line). Only informational noting of a stale saved expiry was kept |
+
+Existing tests updated where behaviour intentionally changed:
+expired-authorization refusal -> informational/proceeds
+(test_failure_paths), config-init template key set gains `nmap`
+(test_cli). Version bumped 1.9.1 -> 1.10.0.
+
+Tests: `tests/test_phase4_audit.py` (58) covers each profile
+changing args, extra args applied, 32 dangerous-arg rejections,
+config aliases/load rejection/template round-trip, resolver
+precedence, stage argv + notes + manifest command, default command
+exact, expiry proceeds + noted in manifest/report/export, origin
+URL forms, correct/wrong/ssh/https origins, wrong branch and
+divergence refusal with preservation. Full suite: **908 passed**
+(baseline 850; +58 new), 0 failed.
+
+## Deterministic security-checks phase — v1.11.0
+
+Implemented the check *types* of a manual JS-bundle audit as
+deterministic, read-only rules (`zer0x/checks.py`) inside the existing
+crawl/JS/API stages — no new mandatory stage, checkpoint `y/s/n` and
+offline (`--no-ai`) behaviour unchanged. Generic patterns/fixtures
+only; no client hostnames, endpoints, findings or text were copied
+into code, fixtures, README or QA. Honesty contract per check:
+`confirmed` (evidence observed), `verify` (surface/signal needing
+authorised server-side confirmation, never a claimed vulnerability),
+`positive_control` (protection actually observed), `not_checked`
+(stated, never implied clean). No credential guessing, no account
+probing with real usernames, no POST auth attempts, no OTP requests,
+no rate-limit burst.
+
+Checks implemented:
+
+1. Admin panel surface: seeded admin/login pages classified
+   (status/title/login form vs redirect-to-login vs 401/403);
+   admin dictionary/feature disclosure in RSC/JS payloads (feature
+   labels, non-auth admin routes, permission/feature names, cluster
+   threshold — auth routes alone never count). Public login page
+   alone = info/positive-control context; dictionary = low/medium
+   confirmed with evidence.
+2. Username-enumeration surface: auth endpoints inventoried and
+   highlighted; availability endpoints and distinct user-exists vs
+   wrong-password strings in bundles/spec = VERIFY only. Generic
+   invalid-credentials messages = positive control.
+3. OTP policy signals: OTP endpoints plus length (including a
+   below-6 fallback signal), resend/cooldown, attempt-limit, expiry
+   and fallback indicators from JS/spec; absence = unknown/VERIFY.
+4. Rate-limit signals from API probe responses already collected
+   (within the existing probe budget): 429/Retry-After/X-RateLimit =
+   positive control; absence = "no rate-limit signal observed"
+   VERIFY, never "no rate limiting" as fact.
+5. CSP/security headers extended: CSP present/absent, unsafe-inline/
+   unsafe-eval/wildcard directives parsed with evidence, HSTS
+   max-age, X-Content-Type-Options, frame protection via
+   X-Frame-Options or CSP frame-ancestors, Referrer-Policy,
+   Permissions-Policy, cookie flags (values never stored). Present
+   strong headers = positive controls; weak = `weak_security_header`
+   finding.
+6. Source maps: `sourceMappingURL` (including inline data: maps)
+   plus conventional `.map` read-only GET on discovered bundles
+   only, without config credentials; exposed = confirmed with
+   sources count/sample (sourcesContent never stored), 404/403 =
+   positive control, 200 fallback = VERIFY.
+7. Exposed files: fixed list (`/.env`, `/.env.local`,
+   `/.git/config`, `/backup.zip`, `/backup.sql`, `/package.json`,
+   `/composer.json`, `/web.config`), read-only GET without config
+   credentials on proven-alive in-scope hosts in the crawl stage
+   (checkpoint skip of crawl skips them; scope gate + rate limiter
+   apply). 200 with content signature = confirmed (signature/status/
+   size only, body never stored); 403/404/redirect = positive
+   control; 200 without signature = VERIFY.
+8. Public-by-design keys: shown in the secrets evidence table
+   classified public, excluded from secret counts and findings,
+   listed as a positive control.
+9. Positive-controls section in the report (headers present, source
+   maps/exposed files 404, rate-limit headers, auth required on
+   admin/API, public keys only) with evidence, only when actually
+   checked; unchecked families listed as not checked.
+10. Report (English): findings grouped confirmed vs VERIFY, each
+    with severity/evidence/impact/recommendation (deterministic per
+    category), deterministic-checks table, auth/admin/OTP endpoints
+    highlighted in the inventory (report + `zer0x inventory`),
+    completeness/manifest honesty preserved, secret values visible
+    by default. Checks persist in `run.db` (`security_checks` table)
+    and appear in report JSON + export.
+
+E2E fixture extended generically: admin login page with dictionary
+payload, CSP with unsafe-inline, exposed source map for one bundle
+(others 404), `.env` and the rest of the exposed list 404, OTP
+endpoint with 4-digit fallback/resend/attempt signals,
+check-username endpoint with distinct error strings, rate-limit
+headers on a public API endpoint, public site key. Self-test asserts
+the classification (confirmed dictionary/weak-CSP/source-map;
+VERIFY enumeration/OTP; positive controls for the clean parts; no
+invented exposed-file finding).
+
+Tests: `tests/test_checks_phase.py` (24) covers header/CSP parsing,
+dictionary threshold, admin page classification, enumeration/OTP/
+rate-limit VERIFY-vs-positive wording, source-map and exposed-file
+signatures (including body non-storage), public-key reporting,
+confirmed/VERIFY grouping + not-checked honesty, store persistence,
+and stage integration (crawl checks, checkpoint skip = zero probes,
+JS source-map/signals). `tests/test_selftest.py` gains the E2E
+classification test. Full suite: **933 passed** (baseline 908; +24 checks-phase, +1 self-test E2E), 0 failed.

@@ -29,7 +29,7 @@ from pathlib import Path
 
 #: The answer schema version. Bump it when an answer's shape changes, so
 #: answers cached under the old shape are never reused as if they were new.
-SCHEMA_VERSION = "v1"
+SCHEMA_VERSION = "v2"  # v2: answers echo item_id/index/evidence_ids (point 12)
 
 
 def cache_key(kind: str, item: str, packet: dict, *, model: str = "", schema: str = SCHEMA_VERSION) -> str:
@@ -92,6 +92,10 @@ class AiCache:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=1), encoding="utf-8")
+            from .perms import secure_file
+
+            secure_file(tmp)
             tmp.replace(self.path)
+            secure_file(self.path)
         except Exception:
             pass

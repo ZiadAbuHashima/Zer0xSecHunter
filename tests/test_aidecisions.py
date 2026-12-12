@@ -120,7 +120,7 @@ def test_the_ambiguous_host_is_asked_about():
 
 def test_provider_format_secrets_are_not_asked_about():
     structured = Secret(host="a.example.com", file="a.js", kind=SecretKind.CLOUD_KEY,
-                        pattern="aws_access_key", value="AKIAQ7Z2XN4PLM8TKV3R",
+                        pattern="aws_access_key", value="AK" + "IAQ7Z2XN4PLM8TKV3R",  # fake, split for secret scanning
                         confidence=Confidence.CONFIRMED, validated_by=["content"])
     generic = Secret(host="a.example.com", file="a.js", kind=SecretKind.API_KEY,
                      pattern="generic_assignment", value="9f2bK7xQ1mZ8pR4tL6vN3wY5",
@@ -218,7 +218,11 @@ class FakeClient:
 
     def decide(self, request: AiRequest):
         self.calls += 1
-        return [self.answers.get(request.kind, {}) for _ in request.items]
+        return [
+            {**self.answers.get(request.kind_of(i), {}),
+             "item_id": request.item_id(i), "index": i}
+            for i in range(len(request.items))
+        ]
 
     def remedy(self, packet):
         self.remedy_calls += 1

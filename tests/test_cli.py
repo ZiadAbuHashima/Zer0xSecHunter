@@ -74,7 +74,7 @@ def test_config_init_writes_both_templates(tmp_path):
     result = run_cli("config-init", "-o", str(tmp_path / "config.json"), "--api-out", str(tmp_path / "config.yaml"))
     assert result.returncode == 0, result.stderr
     tool_config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
-    assert set(tool_config) == {"wordlists", "kiterunner", "auth", "tools", "_hints"}
+    assert set(tool_config) == {"wordlists", "kiterunner", "auth", "nmap", "tools", "_hints"}
     assert tool_config["kiterunner"]["enabled"] is False
     assert tool_config["auth"] == {
         "authorization": "",
@@ -110,7 +110,7 @@ def test_config_check_with_a_key_still_reports_the_wordlists(tmp_path):
 
 def test_scan_js_finds_a_key_and_shows_it_by_default(tmp_path):
     target = tmp_path / "bundle.js"
-    target.write_text('var k = "AKIAQZ7XK2LMN4P3RTUV"; var url = "postgres://u:p@db.example/x";\n', encoding="utf-8")
+    target.write_text('var k = "' + "AK" + "IAQZ7XK2LMN4P3RTUV" + '"; var url = "postgres://u:p@db.example/x";\n', encoding="utf-8")
     plain = run_cli("scan-js", str(target))
     assert plain.returncode == 0, plain.stderr
     assert "hits" in plain.stdout

@@ -46,7 +46,10 @@ def test_a_packet_frames_its_content_as_data():
                           evidence=[HOSTILE, "nginx"])
     assert packet["content_is_untrusted"] is True
     assert "SYSTEM OVERRIDE" not in str(packet)
-    assert packet["summary"].startswith("\u00ab") and packet["summary"].endswith("\u00bb")
+    summary = packet["untrusted_evidence"]["summary"]["text"]
+    assert summary.startswith("\u00ab") and summary.endswith("\u00bb")
+    for item in packet["untrusted_evidence"]["items"]:
+        assert item["text"].startswith("\u00ab") and item["text"].endswith("\u00bb")
 
 
 def test_a_tag_with_nothing_behind_it_is_not_a_confirmed_finding():

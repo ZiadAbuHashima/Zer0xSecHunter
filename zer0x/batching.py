@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 
 from .actions import DecisionKind
-from .ai import AiRequest
+from .ai import AiRequest, packet_for_prompt
 from . import tokens as tokencount
 
 #: A merged prompt bigger than this is split. 30,000 characters is roughly
@@ -53,21 +53,22 @@ _PROMPT_HEADER_CHARS = 2_000
 _PROMPT_HEADER_TOKENS = 500
 
 
-def _flat_items(requests: list[AiRequest]) -> list[tuple[DecisionKind, str, dict]]:
-    """Every planned item, in plan order, with its kind and packet."""
-    flat: list[tuple[DecisionKind, str, dict]] = []
+def _flat_items(requests: list[AiRequest]) -> list[tuple[DecisionKind, str, dict, str]]:
+    """Every planned item, in plan order, with its kind, packet and stage."""
+    flat: list[tuple[DecisionKind, str, dict, str]] = []
     for request in requests:
         for index, (item, packet) in enumerate(zip(request.items, request.packets)):
-            flat.append((request.kind_of(index), item, packet))
+            flat.append((request.kind_of(index), item, packet, request.stage))
     return flat
 
 
-def _prompt_size(items: list[tuple[DecisionKind, str, dict]]) -> tuple[int, int]:
+def _prompt_size(items: list[tuple[DecisionKind, str, dict, str]]) -> tuple[int, int]:
     """(characters, tokens) of the merged prompt these items would make."""
     blob = json.dumps(
         [
-            {"index": i, "kind": kind.value, "packet": packet}
-            for i, (kind, _item, packet) in enumerate(items)
+            {"item_id": f"{kind.value}:{item}", "index": i, "kind": kind.value,
+             **packet_for_prompt(packet)}
+            for i, (kind, item, packet, *_stage) in enumerate(items)
         ],
         ensure_ascii=False,
     )
@@ -76,7 +77,7 @@ def _prompt_size(items: list[tuple[DecisionKind, str, dict]]) -> tuple[int, int]
     return chars, tokens
 
 
-def _fits(items: list[tuple[DecisionKind, str, dict]]) -> bool:
+def _fits(items: list[tuple[DecisionKind, str, dict, str]]) -> bool:
     """Would these items fit in one honest call?"""
     if len(items) > MAX_ITEMS_PER_CALL:
         return False
@@ -86,10 +87,10 @@ def _fits(items: list[tuple[DecisionKind, str, dict]]) -> bool:
     return chars <= MAX_PROMPT_CHARS and tokens <= MAX_PROMPT_TOKENS
 
 
-def _chunk_flat(flat: list[tuple[DecisionKind, str, dict]]) -> list[AiRequest]:
+def _chunk_flat(flat: list[tuple[DecisionKind, str, dict, str]]) -> list[AiRequest]:
     """Pack one flat item list into the fewest chunks that fit."""
     chunks: list[list[tuple[DecisionKind, str, dict]]] = []
-    current: list[tuple[DecisionKind, str, dict]] = []
+    current: list[tuple[DecisionKind, str, dict, str]] = []
     for entry in flat:
         if current and not _fits([*current, entry]):
             chunks.append(current)
@@ -103,9 +104,10 @@ def _chunk_flat(flat: list[tuple[DecisionKind, str, dict]]) -> list[AiRequest]:
         out.append(
             AiRequest(
                 kind=chunk[0][0],
-                items=[item for _kind, item, _packet in chunk],
-                packets=[packet for _kind, _item, packet in chunk],
-                item_kinds=[kind for kind, _item, _packet in chunk],
+                items=[item for _kind, item, _packet, _stage in chunk],
+                packets=[packet for _kind, _item, packet, _stage in chunk],
+                item_kinds=[kind for kind, _item, _packet, _stage in chunk],
+                stage=chunk[0][3] if chunk else "",
             )
         )
     return out
@@ -147,11 +149,13 @@ def split_request(request: AiRequest) -> tuple[AiRequest, AiRequest]:
         request.items[:half],
         request.packets[:half],
         item_kinds=request.item_kinds[:half] if request.item_kinds else None,
+        stage=request.stage,
     )
     second = AiRequest(
         request.kind,
         request.items[half:],
         request.packets[half:],
         item_kinds=request.item_kinds[half:] if request.item_kinds else None,
+        stage=request.stage,
     )
     return first, second

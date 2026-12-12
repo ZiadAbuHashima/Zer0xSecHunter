@@ -141,5 +141,5 @@ def test_js_duplicate_bundle_analysed_once_distinct_kept(tmp_path):
     assert "https://www.example.com/static/only-www.js" in ctx.fetcher.fetched
     assert any("duplicate filter" in n for n in artifact.notes)
     # Endpoint and secret counted once despite two hosts/bundles.
-    assert list(ctx.state.endpoints) == ["GET /api/wallet/balance"]
+    assert list(ctx.state.endpoints) == ["GET https://example.com:443/api/wallet/balance"]
     assert len(ctx.state.secrets) == 1
