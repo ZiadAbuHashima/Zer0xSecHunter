@@ -1061,6 +1061,28 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         add("")
     if rows:
         lines.extend(_table(["Host", "State", "Kind", "Fingerprint", "Risk", "Ports", "Versions", "CVE?"], rows))
+    # WAF blocks named plainly: a challenged host is up and refusing
+    # the tool, not dead and not a plain http_error.
+    from .challenge import blocked_label
+
+    for host in payload["hosts"]:
+        challenge = host.get("challenge") or {}
+        if challenge.get("classification") in ("confirmed", "probable"):
+            http = host.get("http") or {}
+            add("")
+            add(f"- `{host['host']}`: **{blocked_label(challenge.get('provider'))}** "
+                f"(challenged, {challenge['classification']}, "
+                f"HTTP {http.get('status_code') or '?'}, "
+                f"marker `{challenge.get('marker') or '-'}`) - host is up, "
+                "the WAF is refusing the tool; not counted alive and the "
+                "crawl gate is unchanged. Evidence: "
+                + "; ".join(challenge.get("evidence") or []) + ".")
+        elif challenge.get("classification") == "possible" and \
+                challenge.get("provider") not in (None, "other"):
+            add("")
+            add(f"- `{host['host']}`: possible "
+                f"{blocked_label(challenge.get('provider'))} "
+                "(possible only - status still decides the state).")
 
     # 4. findings
     add("## 4. Findings")

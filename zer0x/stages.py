@@ -394,6 +394,7 @@ class CrawlStage:
         # bundles - where auth/wallet/admin API endpoints live - are
         # harvested even when katana dies on the homepage crawl.
         self._seed_known_pages(ctx, [h for h in order if h in set(crawlable) and h not in duplicate_of], notes)
+        headless_retries_used = 0
         for index, plan in enumerate(plans, 1):
             if plan.skip:
                 notes.append(f"{plan.host}: not crawled ({plan.reason})")
@@ -418,12 +419,22 @@ class CrawlStage:
             if console is not None:
                 console.progress("crawl", index, len(plans), f"hosts crawled ({plan.host})")
             if plan.mode == "headless":
+                from .challenge import blocked_label
+
+                _host = state.hosts.get(plan.host)
+                _provider = (_host.challenge.provider
+                             if _host is not None and _host.challenge
+                             else "other")
                 console = getattr(ctx, "console", None)
                 if console is not None:
-                    console.warn(f"[crawl] {plan.host}: one headless browser "
-                                 "attempt (challenged host, run-wide cap applies)")
-                notes.append(f"{plan.host}: headless browser attempt "
-                             "(1 per host, run-wide cap)")
+                    console.warn(
+                        f"[crawl] {plan.host}: {blocked_label(_provider)} - "
+                        "one headless katana attempt (-hl -no-sandbox, "
+                        "run-wide cap applies)")
+                notes.append(
+                    f"{plan.host}: {blocked_label(_provider)} - headless "
+                    "katana attempt (-hl -no-sandbox -jc, 1 per host, "
+                    "run-wide cap)")
             # ONE katana invocation per unique host. A host that
             # already produced rows is never re-crawled: the old
             # lighter-retry + builtin-augment on truncation crawled
@@ -432,6 +443,125 @@ class CrawlStage:
             # only a host with almost nothing (<10 rows) gets the
             # bounded builtin augment to fill gaps.
             rows = self._rows_from_tool(ctx, plan, notes)
+            # Headless ONLY when there is a block and normal katana
+            # cannot crawl (operator condition - never default, never
+            # preventive): every normal row is a block status, or a
+            # WAF-record host produced zero rows. A normal crawl that
+            # returns usable rows never invokes headless.
+            _host_rec = state.hosts.get(plan.host)
+            _blocked_rows = bool(rows) and all(
+                int(r.get("status") or 0) in (403, 429, 503) for r in rows)
+            _zero_on_waf = (rows == [] and _host_rec is not None
+                            and _host_rec.challenge is not None)
+            if plan.mode != "headless" and plan.headless_fallback and \
+                    (_blocked_rows or _zero_on_waf):
+                from .challenge import blocked_label
+
+                _provider = (_host_rec.challenge.provider
+                             if _host_rec is not None
+                             and _host_rec.challenge else "other")
+                if headless_retries_used < \
+                        state.profile.max_headless_attempts:
+                    headless_retries_used += 1
+                    from .crawl import CrawlPlan
+                    from .toolargs import katana_headless_args
+
+                    retry_plan = CrawlPlan(
+                        plan.host, "headless", plan.phase,
+                        state.profile.headless_page_cap,
+                        tuple(katana_headless_args(
+                            page_cap=state.profile.headless_page_cap,
+                            rate=1, extra_headers=auth_headers or None)),
+                        "normal katana blocked; headless retry")
+                    notes.append(
+                        f"{plan.host}: normal katana cannot crawl "
+                        f"({blocked_label(_provider)}; "
+                        + (f"only block statuses "
+                           f"{sorted({int(r.get('status') or 0) for r in rows})}"
+                           if _blocked_rows else "zero rows")
+                        + ") - retrying once with headless katana "
+                        "(-hl -no-sandbox -jc)")
+                    console = getattr(ctx, "console", None)
+                    if console is not None:
+                        console.warn(
+                            f"[crawl] {plan.host}: "
+                            f"{blocked_label(_provider)} - normal katana "
+                            "cannot crawl, headless retry "
+                            "(-hl -no-sandbox)")
+                    retry_rows = self._rows_from_tool(ctx, retry_plan, notes)
+                    if _host_rec is not None and _host_rec.challenge is not None:
+                        _host_rec.challenge.attempts += 1
+                        if retry_rows:
+                            from .state import ChallengeResolution
+
+                            _host_rec.challenge.resolution = \
+                                ChallengeResolution.HEADLESS
+                        ctx.store.upsert_host(_host_rec)
+                    if retry_rows:
+                        external = True
+                        notes.append(
+                            f"{plan.host}: headless katana produced "
+                            f"{len(retry_rows)} row(s) - WAF block "
+                            "cleared for crawl")
+                        rows = list(rows or []) + list(retry_rows)
+                    else:
+                        notes.append(
+                            f"{plan.host}: headless katana produced no "
+                            f"usable rows - host remains "
+                            f"{blocked_label(_provider)}, reported "
+                            "honestly, not crawled further")
+                        if _host_rec is not None and \
+                                _host_rec.challenge is not None:
+                            # Blocked host: no builtin crawl into WAF.
+                            continue
+                else:
+                    notes.append(
+                        f"{plan.host}: normal katana blocked "
+                        f"({blocked_label(_provider)}) but the run-wide "
+                        "headless cap is spent - host remains blocked")
+                    if _host_rec is not None and \
+                            _host_rec.challenge is not None:
+                        continue
+            elif plan.mode != "headless" and rows and \
+                    _host_rec is not None and _host_rec.challenge is not None:
+                notes.append(
+                    f"{plan.host}: normal katana crawled despite the WAF "
+                    "signal - headless not needed, not invoked")
+            if plan.mode == "headless":
+                # Record the attempt on the challenge record; failure
+                # is honest blocked, never a builtin crawl into the WAF.
+                _host = state.hosts.get(plan.host)
+                if _host is not None and _host.challenge is not None:
+                    _host.challenge.attempts += 1
+                    if rows:
+                        from .state import ChallengeResolution
+
+                        _host.challenge.resolution = \
+                            ChallengeResolution.HEADLESS
+                    ctx.store.upsert_host(_host)
+                if rows:
+                    external = True
+                    notes.append(
+                        f"{plan.host}: headless katana produced "
+                        f"{len(rows)} row(s) - WAF block cleared for crawl")
+                else:
+                    from .challenge import blocked_label
+
+                    _provider = (_host.challenge.provider
+                                 if _host is not None and _host.challenge
+                                 else "other")
+                    notes.append(
+                        f"{plan.host}: headless katana (-hl -no-sandbox) "
+                        f"produced no usable rows - host remains "
+                        f"{blocked_label(_provider)}; no builtin fallback "
+                        "into the WAF, coverage incomplete for this host")
+                    console = getattr(ctx, "console", None)
+                    if console is not None:
+                        console.warn(
+                            f"[crawl] {plan.host}: still "
+                            f"{blocked_label(_provider)} after headless "
+                            "attempt - recorded, moving on")
+                    continue
             if plan.mode != "headless" and rows is not None and len(rows) < 10:
                 extra = self._rows_builtin(ctx, plan, notes)
                 if extra:
@@ -927,11 +1057,14 @@ class CrawlStage:
             args = list(plan.args)
             seeds = [seed]
             if light:
-                # -d 2, drop JS parsing/xhr (memory), chunked seeds:
+                # -d 2, drop xhr extraction (memory), chunked seeds:
                 # homepage + seeded pages + sitemap URLs, max 50.
+                # -jc stays: JS crawling is always on (operator rule).
                 if "-d" in args:
                     args[args.index("-d") + 1] = "2"
-                args = [a for a in args if a not in {"-jc", "-xhr-extraction"}]
+                args = [a for a in args if a != "-xhr-extraction"]
+                if "-jc" not in args:
+                    args.append("-jc")
                 chunk = [p.url for p in ctx.state.pages.values()
                          if p.host == plan.host
                          and p.source in {"seeded", "sitemap", "robots"}]
@@ -939,9 +1072,78 @@ class CrawlStage:
             argv = [binary, *args]
             for one_seed in seeds:
                 argv += ["-u", one_seed]
-            if console is not None:
-                _rl = args[args.index("-rl") + 1] if "-rl" in args else "?"
-                _c = args[args.index("-c") + 1] if "-c" in args else "?"
+            _rl = args[args.index("-rl") + 1] if "-rl" in args else "?"
+            _c = args[args.index("-c") + 1] if "-c" in args else "?"
+            if plan.mode == "headless":
+                # Headless collects links slower (real browser, c1):
+                # say so live, impose NO time limit, and preserve
+                # links incrementally as katana emits them so a slow
+                # or interrupted crawl never loses what it found.
+                notes.append(
+                    f"{plan.host}: headless katana is slower at "
+                    "collecting links (browser, concurrency 1) - no "
+                    "time limit; links preserved incrementally to "
+                    f"crawl-urls-{plan.host}.txt as they arrive")
+                if console is not None:
+                    console.set_heartbeat_detail(
+                        f"headless katana {plan.host} (slower, browser) "
+                        "- 0 links preserved so far, no time limit")
+                    console.progress(
+                        "crawl", 0, 1,
+                        f"headless katana crawling {plan.host} "
+                        "(slower, browser, concurrency 1, no time limit)")
+                _preserve = {"offset": 0, "seen": set(), "tail": ""}
+
+                def _progress(out_path, _bytes, elapsed_s):
+                    try:
+                        with open(out_path, "rb") as handle:
+                            handle.seek(_preserve["offset"])
+                            chunk = handle.read()
+                            _preserve["offset"] = handle.tell()
+                    except OSError:
+                        return
+                    text = _preserve["tail"] + chunk.decode(
+                        "utf-8", "replace")
+                    lines = text.split("\n")
+                    _preserve["tail"] = lines.pop()
+                    new_urls = []
+                    for line in lines:
+                        line = line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            url = katana_row(json.loads(line))["url"]
+                        except Exception:
+                            continue
+                        if url and url not in _preserve["seen"]:
+                            _preserve["seen"].add(url)
+                            new_urls.append(url)
+                    if new_urls:
+                        try:
+                            list_path = (Path(ctx.workdir)
+                                         / f"crawl-urls-{plan.host}.txt")
+                            list_path.parent.mkdir(parents=True,
+                                                   exist_ok=True)
+                            with list_path.open("a", encoding="utf-8") as fh:
+                                fh.write("\n".join(new_urls) + "\n")
+                        except OSError:
+                            pass
+                    if console is not None:
+                        console.set_heartbeat_detail(
+                            f"headless katana {plan.host} (slower, "
+                            f"browser) - {len(_preserve['seen'])} links "
+                            f"preserved so far, {elapsed_s:.0f}s elapsed, "
+                            "no time limit")
+
+                try:
+                    import inspect
+
+                    if "progress_callback" in inspect.signature(
+                            ctx.tools.run).parameters:
+                        run_kwargs["progress_callback"] = _progress
+                except (TypeError, ValueError):
+                    pass
+            elif console is not None:
                 console.set_heartbeat_detail(
                     f"katana {plan.host} at {_rl} rps, concurrency {_c}")
                 console.progress("crawl", 0, 1,

@@ -37,7 +37,7 @@ from zer0x.toolargs import (
     nmap_service_args, resolve_nmap_args, validate_nmap_extra_args,
 )
 
-DEFAULT_ARGS = ["-Pn", "--open", "-sV", "--version-light", "-T3",
+DEFAULT_ARGS = ["--open", "-sV", "--version-light", "-T3",
                 "--max-retries", "2", "--host-timeout", "60s",
                 "--max-parallelism", "10", "-p", "80,443"]
 
@@ -62,7 +62,7 @@ def test_each_nmap_profile_changes_the_command():
     assert "--script" not in service
     assert vuln[vuln.index("--script") + 1] == "vuln"
     for args in (safe, service, vuln):  # invariants never widen
-        assert "-Pn" in args and "--open" in args
+        assert "-Pn" not in args and "--open" in args
         assert args[args.index("-p") + 1] == "80"
         assert args[args.index("--host-timeout") + 1] == "60s"
     # OS detection only where raw sockets actually work, never safe.
@@ -201,16 +201,17 @@ def test_portscan_stage_uses_config_and_records_settings(tmp_path, monkeypatch):
     artifact = PortScanStage().run(ctx)
     assert len(fake.calls) == 1
     argv = fake.calls[0]
-    # nmap primary discovery: same profile/extra args, --top-ports 100
-    # instead of a preset -p list.
-    assert argv[1:-3] == nmap_service_args([80, 443], profile="service",
-                                           extra_args=["-T4"])[:-2] + \
-        ["--top-ports", "100"]
+    # nmap primary discovery: same profile/extra args, --top-ports 1000
+    # instead of a preset -p list, discovery host-timeout 300s.
+    expected = nmap_service_args([80, 443], profile="service",
+                                 extra_args=["-T4"])[:-2]
+    expected[expected.index("--host-timeout") + 1] = "300s"
+    assert argv[1:-3] == expected + ["--top-ports", "1000"]
     notes = "\n".join(artifact.notes)
     assert "nmap settings: profile=service extra_args=-T4 " \
            "source=config.json nmap" in notes
     assert "nmap command for example.com: nmap " in notes
-    assert "--version-intensity 7" in notes and "--top-ports 100" in notes
+    assert "--version-intensity 7" in notes and "--top-ports 1000" in notes
     # Manifest invocation record carries the actual command too.
     assert invocations and invocations[0]["tool"] == "nmap"
     assert "--version-intensity 7" in invocations[0]["command"]
@@ -220,9 +221,12 @@ def test_portscan_stage_uses_config_and_records_settings(tmp_path, monkeypatch):
 def test_portscan_stage_default_command_unchanged(tmp_path, monkeypatch):
     ctx, fake, _inv = _portscan_ctx(tmp_path, monkeypatch)
     artifact = PortScanStage().run(ctx)
-    # Default = nmap primary discovery: historical bounded flags with
-    # --top-ports 100 in place of the old preset -p list.
-    assert fake.calls[0][1:-3] == DEFAULT_ARGS[:-2] + ["--top-ports", "100"]
+    # Default = nmap primary discovery: plain-nmap top-1000 set, no
+    # -Pn, discovery host-timeout 300s (fingerprint default is 60s).
+    expected = DEFAULT_ARGS[:-2]
+    expected[expected.index("--host-timeout") + 1] = "300s"
+    assert fake.calls[0][1:-3] == expected + ["--top-ports", "1000"]
+    assert "-Pn" not in fake.calls[0]
     assert any("profile=safe" in note and "source=default" in note
                for note in artifact.notes)
 
@@ -424,3 +428,14 @@ def test_diverged_history_refused_before_recording(tmp_path, bare_remote):
         updater.update(root, remote=str(bare_remote), out=lambda *_: None)
     assert _git(root, "rev-parse", "HEAD") == before
     assert not (root / ".zer0x" / "last-update.json").exists()
+
+
+def test_nmap_top_ports_config_overrides_default_1000(tmp_path, monkeypatch):
+    cfg = ToolConfig.model_validate({"nmap": {"top_ports": 100}})
+    ctx, fake, _inv = _portscan_ctx(tmp_path, monkeypatch, tool_config=cfg)
+    artifact = PortScanStage().run(ctx)
+    argv = fake.calls[0]
+    assert argv[argv.index("--top-ports") + 1] == "100"
+    # Coverage notes report the configured set, not the default.
+    assert any("--top-ports 100" in note for note in artifact.notes)
+    assert not any("--top-ports 1000" in note for note in artifact.notes)

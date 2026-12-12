@@ -111,6 +111,7 @@ class SubprocessToolRunner:
         timeout_s: float | None = 0.0,
         group: str | None = None,
         max_output_bytes: int | None = None,
+        progress_callback=None,
     ) -> ToolResult:
         argv = [str(a) for a in argv]
         self.calls.append(argv)
@@ -130,10 +131,13 @@ class SubprocessToolRunner:
         deadline = None if timeout_s is None else started + (timeout_s or self.default_timeout_s)
         if self.concurrency is not None:
             with self.concurrency.slot():
-                return self._run_capped(argv, out_path, err_path, cap, deadline, started)
-        return self._run_capped(argv, out_path, err_path, cap, deadline, started)
+                return self._run_capped(argv, out_path, err_path, cap, deadline,
+                                        started, progress_callback)
+        return self._run_capped(argv, out_path, err_path, cap, deadline,
+                                started, progress_callback)
 
-    def _run_capped(self, argv, out_path, err_path, cap, deadline, started):
+    def _run_capped(self, argv, out_path, err_path, cap, deadline, started,
+                    progress_callback=None):
         try:
             with open(out_path, "wb") as out_file, open(err_path, "wb") as err_file:
                 proc = subprocess.Popen(
@@ -141,12 +145,29 @@ class SubprocessToolRunner:
                     stdin=subprocess.DEVNULL, start_new_session=True,
                 )
                 outcome = ""
+                last_progress = 0.0
                 while True:
                     try:
                         proc.wait(timeout=0.05)
                         break
                     except subprocess.TimeoutExpired:
                         pass
+                    # Live progress for slow tools (headless katana):
+                    # report output growth ~every 2s so the stage can
+                    # preserve links incrementally and show progress.
+                    # No deadline is imposed here when timeout is None.
+                    now = time.monotonic()
+                    if progress_callback is not None and \
+                            now - last_progress >= 2.0:
+                        last_progress = now
+                        try:
+                            progress_callback(
+                                str(out_path),
+                                out_path.stat().st_size
+                                if out_path.exists() else 0,
+                                now - started)
+                        except Exception:
+                            pass  # progress never kills the tool
                     if out_path.stat().st_size > cap or err_path.stat().st_size > MAX_STDERR_BYTES:
                         outcome = "output_cap"
                         self._kill_group(proc)

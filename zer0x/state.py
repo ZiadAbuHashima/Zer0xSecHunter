@@ -1055,7 +1055,7 @@ class ScanProfile(_Model):
     #: naabu is opt-in only (config portscan.scanner="naabu"); the
     #: builtin connect scan runs only when nmap is missing.
     port_scanner: str = "nmap"       # nmap | naabu
-    nmap_top_ports: int = 100        # nmap --top-ports for discovery
+    nmap_top_ports: int = 1000       # nmap --top-ports for discovery (plain `nmap <ip>` set)
     headless_attempts_per_host: int = 1   # one browser try per challenged host
     max_headless_attempts: int = 5        # and never more than this in a whole run
     headless_timeout_s: int = 60

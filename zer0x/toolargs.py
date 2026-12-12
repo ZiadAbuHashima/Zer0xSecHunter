@@ -125,7 +125,10 @@ def katana_args(
     Known-files (`-kf`) is off in the pipeline plan: pre-crawl already
     ingests robots/sitemap, and katana re-crawling a 232-URL sitemap at
     depth 3 was part of the memory blow-up.
-    `extra_headers` adds one `-H "Name: value"` per header (authenticated
+    `-jc` (JavaScript crawling: links/endpoints inside JS) is ALWAYS
+    on in every katana mode (operator rule); `js_crawl` is accepted
+    for call-site compatibility and cannot turn it off. `-jsl` stays
+    removed (OOM). `extra_headers` adds one `-H "Name: value"` per header (authenticated
     crawling, from config only — the values are passed to katana as
     arguments, so they are visible in the local process list while it runs).
     """
@@ -160,32 +163,41 @@ def katana_args(
 
 def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
                          extra_headers: dict[str, str] | None = None) -> list[str]:
-    """One browser pass over a challenged host.
+    """One browser pass over a WAF/bot-blocked host.
 
-    `-headless` is katana's own hybrid mode (documented as experimental): it runs
-    a real browser so the TLS and user-agent fingerprint look like a browser.
-    `-filter-page-type captcha,error` makes a failed attempt visible instead of
-    returning the challenge page as if it were content. No captcha solver is
-    wired in: that flag exists in katana, and it hands the captcha to a paid
-    third party, which is out of scope here.
+    Flags verified against katana's documented HEADLESS set:
+    `-hl`/`-headless` enables headless hybrid crawling and
+    `-nos`/`-no-sandbox` starts Chrome with --no-sandbox (needed
+    running as root, the operator's Kali setup). The operator's
+    exact spelling `-hl -no-sandbox` is used. A real browser makes
+    the TLS/user-agent fingerprint look like a browser, which is
+    what gets past Akamai/Cloudflare bot protection that blocks the
+    plain HTTP crawler. `-filter-page-type captcha,error` makes a
+    failed attempt visible instead of returning the block page as
+    content. No captcha solver is wired in (paid third party, out
+    of scope).
 
-    Budget, fixed: at most ONE headless attempt per host
-    (`ScanProfile.headless_attempts_per_host = 1`) and at most
-    `ScanProfile.max_headless_attempts = 5` in a whole run. A challenged
-    host that the browser pass does not clear is classified and recorded
-    (state CHALLENGED, challenge record kept) — never silently retried.
-    The headless pass is JS-aware too (`-jsl -jc`), like every katana run.
+    Bounds: concurrency 1, rate 1, depth 3 like the normal crawl,
+    `-fs fqdn` exact-host scope, page-cap ingest, row/output caps,
+    no crawl time limit. Budget: at most ONE headless attempt per
+    host and `ScanProfile.max_headless_attempts` (5) per run. A host
+    the browser pass does not clear stays recorded as blocked -
+    never silently retried, never builtin-crawled into the WAF.
+    `-jc` (JS crawling) is always on, like every katana mode here;
+    `-jsl` stays off (OOM).
     """
     if page_cap < 1:
         raise ValueError("page_cap must be at least 1")
     args = [
         "-silent", "-jsonl",
-        "-headless", "-d", "2",
+        "-hl", "-no-sandbox",
+        "-d", "3", "-fs", "fqdn",
         "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
         "-ob", "-or",
         "-mrs", "4194304",
         "-retry", "0",
+        "-xhr-extraction",
         "-jc",
     ]
     for name, value in (extra_headers or {}).items():
@@ -334,20 +346,66 @@ def validate_nmap_extra_args(extra_args) -> list[str]:
     return out
 
 
-def _nmap_profile_args(profile: str, *, can_use_raw_sockets: bool = False) -> list[str]:
-    """Profile flags, without the port list. ``safe`` == historical default."""
+#: Default discovery port set: the famous top-1000, exactly what a
+#: plain ``nmap <ip>`` scans. Config ``nmap.top_ports`` overrides it.
+NMAP_DEFAULT_TOP_PORTS = 1000
+#: Host-timeout ceilings. Discovery over 1000 ports at -T3 with
+#: --max-retries 2 and --max-parallelism 10 does not reliably finish
+#: in 60s against a filtered host (retransmissions dominate), and a
+#: host-timeout expiry silently truncates coverage - so discovery
+#: gets 300s. Fingerprinting a handful of known-open ports keeps
+#: 60s. These are ceilings, not targets: nmap exits as soon as the
+#: scan is done, and extra_args can override either value.
+NMAP_DISCOVERY_HOST_TIMEOUT = "300s"
+NMAP_FINGERPRINT_HOST_TIMEOUT = "60s"
+
+
+def _nmap_profile_args(profile: str, *, can_use_raw_sockets: bool = False,
+                       host_timeout: str = NMAP_FINGERPRINT_HOST_TIMEOUT) -> list[str]:
+    """Profile flags, without the port list.
+
+    No ``-Pn``: host discovery runs the way plain ``nmap <ip>`` does
+    (operator's call, v1.13.1). ``-Pn`` stays available as an explicit
+    extra_arg, and the executor's AI remedy can still add it on retry
+    when discovery probes are filtered.
+    """
     common_tail = ["-T3", "--max-retries", "2",
-                   "--host-timeout", "60s", "--max-parallelism", "10"]
+                   "--host-timeout", host_timeout, "--max-parallelism", "10"]
     if profile == "safe":
-        return ["-Pn", "--open", "-sV", "--version-light", *common_tail]
+        return ["--open", "-sV", "--version-light", *common_tail]
     if profile == "service":
-        args = ["-Pn", "--open", "-sV", "--version-intensity", "7", *common_tail]
+        args = ["--open", "-sV", "--version-intensity", "7", *common_tail]
     else:  # vuln_opt_in
-        args = ["-Pn", "--open", "-sV", "--version-light",
+        args = ["--open", "-sV", "--version-light",
                 "--script", "vuln", *common_tail]
     if can_use_raw_sockets:
         args += ["-O", "--osscan-limit"]
     return args
+
+
+def nmap_executor_timeout_s(args: list[str]) -> float:
+    """Executor ceiling for one nmap call: its --host-timeout + 30s.
+
+    The last --host-timeout in the argv wins (extra_args are appended
+    after the profile flags), so a configured longer host-timeout is
+    never cut short by a shorter executor ceiling. Falls back to the
+    discovery ceiling + margin when no parseable value is present.
+    """
+    seconds = None
+    for i, arg in enumerate(args):
+        value = None
+        if arg == "--host-timeout" and i + 1 < len(args):
+            value = str(args[i + 1])
+        elif arg.startswith("--host-timeout="):
+            value = arg.split("=", 1)[1]
+        if value:
+            match = _DURATION_RE.match(value)
+            if match:
+                factor = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+                seconds = float(match.group(1)) * factor[match.group(2) or "s"]
+    if seconds is None:
+        seconds = 300.0
+    return seconds + 30.0
 
 
 @dataclass(frozen=True)
@@ -384,16 +442,21 @@ def resolve_nmap_args(ports=None, *, state_profile=None, config=None,
     args are appended after the profile flags (so a timing extra
     overrides the profile's) and before ``-p`` (which extra args can
     never widen - ``-p`` is not allowlisted). With no config and a
-    default state profile the result is exactly the historical
-    command: open ports only, -Pn, --host-timeout 60s, bounded.
+    default state profile, discovery is the plain-``nmap <ip>`` port
+    set (--top-ports 1000, host discovery on, no -Pn) with -sV
+    service versions; fingerprinting known-open ports keeps the
+    shorter host-timeout.
     """
     clean = sorted({int(port) for port in (ports or [])})
     if clean and any(port < 1 or port > 65535 for port in clean):
         raise ValueError("nmap ports out of range")
     if not clean and top_ports is None:
-        # Discovery mode (nmap primary): top_ports from config/state.
+        # Discovery mode (nmap primary): top_ports from config/state,
+        # defaulting to the plain-nmap top-1000 set.
         cfg_top = _config_value(config, "top_ports")
-        top_ports = int(cfg_top or getattr(state_profile, "nmap_top_ports", 100) or 100)
+        top_ports = int(cfg_top or getattr(
+            state_profile, "nmap_top_ports", NMAP_DEFAULT_TOP_PORTS)
+            or NMAP_DEFAULT_TOP_PORTS)
     if top_ports is not None and not 1 <= int(top_ports) <= 65535:
         raise ValueError("nmap top_ports must be 1-65535")
     profile = getattr(state_profile, "nmap_profile", None) or "safe"
@@ -411,8 +474,13 @@ def resolve_nmap_args(ports=None, *, state_profile=None, config=None,
     extra = validate_nmap_extra_args(extra)
     port_args = (["-p", ",".join(str(port) for port in clean)] if clean
                  else ["--top-ports", str(int(top_ports))])
+    # Known-open ports (incl. the CDN 80,443 set) fingerprint fast;
+    # top-ports discovery needs the longer ceiling (see constants).
+    host_timeout = (NMAP_FINGERPRINT_HOST_TIMEOUT if clean
+                    else NMAP_DISCOVERY_HOST_TIMEOUT)
     args = [*_nmap_profile_args(profile,
-                                can_use_raw_sockets=can_use_raw_sockets),
+                                can_use_raw_sockets=can_use_raw_sockets,
+                                host_timeout=host_timeout),
             *extra, *port_args]
     return NmapResolution(args=args, profile=profile,
                           extra_args=tuple(extra), source=source)
@@ -422,13 +490,13 @@ def nmap_service_args(ports, *, profile: str = "safe", extra_args=None,
                       can_use_raw_sockets: bool = False) -> list[str]:
     """Version detection on ports already known open — and only those.
 
-    The port list is required, not optional: without `-p`, nmap scans its
-    default top-1000 ports with `-sV` service probes, which on a VM or a
-    filtered/CDN host is heavy enough to freeze the operator's Kali — even
-    though naabu/tcp_scan already told us exactly which ports are open.
-    The host is already known alive, so `-Pn` (no host-discovery probes),
-    `--open` (report only open ports), a 60s `--host-timeout` and a
+    The port list is required, not optional: without `-p`, this call
+    would re-run top-ports discovery even though naabu/tcp_scan
+    already told us exactly which ports are open. `--open` (report
+    only open ports), a 60s `--host-timeout` and a
     `--max-parallelism` cap keep one host's fingerprinting bounded.
+    No `-Pn` by default (v1.13.1, operator's call); it remains an
+    explicit extra_arg / executor-remedy option.
     ``profile``/``extra_args`` come from config/state via
     ``resolve_nmap_args`` (point 16); the defaults are unchanged, and
     no profile but the explicitly named ``vuln_opt_in`` runs scripts.

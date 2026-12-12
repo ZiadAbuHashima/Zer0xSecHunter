@@ -240,17 +240,20 @@ def _challenged(host: str) -> Host:
 
 
 def test_max_headless_attempts_caps_the_whole_run():
+    # Plans are normal-first (headless never preventive); the cap is
+    # enforced by the crawl stage at retry time - see
+    # test_headless_katana run-cap test.
     profile = ScanProfile(max_headless_attempts=1)
     plans = plan_run([_challenged("a.example.com"), _challenged("b.example.com")], profile)
-    assert [p.mode for p in plans].count(MODE_HEADLESS) == 1
-    assert plans[1].mode == MODE_SKIP
+    assert [p.mode for p in plans].count(MODE_HEADLESS) == 0
+    assert all(p.headless_fallback for p in plans)
 
 
 def test_headless_attempts_per_host_zero_refuses_the_browser():
     profile = ScanProfile(headless_attempts_per_host=0)
     plans = plan_run([_challenged("a.example.com")], profile)
-    assert plans[0].mode == MODE_SKIP
-    assert "browser attempt" in plans[0].reason
+    assert plans[0].mode != MODE_HEADLESS
+    assert plans[0].headless_fallback is False
 
 
 # -- api probe methods ------------------------------------------------------ #

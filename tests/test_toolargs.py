@@ -2,7 +2,8 @@ import pytest
 
 from zer0x.state import ScanProfile
 from zer0x.toolargs import (
-    dnsx_args, httpx_args, katana_args, naabu_args, nmap_service_args, subfinder_args,
+    dnsx_args, httpx_args, katana_args, naabu_args, nmap_executor_timeout_s,
+    nmap_service_args, resolve_nmap_args, subfinder_args,
 )
 
 
@@ -60,8 +61,24 @@ def test_katana_rejects_unknown_scope():
 def test_nmap_never_runs_vuln_scripts():
     args = nmap_service_args([80, 443])
     assert "--script" not in args
-    # Host already known alive: no discovery probes, and only the ports
-    # already found open are fingerprinted (never the top-1000 default).
-    assert "-Pn" in args
+    # Only the ports already found open are fingerprinted; no -Pn by
+    # default (v1.13.1 - plain-nmap behaviour, operator's call).
+    assert "-Pn" not in args
     assert args[args.index("-p") + 1] == "80,443"
     assert args[args.index("--host-timeout") + 1] == "60s"
+
+
+def test_nmap_discovery_default_top1000_no_pn_longer_host_timeout():
+    # v1.13.1: discovery = plain `nmap <ip>` port set, host discovery
+    # on, and a host-timeout a filtered top-1000 scan can finish in.
+    args = resolve_nmap_args(None, state_profile=ScanProfile()).args
+    assert args[args.index("--top-ports") + 1] == "1000"
+    assert "-Pn" not in args
+    assert args[args.index("--host-timeout") + 1] == "300s"
+    assert "--open" in args and "-sV" in args
+    assert args[args.index("--max-parallelism") + 1] == "10"
+    # Executor ceiling follows the host-timeout, incl. extra override.
+    assert nmap_executor_timeout_s(args) == 330.0
+    assert nmap_executor_timeout_s(
+        ["--host-timeout", "60s", "--host-timeout=5m"]) == 330.0
+    assert nmap_executor_timeout_s(nmap_service_args([80])) == 90.0

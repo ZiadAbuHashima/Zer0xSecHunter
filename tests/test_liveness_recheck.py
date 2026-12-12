@@ -175,3 +175,61 @@ def test_naabu_failure_reason_is_surfaced(tmp_path):
     artifact = PortScanStage().run(ctx)
     assert any("naabu exited 1" in n and "pcap" in n
                for n in artifact.notes)
+
+
+def test_akamai_block_is_challenged_not_http_error(tmp_path):
+    """Live root cause: Akamai blocked the tool; liveness said plain
+    http_error. httpx kept only cdn_name + Access Denied title; the
+    builtin recheck saw the full Akamai block page. Merged evidence
+    must classify challenged / blocked by Akamai/WAF, summary and
+    report must say so, ALIVE/crawl gate unchanged."""
+    class HttpxTools:
+        def run(self, argv, *, host=None, timeout_s=120.0, group=None):
+            out = tmp_path / "httpx.out"
+            out.write_text(json.dumps({
+                "input": "example.com", "host": "example.com",
+                "url": "https://example.com", "status_code": 403,
+                "title": "Access Denied", "webserver": "AkamaiGHost",
+                "cdn": True, "cdn_name": "akamai",
+                "content_type": "text/html",
+            }) + "\n", encoding="utf-8")
+            return ToolResult(argv=list(argv), exit_code=0,
+                              stdout_path=str(out))
+
+    class AkamaiFetcher:
+        def probe(self, url, *, max_bytes=2_000_000, timeout_s=None,
+                  extra_headers=None):
+            return (403, {"server": "AkamaiGHost",
+                          "x-akamai-transformed": "9 - 0 0",
+                          "set-cookie": "ak_bmsc=fixture; Path=/"},
+                    "text/html",
+                    "<title>Access Denied</title>You don't have "
+                    "permission to access. Reference #18.fixture "
+                    "errors.edgesuite.net")
+
+        get = probe
+
+    ctx = make_ctx(tmp_path, hosts=[resolved()], tools=HttpxTools(),
+                   fetcher=AkamaiFetcher(),
+                   binaries={"httpx": "httpz", "subzy": ""},
+                   scope_only=True)
+    artifact = LivenessStage().run(ctx)
+    host = ctx.state.hosts["example.com"]
+    assert host.state is AssetState.CHALLENGED
+    assert host.challenge.provider.value == "akamai"
+    assert host.challenge.classification == "confirmed"
+    assert "blocked by Akamai/WAF" in host.state_reason
+    assert "1 challenged" in artifact.summary
+    assert "blocked by Akamai/WAF" in artifact.summary
+    assert "http_error" not in artifact.summary
+    # Crawl gate: challenged is not alive. Normal katana runs first
+    # (bounded); headless only as retry if normal cannot crawl.
+    from zer0x.crawl import MODE_HTTP, plan_host
+    from zer0x.state import Budgets as _Budgets, ScanProfile as _Profile
+    plan = plan_host(host, _Profile(), _Budgets())
+    assert plan.mode == MODE_HTTP and plan.headless_fallback is True
+    assert "-hl" not in plan.args
+    # Report names the block plainly.
+    from zer0x.report import render_markdown
+    md = render_markdown(ctx.state)
+    assert "blocked by Akamai/WAF" in md

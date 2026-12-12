@@ -1,4 +1,4 @@
-# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.13)
+# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.13.1)
 
 أداة سطر أوامر لفحص الاستطلاع (recon) على هدف **مصرّح به**، من أول
 التفويض لحد التقرير. بتشتغل على Kali Linux، وبتستخدم Gemini عشان تفرز
@@ -44,7 +44,7 @@
 | ٣ | `wildcard` | خط الأساس الإجباري: الاسم اللي مستحيل يوجد بيرجع إيه | لأ |
 | ٤ | `resolve` | العناوين، والتجميع على نفس الـ/24، وفحص الـ CNAME المتدلي | لأ |
 | ٥ | `liveness` | httpx أو GET محكوم: `alive` (رد 2xx/3xx مميز عن خط أساس الـ wildcard) / `http_error` (4xx/5xx) / `challenged` / `filtered` / `wildcard_suspect` + تشغيل Subzy، وسطر نتيجة بالأعداد (`2 alive, 7 wildcard_suspect of 9 checked`) | أيوه |
-| ٦ | `portscan` | **nmap الأساسي**: اكتشاف + إصدارات خدمات (`--top-ports 100`، CDN: ‏80,443 بس)؛ naabu اختياري من الـconfig؛ المدمج لو nmap مش موجود بس | أيوه |
+| ٦ | `portscan` | **nmap الأساسي**: اكتشاف + إصدارات خدمات (`--top-ports 1000` من غير `-Pn`، CDN: ‏80,443 بس)؛ naabu اختياري من الـconfig؛ المدمج لو nmap مش موجود بس | أيوه |
 | ٧ | `crawl` | katana (دايمًا JS-aware، `-fs fqdn` للهوست المثبت حي بس) أو زاحف مدمج محدود + Wayback + robots/sitemap؛ الهوستات غير المثبتة مستبعدة بالاسم، وفشل katana على هوست بيعدّيه من غير إعادة محاولة | أيوه |
 | ٨ | `js_analysis` | الأسرار، الإصدارات، معلومات الـ backend، أنماط ضعف قابلة لإعادة التشغيل | أيوه |
 | ٩ | `api_discovery` | التوثيق + الـendpoints + فحص قراءة واحد + Kiterunner على الـ API المكتشف | أيوه |
@@ -95,13 +95,19 @@ Kiterunner مطفي افتراضيًا (`max_kiterunner_requests = 0`) وبيش�
 80,443 بس (بورتات الـedge مش بتاعة الهدف):
 
 ```bash
-nmap -Pn --open -sV --version-light -T3 --max-retries 2 \
-  --host-timeout 60s --max-parallelism 10 --top-ports 100 -oX <file> <ip>
+nmap --open -sV --version-light -T3 --max-retries 2 \
+  --host-timeout 300s --max-parallelism 10 --top-ports 1000 -oX <file> <ip>
 ```
 
-`--top-ports 100` مقصودة: من غيرها nmap بيفحص أعلى 1000 بورت
-افتراضيًا مع `-sV` وده كان بيجمّد Kali في VM. تقدر تزودها من
-`config.json` (`nmap.top_ports`). **naabu اختياري ومقفول
+من v1.13.1 الافتراضي هو سلوك `nmap <ip>` العادي (قرار المشغّل):
+أشهر **1000 بورت** ومن غير `-Pn`، يعني اكتشاف الهوست شغال زي
+nmap الطبيعي. `--host-timeout` للاكتشاف **300s** لأن 60s مكانتش
+تكفي 1000 بورت على هوست مفلتر بـ`-T3` وretries وparallelism 10،
+وانتهاؤها كان هيقطع التغطية بصمت — ده سقف مش هدف، وnmap بيخلص
+أول ما يخلص فعليًا. بصمة البورتات المفتوحة المعروفة (وCDN على
+80,443) بتفضل `--host-timeout 60s`. تقدر تغيّر عدد البورتات من
+`config.json` (`nmap.top_ports`، مثلًا 100 لو عايز أسرع)، و`-Pn`
+لسه متاحة صراحة في `extra_args` لو احتجتها. **naabu اختياري ومقفول
 افتراضيًا**: بيشتغل بس لو كتبت `{"portscan": {"scanner": "naabu"}}`
 في الـconfig، وساعتها nmap بيعمل بصمة `-sV` على البورتات المفتوحة
 بس. والسكان المدمج (15 بورت) بيشتغل بس لو nmap مش موجود أو فشل
@@ -707,8 +713,10 @@ python -m zer0x run -s example.com --offline
   مبيضيفش finding وبيستهلك نداءات وإخراج كتير.
 - **التجميع حتمي بس**: هوستين على نفس الـ IP + البانر + التقنيات
   بيتجمعوا، وهوست واحد مبيتجمعش — من غير أي نداء موديل.
-- **katana دايمًا JS-aware**: `-jsl -jc` حتى لو `js_crawl=False`،
-  والـ headless محاولة واحدة لكل هوست و5 في التشغيلة كلها.
+- **katana دايمًا JS-aware**: `-jc` في كل الأوضاع (عادي/headless/
+  fallback) حتى لو `js_crawl=False`، و`-jsl` متشال (OOM). الهوست
+  المحظور بـWAF بياخد محاولة headless واحدة (`-hl -no-sandbox`)
+  و5 في التشغيلة كلها كحد أقصى.
 
 ## ملفات الإخراج وقاعدة الأسرار
 
@@ -988,3 +996,33 @@ inventory` والـexport بيظهروا نفس البيانات. قيم الأ�
   واحدة `--top-ports 100` (CDN: ‏80,443)، بالتسلسل لكل IP. naabu
   اختياري من `config.json` (`portscan.scanner`)، والمدمج لو nmap
   مش موجود/فشل بس، مع سبب الفشل ظاهر.
+
+### v1.13.1 — nmap الافتراضي زي `nmap <ip>` العادي
+
+- اكتشاف البورتات بقى `--top-ports 1000` (أشهر 1000 بورت) بدل
+  100، ومن غير `-Pn`. إعداد `nmap.top_ports` في `config.json`
+  لسه بيغيّر العدد، وملاحظات التغطية بتكتب العدد الفعلي المستخدم.
+- `--host-timeout` للاكتشاف 300s (60s مكانتش تكفي 1000 بورت على
+  هوست مفلتر وكانت هتقطع التغطية)؛ بصمة البورتات المفتوحة وCDN
+  (80,443) على 60s. سقف التنفيذ بيتبع الـhost-timeout الفعلي
+  (+30s) فمبيقطعش nmap قبله. CDN لسه 80,443 بس.
+- **حظر Akamai بيتسمى باسمه:** رد 403 مع إشارات Akamai (cdn_name،
+  `AkamaiGHost`، هيدرز `x-akamai*`/`akamai-grn`، كوكيز
+  `ak_bmsc`/`bm_sz`، أو صفحة Access Denied + Reference # /
+  errors.edgesuite.net) بيتصنف `challenged` والسطر في الترمينال
+  والتقرير بيقول **blocked by Akamai/WAF**، مش http_error وخلاص.
+  أدلة إعادة الفحص المدمجة بتتدمج مع بصمة httpx بدل ما تترمي.
+  تعريف alive وبوابة الزحف زي ما هما.
+- **katana headless ضد حظر البوتات — بس عند الحاجة**: الـheadless
+  مش افتراضي ومش وقائي. katana العادي بيشتغل الأول دايمًا، ولو
+  معرفش يزحف بسبب حظر Akamai/Cloudflare/أي bot protection (كل
+  الصفوف حالات حظر 403/429/503، أو صفر صفوف على هوست عليه إشارة
+  WAF) بيتحاول مرة واحدة بـkatana headless (`-hl -no-sandbox -jc`،
+  عمق 3، `-fs fqdn`، concurrency 1). لو العادي نجح، الـheadless
+  مبيشتغلش خالص. الـheadless أبطأ في جمع اللينكات (متصفح حقيقي):
+  مفيش حد وقت بيقتله، التقدم بيظهر لايف بعدد اللينكات المحفوظة،
+  واللينكات بتتحفظ تدريجيًا في `crawl-urls-<host>.txt` أول ما
+  توصل. لو فشل أو مش متاح، الهوست بيبقى متسجل **blocked by
+  Akamai/WAF** (أو المزود الفعلي) بصراحة، من غير fallback مدمج
+  جوه الـWAF. `-jc` شغال في كل أوضاع katana و`-jsl` لسه متشال
+  (OOM).

@@ -198,24 +198,55 @@ def classify_challenge(
         evidence.append("json response (api error shape, not an interstitial)")
 
     # Provider from the strongest provider-specific signal present.
-    if "cf-mitigated" in h or "cf-ray" in h or any(
+    # httpx fingerprints often carry ONLY cdn_name/title/server (no
+    # header dict, no body), so those fields count as provider
+    # signals too - an Akamai 403 used to fall through to OTHER /
+    # possible and read as a plain http_error.
+    cdn_name = (cdn or "").lower()
+    server = h.get("server", "").lower()
+    akamai_signal = (
+        "akamai" in cdn_name or "akamai" in server
+        or any(key.startswith(("akamai-", "x-akamai")) for key in h)
+        or any(c.startswith(("ak_bmsc", "bm_sz")) for c in challenge_cookies)
+        or any(m in markers for m in
+               ("akamai", "errors.edgesuite.net", "reference #")))
+    if "cf-mitigated" in h or "cf-ray" in h or "cloudflare" in cdn_name \
+            or "cloudflare" in server or any(
             m in markers for m in CF_BODY_MARKERS) or \
             any(c.startswith(("cf_clearance", "__cf_bm"))
                 for c in challenge_cookies):
         provider = ChallengeProvider.CLOUDFLARE
-    elif "akamai-grn" in h or any(
-            c.startswith(("ak_bmsc", "bm_sz")) for c in challenge_cookies):
+    elif akamai_signal:
         provider = ChallengeProvider.AKAMAI
+        evidence.append("akamai signal (cdn/server/header/cookie/body)")
     elif any(c.startswith(IMPERVA_HEADERS) for c in challenge_cookies) or \
-            any("incapsula" in m for m in markers):
+            any("incapsula" in m for m in markers) or \
+            "imperva" in cdn_name or "incapsula" in cdn_name:
         provider = ChallengeProvider.IMPERVA
 
     strong_body = [m for m in markers if m not in CAPTCHA_MARKERS
                    and m not in ("access denied", "akamai")]
     captcha_body = [m for m in markers if m in CAPTCHA_MARKERS]
 
+    akamai_strong_signal = akamai_signal and "akamai" not in cdn_name or (
+        "akamai" in server
+        or any(key.startswith(("akamai-", "x-akamai")) for key in h)
+        or any(c.startswith(("ak_bmsc", "bm_sz")) for c in challenge_cookies)
+        or any(m in markers for m in
+               ("akamai", "errors.edgesuite.net", "reference #")))
     if "cf-mitigated" in h:
         classification, marker = "confirmed", "cf-mitigated"
+    elif akamai_signal and challenge_status and (
+            "access denied" in markers
+            or "errors.edgesuite.net" in markers
+            or "reference #" in markers):
+        # The classic Akamai block page: 403 + Access Denied (+
+        # Reference # / errors.edgesuite.net), even when httpx only
+        # kept cdn_name + title. Blocked by Akamai/WAF, not dead.
+        classification, marker = "confirmed", "akamai-access-denied"
+    elif akamai_strong_signal and challenge_status and is_html \
+            and not is_json:
+        classification, marker = "probable", "akamai-edge"
     elif redirect_challenge:
         classification, marker = "confirmed", "challenge-redirect"
     elif strong_body and (challenge_status or edge_headers or cdn):
@@ -267,6 +298,14 @@ def classify_challenge(
     return ChallengeAssessment(
         classification=classification, provider=provider, marker=marker,
         page_type=page_type, evidence=evidence)
+
+
+def blocked_label(provider) -> str:
+    """Operator-facing wording: name the WAF, never just http_error."""
+    name = getattr(provider, "value", str(provider or "other"))
+    pretty = {"akamai": "Akamai", "cloudflare": "Cloudflare",
+              "imperva": "Imperva"}.get(name, "WAF")
+    return f"blocked by {pretty}/WAF" if pretty != "WAF" else "blocked by WAF"
 
 
 def detect_challenge(

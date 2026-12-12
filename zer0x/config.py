@@ -336,7 +336,7 @@ class ToolConfig(BaseModel):
                 "_comment": (
                     "Port scanner: null/nmap = nmap primary (discovery + "
                     "service versions, --top-ports from nmap.top_ports, "
-                    "default 100; CDN targets 80,443 only). 'naabu' = "
+                    "default 1000, no -Pn; CDN targets 80,443 only). 'naabu' = "
                     "opt-in naabu discovery + nmap fingerprinting. "
                     "Builtin connect scan only if nmap is missing."
                 ),

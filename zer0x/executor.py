@@ -79,7 +79,9 @@ class Executor:
     ai: object | None = None            # something with .remedy(packet) -> str | None
     max_retries: int = 2
     attempts: list[Attempt] = field(default_factory=list)
-    #: `headless_timeout_s`: a browser attempt gets its own, longer timeout.
+    #: Kept for config compatibility. It no longer truncates a crawl:
+    #: crawl passes timeout_s=None (no crawl time limit, operator
+    #: rule) and that None is honoured for headless too.
     headless_timeout_s: float = 60.0
     #: `tool_remedy` quota, counted here because this is where the calls are made.
     max_remedy_calls: int = 10
@@ -90,16 +92,35 @@ class Executor:
     #: because a remedy answers a failure while the tool is still running.
     single_shot: bool = False
 
-    def run(self, argv: list[str], *, host: str, timeout_s: float | None = 120.0) -> ToolResult:
+    def run(self, argv: list[str], *, host: str, timeout_s: float | None = 120.0,
+            progress_callback=None) -> ToolResult:
         current = list(argv)
         result: ToolResult | None = None
         for attempt in range(self.max_retries + 1):
             if self.limiter is not None and host:
                 self.limiter.acquire(host)
+            headless = "-hl" in current or "-headless" in current
+            run_kwargs = {}
+            if progress_callback is not None:
+                try:
+                    import inspect
+
+                    if "progress_callback" in inspect.signature(
+                            self.tools.run).parameters:
+                        run_kwargs["progress_callback"] = progress_callback
+                except (TypeError, ValueError):
+                    pass
             result = self.tools.run(
                 current,
                 host=host,
-                timeout_s=self.headless_timeout_s if "-headless" in current else timeout_s,
+                **run_kwargs,
+                # No imposed clock on headless crawl: caller's
+                # timeout (None for crawl) stands. An explicit
+                # caller timeout is only ever lengthened to the
+                # headless floor, never shortened.
+                timeout_s=(None if timeout_s is None else
+                           max(timeout_s, self.headless_timeout_s)
+                           if headless else timeout_s),
             )
             self.attempts.append(Attempt(argv=list(current), remedy="first" if attempt == 0 else "", exit_code=result.exit_code))
             if result.exit_code == 0:

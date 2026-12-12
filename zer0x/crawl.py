@@ -36,10 +36,14 @@ from .toolargs import katana_args, katana_headless_args
 from .urlresolve import repair_url, resolve_url
 
 #: Crawlable states: only a host proven to serve (ALIVE = distinct
-#: 2xx/3xx answer), plus CHALLENGED for the one bounded browser
-#: attempt. HTTP_ERROR (generic 4xx/5xx), FILTERED, WILDCARD_SUSPECT
-#: and NXDOMAIN are excluded: feeding a dead/wrong host to katana is
-#: what froze the operator's Kali, and its output would be fiction.
+#: 2xx/3xx answer) for normal katana, plus CHALLENGED for the one
+#: bounded headless browser attempt (-hl -no-sandbox). An HTTP_ERROR
+#: host with a possible-WAF record from a known provider and a
+#: distinct block status also gets that one headless attempt (see
+#: plan_host) - it answered, it is not wildcard/dead. Generic
+#: HTTP_ERROR, FILTERED, WILDCARD_SUSPECT and NXDOMAIN are excluded:
+#: feeding a dead/wrong host to katana is what froze the operator's
+#: Kali, and its output would be fiction.
 CRAWLABLE_STATES = frozenset({AssetState.ALIVE, AssetState.CHALLENGED})
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".map")
@@ -62,6 +66,10 @@ class CrawlPlan:
     page_cap: int
     args: tuple[str, ...] = ()
     reason: str = ""
+    #: Headless is NEVER preventive (operator condition): normal
+    #: katana runs first, and only if it cannot crawl because of a
+    #: WAF/bot block may the stage retry once with -hl -no-sandbox.
+    headless_fallback: bool = False
 
     @property
     def skip(self) -> bool:
@@ -94,7 +102,19 @@ def plan_host(
     extra_headers: dict[str, str] | None = None,
 ) -> CrawlPlan:
     """One host in, one decision out. No request is made here."""
-    if host.state not in CRAWLABLE_STATES:
+    # Possible-WAF http_error: distinct block response (403/429/503)
+    # with a known-provider challenge record, not wildcard. It gets
+    # a bounded NORMAL katana attempt first; headless only as retry
+    # if normal katana cannot crawl (operator condition).
+    possible_waf = (
+        host.state is AssetState.HTTP_ERROR
+        and host.challenge is not None
+        and host.challenge.classification == "possible"
+        and host.challenge.provider.value != "other"
+        and not host.wildcard
+        and host.http is not None
+        and host.http.status_code in (403, 429, 503))
+    if host.state not in CRAWLABLE_STATES and not possible_waf:
         return CrawlPlan(host.host, MODE_SKIP, CrawlPhase.SHALLOW, 0, (), f"state {host.state.value}")
 
     limits = budgets or Budgets()
@@ -107,7 +127,7 @@ def plan_host(
     # proven alive, crawled as their own plan.
     field_scope = "fqdn"
 
-    if host.state is AssetState.CHALLENGED:
+    if host.state is AssetState.CHALLENGED or possible_waf:
         record = host.challenge
         if record is None:
             return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "challenged without a challenge record")
@@ -129,21 +149,24 @@ def plan_host(
             )
         if record.resolution is ChallengeResolution.CLIENT_ALLOWLIST:
             return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "waiting on a client-side allowlist")
-        if headless_used >= profile.max_headless_attempts:
-            return CrawlPlan(host.host, MODE_SKIP, phase, 0, (), "headless budget for the run is spent")
-        if headless_attempts >= profile.headless_attempts_per_host:
-            return CrawlPlan(
-                host.host, MODE_SKIP, phase, 0, (),
-                f"this host already had {headless_attempts} browser attempt(s)",
-            )
-        # One headless attempt, max, per host; the run-wide cap above stops
-        # the fifth challenged host. A host the browser pass does not clear
-        # stays CHALLENGED and is recorded — never retried in silence.
+        # Normal katana FIRST, bounded (rate/concurrency 1, depth 3,
+        # -jc, page-cap ingest): headless is not preventive and not
+        # default. Only if normal katana cannot crawl because of the
+        # block does the stage retry once with -hl -no-sandbox,
+        # within 1/host and the run-wide cap (enforced at retry time,
+        # so budget is spent only on hosts that actually need it).
+        fallback = headless_attempts < profile.headless_attempts_per_host
         return CrawlPlan(
-            host.host, MODE_HEADLESS, phase, profile.headless_page_cap,
-            tuple(katana_headless_args(page_cap=profile.headless_page_cap, rate=1,
-                                       extra_headers=extra_headers)),
-            "one browser attempt on a challenged host",
+            host.host, MODE_HTTP, phase, profile.headless_page_cap,
+            tuple(katana_args(depth=3, rate=1, field_scope=field_scope,
+                              known_files=False, js_crawl=profile.js_crawl,
+                              concurrency=1, extra_headers=extra_headers)),
+            f"normal katana first on a {record.provider.value}-blocked "
+            "host; headless (-hl -no-sandbox) only if normal katana "
+            "cannot crawl" if fallback else
+            f"normal katana on a {record.provider.value}-blocked host; "
+            "headless attempt already used for this host",
+            headless_fallback=fallback,
         )
 
     return CrawlPlan(
@@ -160,6 +183,7 @@ def plan_host(
                           concurrency=max(1, int(limits.crawl_concurrency)),
                           extra_headers=extra_headers)),
         f"{phase.value} crawl of an answering host",
+        headless_fallback=True,
     )
 
 
@@ -173,11 +197,11 @@ def plan_run(
     order: list[str] | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> list[CrawlPlan]:
-    """Plan the whole run in one pass so the browser budget is spent in order.
+    """Plan the whole run in one pass, risk order first.
 
-    The browser cap is per run, not per host, so the planning has to be
-    sequential: the fifth challenged host is refused even if the first four
-    failed to clear.
+    Headless is a retry, not a plan mode: plans are normal katana,
+    and the crawl stage spends the per-run browser budget only on
+    hosts whose normal crawl actually hits a WAF/bot block.
 
     `order` is the risk-prioritised host order (`risk.risk_order`): when
     given, hosts are planned highest-risk first, so a limited crawl budget
@@ -209,9 +233,8 @@ def plan_run(
             scope_only=scope_only,
             extra_headers=extra_headers,
         )
-        if plan.mode == MODE_HEADLESS:
-            headless_used += 1
-            per_host[host.host] = per_host.get(host.host, 0) + 1
+        # No preventive budget spend: headless budget is consumed in
+        # the crawl stage only when a normal crawl actually blocks.
         plans.append(plan)
     return plans
 

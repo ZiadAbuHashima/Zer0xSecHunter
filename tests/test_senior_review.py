@@ -343,13 +343,14 @@ def test_headless_is_one_attempt_per_host_and_five_per_run():
 
     hosts = [challenged(f"h{i}.example.com") for i in range(6)]
     plans = plan_run(hosts, ScanProfile(), Budgets())
-    headless = [p for p in plans if p.mode == "headless"]
-    assert len(headless) == 5  # run-wide cap, not six
-    assert all(p.args.count("-headless") == 1 for p in headless)
-    assert plans[5].skip and "headless budget" in plans[5].reason
-    # A second plan for the same host is refused: one attempt, max.
+    # Headless is never preventive: plans are normal katana with a
+    # fallback flag; the stage spends the run-wide cap only on hosts
+    # whose normal crawl actually blocks.
+    assert all(p.mode == "http" and "-hl" not in p.args for p in plans)
+    assert all(p.headless_fallback for p in plans)
+    # A host that already had its browser attempt gets no fallback.
     again = plan_host(hosts[0], ScanProfile(), Budgets(), headless_attempts=1)
-    assert again.skip and "already had 1 browser attempt" in again.reason
+    assert again.mode == "http" and again.headless_fallback is False
 
 
 # -- 6+7. Wayback, robots, sitemap -------------------------------------------- #

@@ -50,3 +50,36 @@ def test_next_action_rules():
     assert next_action(rec, attempts_used=1)[0] is ChallengeAction.SKIP
     assert next_action(rec, attempts_total=5, max_attempts_total=5)[0] is ChallengeAction.SKIP
     assert next_action(rec, headless_available=False)[0] is ChallengeAction.CLIENT_FIX
+
+
+def test_akamai_block_variants():
+    from zer0x.challenge import blocked_label, classify_challenge
+    # httpx-only evidence: cdn_name + Access Denied title, no headers/body.
+    a = classify_challenge(status_code=403, headers={},
+                           body="Access Denied", cdn="akamai",
+                           content_type="text/html")
+    assert a.classification == "confirmed"
+    assert a.provider is ChallengeProvider.AKAMAI
+    assert a.marker == "akamai-access-denied"
+    assert blocked_label(a.provider) == "blocked by Akamai/WAF"
+    # Server header + classic block body.
+    rec = detect_challenge(
+        status_code=403, headers={"server": "AkamaiGHost"},
+        body="<title>Access Denied</title>Reference #18.abc "
+             "errors.edgesuite.net")
+    assert rec and rec.provider is ChallengeProvider.AKAMAI
+    assert rec.classification == "confirmed"
+    # x-akamai header + html 403: probable, still named Akamai.
+    a = classify_challenge(status_code=403,
+                           headers={"x-akamai-transformed": "9"},
+                           content_type="text/html")
+    assert a.classification == "probable"
+    assert a.provider is ChallengeProvider.AKAMAI
+    # Generic CDN + 403 stays possible (point 19 unchanged).
+    a = classify_challenge(status_code=403, headers={}, cdn="cdn",
+                           content_type="text/html")
+    assert a.classification == "possible"
+    # Akamai CDN serving a normal 200 is not a block.
+    a = classify_challenge(status_code=200, headers={}, cdn="akamai",
+                           body="<title>Real Site</title>")
+    assert a.classification in ("none", "possible")

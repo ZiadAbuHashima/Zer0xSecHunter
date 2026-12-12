@@ -51,7 +51,10 @@ from .state import (
     VersionSource,
 )
 from .console import console_of
-from .toolargs import dnsx_args, httpx_args, naabu_args_for_target, resolve_nmap_args, subfinder_args
+from .toolargs import (
+    dnsx_args, httpx_args, naabu_args_for_target, nmap_executor_timeout_s,
+    resolve_nmap_args, subfinder_args,
+)
 from .toolpaths import binary_for, logical_name
 
 #: Per-tool ceilings. The old blanket 900s meant one hung tool could stall
@@ -749,10 +752,27 @@ class LivenessStage:
                     fingerprint = retry
                     source_path = ToolPath.BUILTIN
                 elif retry is not None:
+                    # Keep the recheck's evidence: httpx fingerprints
+                    # often lack body/cookie signals, and discarding
+                    # the builtin answer is how an Akamai block page
+                    # (Access Denied / Reference #) read as plain
+                    # http_error. Union the signals, keep httpx status.
+                    fingerprint.header_names = sorted({
+                        *fingerprint.header_names, *retry.header_names})[:40]
+                    fingerprint.cookie_names = sorted({
+                        *fingerprint.cookie_names, *retry.cookie_names})[:20]
+                    fingerprint.body_markers = list(dict.fromkeys(
+                        [*fingerprint.body_markers, *retry.body_markers]))
+                    fingerprint.cdn = fingerprint.cdn or retry.cdn
+                    fingerprint.server = fingerprint.server or retry.server
+                    fingerprint.title = fingerprint.title or retry.title
+                    fingerprint.content_type = (fingerprint.content_type
+                                                or retry.content_type)
                     notes.append(
                         f"{host.host}: httpx HTTP {fingerprint.status_code}, "
                         f"browser-header recheck HTTP {retry.status_code} - "
-                        "still refusing, classified on the httpx answer")
+                        "still refusing, classified on merged httpx+recheck "
+                        "evidence")
             if fingerprint is None:
                 fingerprint = probed.get(host.host)
                 source_path = ToolPath.BUILTIN
@@ -845,7 +865,22 @@ class LivenessStage:
         parts = [f"{counts[k]} {k}" for k in order if counts.get(k)]
         parts += [f"{v} {k}" for k, v in sorted(counts.items()) if k not in order]
         checked = http_checked if http_checked is not None else len(targets)
-        detail = [f"{h.host} HTTP {h.http.status_code}"
+        from .challenge import blocked_label
+
+        def _detail(h) -> str:
+            base = f"{h.host} HTTP {h.http.status_code}"
+            if h.challenge is not None and \
+                    h.challenge.classification in ("confirmed", "probable"):
+                return (f"{base} {blocked_label(h.challenge.provider)} "
+                        f"(challenged, {h.challenge.classification})")
+            if h.challenge is not None and \
+                    h.challenge.classification == "possible" and \
+                    h.challenge.provider.value != "other":
+                return (f"{base} (possible "
+                        f"{blocked_label(h.challenge.provider)})")
+            return base
+
+        detail = [_detail(h)
                   for h in targets
                   if h.state in (AssetState.HTTP_ERROR, AssetState.CHALLENGED)
                   and h.http is not None and h.http.status_code]
@@ -1010,10 +1045,13 @@ class LivenessStage:
         if assessment.classification in ("confirmed", "probable", "possible"):
             host.challenge = assessment.to_record()
         if assessment.classification in ("confirmed", "probable"):
+            from .challenge import blocked_label
+
             target = AssetState.CHALLENGED
-            reason = (f"{assessment.provider.value} "
-                      f"{assessment.page_type or 'challenge'} "
-                      f"({assessment.classification}: {assessment.marker})")
+            reason = (f"HTTP {fingerprint.status_code} "
+                      f"{blocked_label(assessment.provider)} "
+                      f"({assessment.classification}: {assessment.marker}) "
+                      "- host is up, WAF is refusing the tool")
         elif fingerprint.status_code >= 400:
             # 4xx/5xx: the server answered, but this host is not a
             # working site. Calling a generic 404/403 ALIVE is how
@@ -1052,7 +1090,8 @@ class PortScanStage:
     """nmap is the PRIMARY port scanner (operator's original spec).
 
     Default: one bounded, sequential nmap pass per unique IP doing
-    discovery (--top-ports, default 100; CDN targets 80,443 only -
+    discovery (--top-ports, default 1000 like plain `nmap <ip>`,
+    no -Pn; CDN targets 80,443 only -
     every open port on a CDN edge belongs to the edge, not the target)
     plus service versions (-sV) in the same pass, all A/AAAA addresses.
     naabu discovery is opt-in only (config portscan.scanner="naabu"),
@@ -1392,8 +1431,8 @@ class PortScanStage:
                       f"nmap hosts ({host.host}, {len(open_ports)} ports)")
             out = ctx.workdir / f"nmap-{scan_target.replace(':', '_')}.xml"
             try:
-                # --host-timeout is 60s; 90s of executor ceiling covers
-                # startup without letting one host hang the stage.
+                # Executor ceiling follows the resolved --host-timeout
+                # (+30s startup margin), never cuts nmap off first.
                 resolved = resolve_nmap_args(
                     open_ports, state_profile=state.profile,
                     config=getattr(getattr(ctx, "tool_config", None),
@@ -1407,7 +1446,8 @@ class PortScanStage:
                 notes.append(
                     f"nmap command for {host.host}: {redact_command(argv)}")
                 result = _run_tool(
-                    ctx, argv, host=host.host, timeout_s=90.0,
+                    ctx, argv, host=host.host,
+                    timeout_s=nmap_executor_timeout_s(argv),
                 )
             except Exception as exc:  # a failed fingerprint is not a failed stage
                 notes.append(
@@ -1462,7 +1502,7 @@ class PortScanStage:
         Returns the finished artifact, or None when nmap is missing or
         failed on every target (caller falls back to builtin only).
         CDN-group targets get -p 80,443; others --top-ports (default
-        100, config nmap.top_ports). Partial failure: ports from the
+        1000, config nmap.top_ports overrides). Partial failure: ports from the
         targets that answered are kept and named incomplete.
         """
         state = ctx.state
@@ -1475,7 +1515,9 @@ class PortScanStage:
             return None
         from .manifest import redact_command
 
-        top_ports = int(state.profile.nmap_top_ports or 100)
+        cfg_nmap = getattr(getattr(ctx, "tool_config", None), "nmap", None)
+        top_ports = int(getattr(cfg_nmap, "top_ports", None)
+                        or state.profile.nmap_top_ports or 1000)
         answered = 0
         failed: list[str] = []
         targets = [(t, True) for t in groups[True]] + \
@@ -1508,7 +1550,8 @@ class PortScanStage:
             argv = [nmap_binary, *resolved.args, "-oX", str(out), target]
             notes.append(f"nmap command for {label}: {redact_command(argv)}")
             try:
-                result = _run_tool(ctx, argv, host=label, timeout_s=180.0)
+                result = _run_tool(ctx, argv, host=label,
+                               timeout_s=nmap_executor_timeout_s(argv))
             except Exception as exc:
                 failed.append(target)
                 notes.append(f"nmap failed on {label} ({type(exc).__name__})")

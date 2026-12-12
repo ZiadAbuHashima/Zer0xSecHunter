@@ -36,7 +36,7 @@ def host(name="app.example.com", state=AssetState.ALIVE, **kw):
 def test_alive_host_crawls_over_http():
     plan = plan_host(host(), PROFILE, BUDGETS)
     assert plan.mode == MODE_HTTP
-    assert "-headless" not in plan.args
+    assert "-hl" not in plan.args and "-headless" not in plan.args
     assert plan.page_cap == BUDGETS.shallow_pages_per_host
 
 
@@ -51,20 +51,23 @@ def test_dead_host_is_not_crawled():
     assert "nxdomain" in plan.reason
 
 
-def test_challenged_host_gets_one_browser_attempt():
+def test_challenged_host_normal_katana_first_headless_only_as_retry():
+    # Operator condition: headless ONLY when normal katana cannot
+    # crawl due to a block - never default, never preventive.
     h = host(state=AssetState.CHALLENGED, challenge=ChallengeRecord(
         provider=ChallengeProvider.CLOUDFLARE, marker="cf-ray", page_type="interstitial"))
     plan = plan_host(h, PROFILE, BUDGETS, headless_used=0)
-    assert plan.mode == MODE_HEADLESS
-    assert "-headless" in plan.args
+    assert plan.mode == MODE_HTTP
+    assert "-hl" not in plan.args and "-jc" in plan.args
+    assert plan.headless_fallback is True
 
 
-def test_browser_budget_is_per_run_not_per_host():
+def test_browser_budget_not_spent_preventively_at_plan_time():
     h = host(state=AssetState.CHALLENGED, challenge=ChallengeRecord(
         provider=ChallengeProvider.CLOUDFLARE, marker="cf-ray"))
     plan = plan_host(h, PROFILE, BUDGETS, headless_used=PROFILE.max_headless_attempts)
-    assert plan.skip
-    assert "budget" in plan.reason
+    # Normal katana still runs; the stage enforces the cap at retry.
+    assert plan.mode == MODE_HTTP and not plan.skip
 
 
 def test_challenged_without_a_record_is_not_guessed_at():
@@ -86,7 +89,9 @@ def test_plan_run_spends_the_browser_budget_in_order():
         for i in range(8)
     ]
     plans = plan_run(hosts, PROFILE, BUDGETS)
-    assert sum(1 for p in plans if p.mode == MODE_HEADLESS) == PROFILE.max_headless_attempts
+    # No preventive headless plans at all.
+    assert sum(1 for p in plans if p.mode == MODE_HEADLESS) == 0
+    assert all(p.mode == MODE_HTTP and p.headless_fallback for p in plans)
 
 
 def test_worth_deep_on_a_service_port():

@@ -1,8 +1,8 @@
 """nmap is the PRIMARY port scanner, bounded so it never freezes Kali.
 
 Operator's original spec, restored: nmap does discovery + service
-versions by default (--top-ports 100, never the default top-1000,
-sequential per unique IP, --host-timeout). naabu is opt-in only.
+versions by default (--top-ports 1000 like plain `nmap <ip>`, no
+-Pn, sequential per unique IP, --host-timeout). naabu is opt-in only.
 Regression context: an unbounded nmap once froze Kali in a VM, and a
 later design demoted nmap to fingerprinting naabu's ports - when naabu
 did not run, only a builtin 15-port scan remained.
@@ -135,7 +135,7 @@ def alive(name, ports=()):
 def test_nmap_args_only_the_open_ports_bounded():
     args = nmap_service_args([443, 80, 80])
     assert args[args.index("-p") + 1] == "80,443"
-    assert "-Pn" in args
+    assert "-Pn" not in args
     assert "--open" in args
     assert args[args.index("--host-timeout") + 1] == "60s"
     assert args[args.index("--max-parallelism") + 1] == "10"
@@ -167,15 +167,15 @@ def test_nmap_per_host_exact_ports_and_own_services(tmp_path, monkeypatch):
     artifact = PortScanStage().run(ctx)
 
     # nmap primary: one sequential discovery+service call per host/IP,
-    # bounded --top-ports 100 (never nmap's default top-1000), even for
-    # the host with no preset ports - discovery is nmap's job now.
+    # --top-ports 1000 (the plain-nmap set), even for the host with no
+    # preset ports - discovery is nmap's job now.
     assert [call[-1] for call in tools.calls] == [
         "app.example.com", "bare.example.com", "ssh.example.com",
     ]
     for call in tools.calls:
-        assert call[call.index("--top-ports") + 1] == "100"
-        assert "-Pn" in call and "-sV" in call
-        assert call[call.index("--host-timeout") + 1] == "60s"
+        assert call[call.index("--top-ports") + 1] == "1000"
+        assert "-Pn" not in call and "-sV" in call
+        assert call[call.index("--host-timeout") + 1] == "300s"
     assert any("nmap primary" in note for note in artifact.notes)
     # Each host carries ITS OWN parsed services, not the first host's.
     app = {p.port: p for p in ctx.state.hosts["app.example.com"].ports}

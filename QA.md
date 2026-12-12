@@ -1416,3 +1416,93 @@ updated to discovery args. Full suite before final test updates: 959
 passed / 7 failed (all 7 = old naabu-default expectations, since
 fixed and re-run green); E2E self-test + major-fix + liveness/portscan
 sets: 41 passed.
+
+
+## v1.13.1 — nmap default = plain `nmap <ip>` port set (2026-12-12)
+
+Operator's call: default discovery checks the famous top-1000 ports
+like a plain `nmap <ip>`, not top-100, and `-Pn` is removed from the
+default command (host discovery on). Default discovery argv:
+`nmap --open -sV --version-light -T3 --max-retries 2 --host-timeout
+300s --max-parallelism 10 --top-ports 1000 -oX <file> <ip>`.
+`nmap.top_ports` in config.json still overrides the count, and the
+coverage notes now report the configured value (previously they
+read only the state profile and could misreport a config override).
+CDN targets remain 80,443 only. `-Pn` remains available as an
+explicit extra_arg and via the executor's AI remedy retry.
+
+Host-timeout adequacy: 60s does not reliably cover 1000 ports at
+-T3/--max-retries 2/--max-parallelism 10 against a filtered host
+(retransmissions dominate), and expiry silently truncates coverage,
+so discovery ceiling is 300s; fingerprinting known-open ports (and
+the CDN 80,443 set) keeps 60s. Ceilings, not targets - nmap exits
+when done. Executor timeout now follows the resolved --host-timeout
+(last value wins, +30s margin) in both paths, so a configured longer
+host-timeout is never cut short by the executor (previously fixed
+180s/90s, which would have killed a 300s discovery scan).
+
+Tests: toolargs/portscan/phase4 sets updated (default argv exact,
+no -Pn, top-1000, 300s discovery vs 60s fingerprint, executor
+timeout helper, config top_ports=100 override + notes); E2E
+self-test re-run. Counts in the delivery report.
+
+Akamai block recognition (same version, live root cause): the target
+was Akamai-protected and blocking the tool, but liveness reported a
+plain http_error. Gaps: httpx fingerprints keep only cdn_name/title/
+server (provider detection ignored cdn_name and server values), and
+the builtin browser-header recheck's body/cookie/header evidence was
+discarded when still refusing. Fix: provider signals now include
+cdn_name, server value (AkamaiGHost), akamai-*/x-akamai* headers,
+ak_bmsc/bm_sz cookies and Access Denied/Reference #/
+errors.edgesuite.net markers; Akamai signal + 403 + Access Denied =
+confirmed challenged; recheck evidence is merged into the httpx
+fingerprint; terminal summary, state reason and report hosts section
+say "blocked by Akamai/WAF (challenged, confirmed)" with evidence.
+Generic CDN+403 remains possible only; ALIVE definition and crawl
+gate unchanged (challenged never plain-crawled). Fixture tests:
+classifier variants + full liveness run (httpx cdn/title only +
+Akamai recheck page) asserting challenged/summary/report wording.
+
+Headless katana fallback (same version, operator solution): WAF/bot-
+blocked hosts (Akamai/Cloudflare/any bot protection) get one bounded
+katana headless attempt with the operator's exact flags `-hl
+-no-sandbox` (verified against katana's documented HEADLESS set:
+-hl/-headless, -nos/-no-sandbox; -no-sandbox is the root/Kali
+requirement). Previously the args were `-headless` with no
+-no-sandbox, depth 2, no -fs, and the executor imposed a 60s
+headless timeout. Now: depth 3 like normal crawl, -fs fqdn,
+concurrency 1, rate 1, page-cap ingest + row/output caps, no crawl
+time limit (executor honours timeout_s=None for headless). Gate:
+normal katana still proven-alive only; headless allowed for
+confirmed/probable CHALLENGED, possible-WAF HTTP_ERROR with known
+provider + distinct 403/429/503 (never wildcard/dead), and an alive
+host whose katana rows are all block statuses (one retry, run-wide
+cap 5, 1/host). Attempts/resolution recorded on the challenge
+record; failure = remains blocked by <provider>/WAF in notes/console,
+no builtin fallback into the WAF. `-jc` verified always on: normal,
+headless, and the light fallback tier (which used to strip it);
+`-jsl` remains removed (OOM). Tests: tests/test_headless_katana.py
+(fake katana recording argv: challenged invocation, failure honesty,
+possible-WAF gate, alive-blocked retry, normal no-headless, -jc/-jsl
+args) + updated test_crawl/test_senior_review headless assertions.
+
+Headless condition + slowness (operator, same version): headless runs
+ONLY when there is a block and normal katana cannot crawl - not
+default, not preventive. Challenged/possible-WAF hosts now plan as
+bounded NORMAL katana first (rate/concurrency 1, depth 3, -jc,
+page-cap ingest) with a headless_fallback flag; the stage retries
+once with -hl -no-sandbox only when every normal row is a block
+status (403/429/503) or a WAF-record host returns zero rows. Normal
+success on a challenged host never invokes headless (tested).
+Run-wide cap (5) and 1/host are enforced at retry time, so budget is
+spent only on hosts that actually block. Headless is slower at
+collecting links: no time-limit kills it (executor honours
+timeout_s=None; the old 60s headless timeout is gone), live
+heartbeat/progress says headless is slower and shows links preserved
+so far + elapsed, and links are preserved incrementally - a runner
+progress callback (subprocess -> recording -> executor -> stage)
+appends exact-deduped URLs to crawl-urls-<host>.txt as katana emits
+them, so an interrupted slow crawl keeps what it found. Tests:
+normal-first invocation order, challenged normal-success never
+headless, run-cap at retry, incremental preserve mid-run, runner
+progress + no-timeout-kill on a slow process.

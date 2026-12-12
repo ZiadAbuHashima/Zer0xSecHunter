@@ -165,6 +165,12 @@ def parse_dnsx_jsonl(path: str | Path | None) -> dict[str, dict]:
     return found
 
 
+def _title_markers(title: str) -> list[str]:
+    from .challenge import body_markers_in
+
+    return body_markers_in(title or "")
+
+
 def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
     """httpx -json: the whole fingerprint from one request."""
     out: dict[str, HttpFingerprint] = {}
@@ -208,6 +214,16 @@ def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
             header_names=sorted(
                 str(k).lower() for k in (row.get("header") or {}))[:40]
             if isinstance(row.get("header"), dict) else [],
+            cookie_names=sorted({
+                chunk.split("=", 1)[0].strip().lower()
+                for chunk in str((row.get("header") or {}).get(
+                    "set-cookie", "")).split(",")
+                if chunk.split("=", 1)[0].strip()
+                and " " not in chunk.split("=", 1)[0].strip()})[:20]
+            if isinstance(row.get("header"), dict) else [],
+            # Title is often all httpx keeps of a WAF block page
+            # ("Access Denied"); its markers are challenge evidence.
+            body_markers=_title_markers(str(row.get("title") or "")),
             location=str(row.get("location") or "")[:300],
         )
         # The state keys hosts as `host:port`, so the fingerprint has to answer to
@@ -503,7 +519,10 @@ def fingerprint_from_response(
         # Body hash so the builtin path can do the same wildcard /
         # default-vhost comparison httpx fingerprints allow.
         body_sha256=hashlib.sha256((body or "").encode("utf-8", "replace")).hexdigest(),
-        cdn=lowered.get("cf-ray", "") and "cloudflare" or "",
+        cdn=("cloudflare" if lowered.get("cf-ray") else
+             "akamai" if ("akamai" in lowered.get("server", "")
+                          or any(k.startswith(("akamai-", "x-akamai"))
+                                 for k in lowered)) else ""),
         # Challenge signals (point 19): names/markers only, no values.
         header_names=sorted(lowered)[:40],
         cookie_names=sorted(set(cookie_names))[:20],
