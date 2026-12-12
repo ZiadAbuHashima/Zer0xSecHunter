@@ -1049,7 +1049,13 @@ class ScanProfile(_Model):
     known_files: bool = False        # katana -kf all: off (pre-crawl ingests robots/sitemap; -kf fed OOM)
     js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to
     wildcard_threshold: int = 5      # dnsx -wt
-    exclude_cdn_ports: bool = True   # naabu -exclude-cdn
+    exclude_cdn_ports: bool = True   # CDN targets scanned on 80,443 only
+    #: nmap is the PRIMARY port scanner (operator's original spec):
+    #: discovery + service versions in one bounded sequential pass.
+    #: naabu is opt-in only (config portscan.scanner="naabu"); the
+    #: builtin connect scan runs only when nmap is missing.
+    port_scanner: str = "nmap"       # nmap | naabu
+    nmap_top_ports: int = 100        # nmap --top-ports for discovery
     headless_attempts_per_host: int = 1   # one browser try per challenged host
     max_headless_attempts: int = 5        # and never more than this in a whole run
     headless_timeout_s: int = 60

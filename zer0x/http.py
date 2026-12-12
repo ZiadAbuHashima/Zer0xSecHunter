@@ -301,7 +301,8 @@ class GovernedClient:
 
     def probe(self, url: str, *, max_bytes: int | None = None,
               timeout_s: float | None = None,
-              auth: bool = True) -> tuple[int, dict[str, str], str, str]:
+              auth: bool = True,
+              extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], str, str]:
         """A liveness check. Gate, limiter and record apply; no crawl budget.
 
         A probe is not a crawled page: charging it against the page cap would let
@@ -313,7 +314,8 @@ class GovernedClient:
         reachability with the operator's own session.
         """
         return self._get(url, purpose="probe", max_bytes=max_bytes,
-                         timeout_s=timeout_s, auth=auth).as_tuple()
+                         timeout_s=timeout_s, auth=auth,
+                         extra_headers=extra_headers).as_tuple()
 
     def get(self, url: str, *, max_bytes: int | None = None,
             timeout_s: float | None = None) -> tuple[int, dict[str, str], str, str]:
@@ -365,7 +367,8 @@ class GovernedClient:
 
     def _get(self, url: str, *, purpose: str, max_bytes: int | None = None,
              timeout_s: float | None = None, passive: bool = False,
-             auth: bool = True) -> Response:
+             auth: bool = True,
+             extra_headers: dict[str, str] | None = None) -> Response:
         decision = self.gate.check(url)
         if passive and self._host(url) in self.PASSIVE_HOSTS:
             # crt.sh / Wayback CDX: read-only third-party query about
@@ -382,7 +385,8 @@ class GovernedClient:
         attempt = 0
         while True:
             response = self._follow(url, purpose=purpose, limit=limit,
-                                    timeout_s=effective_timeout, passive=passive)
+                                    timeout_s=effective_timeout, passive=passive,
+                                    auth=auth, extra_headers=extra_headers)
             if (
                 self.respect_retry_after
                 and attempt < self.retry_after_retries
@@ -398,14 +402,21 @@ class GovernedClient:
             return response
 
     def _follow(self, url: str, *, purpose: str, limit: int,
-                timeout_s: float, passive: bool, auth: bool = True) -> Response:
+                timeout_s: float, passive: bool, auth: bool = True,
+                extra_headers: dict[str, str] | None = None) -> Response:
         """One request plus its manually validated redirect chain."""
         transport = (self.external_transport
                      if passive and self.external_transport is not None
                      else self.transport)
         # Auth is target-only: passive/external requests start with an
         # explicitly empty set, never the transport's defaults.
-        headers: dict[str, str] = {} if (passive or not auth) else dict(self.auth_headers)
+        # Non-credential caller headers (e.g. browser-like UA/Accept for a
+        # liveness recheck) ride along; auth headers remain target-only and
+        # are the only part stripped on a cross-host/downgrade hop.
+        plain_headers: dict[str, str] = {} if passive else dict(extra_headers or {})
+        headers: dict[str, str] = dict(plain_headers)
+        if not passive and auth:
+            headers.update(self.auth_headers)
         chain: list[dict] = []
         current = url
         redirect_error = ""
@@ -462,8 +473,8 @@ class GovernedClient:
                     downgrade = (urlsplit(current).scheme == "https"
                                  and urlsplit(next_url).scheme == "http")
                     if headers and (not same_host or downgrade):
-                        headers = {}
-                        auth_stripped = True
+                        auth_stripped = headers != plain_headers
+                        headers = dict(plain_headers)
                 chain.append({
                     "from": current, "to": next_url,
                     "status": response.status, "followed": followed,

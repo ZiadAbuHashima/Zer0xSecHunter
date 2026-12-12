@@ -1385,3 +1385,34 @@ left alone in a run folder by a previous default clean. Legacy
 ownership evidence via run.db + ai-cache.json still works without
 deleting the cache. Cleaner tests: 6 passed. Full suite: **955
 passed**, 0 failed.
+
+## v1.13.0 — probe-refusal recheck + nmap primary restored (2026-12-12)
+
+Live bug: `-d` run on a working site classified the only host
+`http_error` from the single httpz probe; crawl excluded it, JS/API
+zero. Root cause: an error-status httpx fingerprint was final (builtin
+probe ran only for hosts httpx did not answer for), and the builtin
+probe returned the first scheme's answer even when it was a 403 to the
+honest probe UA. Fix: 401/403/406/429/503 fingerprints get a builtin
+browser-header recheck (https+http, both schemes tried, 2xx/3xx wins;
+https 404 + http 200 is alive); persistent refusal stays `http_error`
+with the status code in the terminal liveness line. ALIVE definition
+and crawl-only-proven-hosts unchanged. Also fixed GovernedClient
+ignoring `auth=False` (never passed to `_follow`) and added
+`extra_headers` plumbing (auth still stripped cross-host).
+
+Port scanner restored to the operator's spec: nmap PRIMARY by default
+(discovery + `-sV` service versions, one bounded sequential pass per
+unique IP, all A/AAAA, `--top-ports 100` configurable via
+`nmap.top_ports`, CDN targets 80,443 only). naabu is opt-in only
+(`{"portscan": {"scanner": "naabu"}}`); builtin 15-port scan only when
+nmap is missing/fails, with the failure reason (exit code/stderr)
+surfaced instead of a bare "did not run". README previously claimed
+nmap primary while code demoted it to fingerprinting — now true.
+
+Tests: new `tests/test_liveness_recheck.py` (6) + 3 nmap-primary tests;
+naabu-path tests opt in explicitly; phase-4 default-command tests
+updated to discovery args. Full suite before final test updates: 959
+passed / 7 failed (all 7 = old naabu-default expectations, since
+fixed and re-run green); E2E self-test + major-fix + liveness/portscan
+sets: 41 passed.

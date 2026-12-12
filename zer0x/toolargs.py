@@ -239,10 +239,10 @@ _NMAP_EXTRA_DANGEROUS = (
     ("-iR", "random targets leave scope"),
     ("--exclude", "target exclusion is scope, decided by the pipeline"),
     ("--resume", "resuming a foreign scan file"),
-    ("-p", "the port set is exactly the ports already found open"),
-    ("--top-ports", "the port set is exactly the ports already found open"),
-    ("--port-ratio", "the port set is exactly the ports already found open"),
-    ("-F", "the port set is exactly the ports already found open"),
+    ("-p", "the port set is decided by the pipeline (discovery top-ports or open ports)"),
+    ("--top-ports", "the port set is decided by the pipeline (discovery top-ports or open ports)"),
+    ("--port-ratio", "the port set is decided by the pipeline (discovery top-ports or open ports)"),
+    ("-F", "the port set is decided by the pipeline (discovery top-ports or open ports)"),
     ("--stylesheet", "file paths are not tuning"),
     ("--webxml", "file paths are not tuning"),
     ("--datadir", "file paths are not tuning"),
@@ -374,8 +374,9 @@ def _config_value(config, *names):
     return None
 
 
-def resolve_nmap_args(ports, *, state_profile=None, config=None,
-                      can_use_raw_sockets: bool = False) -> NmapResolution:
+def resolve_nmap_args(ports=None, *, state_profile=None, config=None,
+                      can_use_raw_sockets: bool = False,
+                      top_ports: int | None = None) -> NmapResolution:
     """Resolve config/state nmap settings into the actual command args.
 
     Precedence: config.json ``nmap`` section (when a field is set)
@@ -386,9 +387,15 @@ def resolve_nmap_args(ports, *, state_profile=None, config=None,
     default state profile the result is exactly the historical
     command: open ports only, -Pn, --host-timeout 60s, bounded.
     """
-    clean = sorted({int(port) for port in ports})
-    if not clean or any(port < 1 or port > 65535 for port in clean):
-        raise ValueError("nmap_service_args needs the open ports to fingerprint")
+    clean = sorted({int(port) for port in (ports or [])})
+    if clean and any(port < 1 or port > 65535 for port in clean):
+        raise ValueError("nmap ports out of range")
+    if not clean and top_ports is None:
+        # Discovery mode (nmap primary): top_ports from config/state.
+        cfg_top = _config_value(config, "top_ports")
+        top_ports = int(cfg_top or getattr(state_profile, "nmap_top_ports", 100) or 100)
+    if top_ports is not None and not 1 <= int(top_ports) <= 65535:
+        raise ValueError("nmap top_ports must be 1-65535")
     profile = getattr(state_profile, "nmap_profile", None) or "safe"
     extra = getattr(state_profile, "nmap_extra_args", None) or []
     source = "state profile" if (profile != "safe" or extra) else "default"
@@ -402,10 +409,11 @@ def resolve_nmap_args(ports, *, state_profile=None, config=None,
         extra = cfg_extra
     profile = validate_nmap_profile(profile)
     extra = validate_nmap_extra_args(extra)
+    port_args = (["-p", ",".join(str(port) for port in clean)] if clean
+                 else ["--top-ports", str(int(top_ports))])
     args = [*_nmap_profile_args(profile,
                                 can_use_raw_sockets=can_use_raw_sockets),
-            *extra,
-            "-p", ",".join(str(port) for port in clean)]
+            *extra, *port_args]
     return NmapResolution(args=args, profile=profile,
                           extra_args=tuple(extra), source=source)
 
@@ -425,6 +433,8 @@ def nmap_service_args(ports, *, profile: str = "safe", extra_args=None,
     ``resolve_nmap_args`` (point 16); the defaults are unchanged, and
     no profile but the explicitly named ``vuln_opt_in`` runs scripts.
     """
+    if not ports:
+        raise ValueError("nmap_service_args needs the open ports to fingerprint")
     class _P:  # minimal state-profile shape for the resolver
         nmap_profile = profile
         nmap_extra_args = list(extra_args or [])

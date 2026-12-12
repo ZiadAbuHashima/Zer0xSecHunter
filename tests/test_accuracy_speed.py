@@ -315,6 +315,7 @@ def test_naabu_timeout_partial_kept_and_rechecked(tmp_path, monkeypatch):
                 state_reason="answered 200", ips=["203.0.113.10"])
     ctx = make_ctx(tmp_path, hosts=[host], tools=NaabuTools(),
                    binaries={"naabu": "naabu", "nmap": ""})
+    ctx.state.profile.port_scanner = "naabu"  # opt-in path
     artifact = PortScanStage().run(ctx)
     # Partial naabu port kept AND builtin recheck merged, deduplicated.
     assert [p.port for p in ctx.state.hosts["app.example.com"].ports] == [80, 443, 8080]

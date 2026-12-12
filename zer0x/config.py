@@ -228,6 +228,7 @@ class NmapSettings(BaseModel):
     extra_args: list[str] | None = Field(
         default=None,
         validation_alias=AliasChoices("extra_args", "nmap_extra_args"))
+    top_ports: int | None = Field(default=None, ge=1, le=65535)
 
     @model_validator(mode="after")
     def _valid_nmap(self) -> "NmapSettings":
@@ -240,6 +241,23 @@ class NmapSettings(BaseModel):
         return self
 
 
+class PortscanSettings(BaseModel):
+    """Port scanner choice. nmap is primary by default; naabu only
+    when explicitly configured here: {"portscan": {"scanner": "naabu"}}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scanner: str | None = None
+
+    @model_validator(mode="after")
+    def _valid_scanner(self) -> "PortscanSettings":
+        if self.scanner is not None and self.scanner not in ("nmap", "naabu"):
+            raise ValueError(
+                f"portscan.scanner {self.scanner!r}: use 'nmap' (default, "
+                "primary) or 'naabu' (opt-in)")
+        return self
+
+
 class ToolConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -247,6 +265,7 @@ class ToolConfig(BaseModel):
     kiterunner: KiterunnerSettings = Field(default_factory=KiterunnerSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     nmap: NmapSettings = Field(default_factory=NmapSettings)
+    portscan: PortscanSettings = Field(default_factory=PortscanSettings)
     #: Binary name/path overrides per tool, e.g. {"httpx": "httpxz"} when
     #: ProjectDiscovery httpx is installed under another name. Empty/absent
     #: means auto-discovery (alternative names, identity-verified).
@@ -273,6 +292,8 @@ class ToolConfig(BaseModel):
             raw["tools"].pop("_comment", None)
         if isinstance(raw.get("nmap"), dict):
             raw["nmap"].pop("_comment", None)
+        if isinstance(raw.get("portscan"), dict):
+            raw["portscan"].pop("_comment", None)
         return cls.model_validate(raw)
 
     def template(self) -> dict:
@@ -308,6 +329,16 @@ class ToolConfig(BaseModel):
                     "\"--max-retries\", \"1\"]); output/input/script/"
                     "port/target flags are rejected at load. null = "
                     "not set, defaults unchanged."
+                ),
+            },
+            "portscan": {
+                "scanner": None,
+                "_comment": (
+                    "Port scanner: null/nmap = nmap primary (discovery + "
+                    "service versions, --top-ports from nmap.top_ports, "
+                    "default 100; CDN targets 80,443 only). 'naabu' = "
+                    "opt-in naabu discovery + nmap fingerprinting. "
+                    "Builtin connect scan only if nmap is missing."
                 ),
             },
             "tools": {

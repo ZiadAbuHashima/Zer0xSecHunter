@@ -147,8 +147,24 @@ def _write_targets(ctx: StageContext, name: str, hosts: list[str]) -> Path:
     return path
 
 
+#: Browser-like headers for the liveness *recheck* only. The primary probe
+#: stays honest (zer0x UA / httpx default); when a working site answers
+#: 401/403/406/429/503 to that, one recheck the way a browser asks it
+#: decides whether the host is really refusing or just refusing the probe.
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+#: Error statuses worth a browser-header recheck (UA/WAF-shaped refusals).
+#: A distinct 404 is an answer, not a probe refusal, and is not rechecked.
+RECHECK_STATUSES = frozenset({401, 403, 406, 429, 503})
+
+
 def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
-           timeout_s: float | None = None, passive: bool = False):
+           timeout_s: float | None = None, passive: bool = False,
+           headers: dict[str, str] | None = None):
     """One governed GET for a liveness or fingerprint question.
 
     Liveness probes get the short probe timeout (5s), not the 15s crawl
@@ -166,10 +182,14 @@ def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
         params = {}
+    kwargs: dict = {"max_bytes": max_bytes}
     if "timeout_s" in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return method(url, max_bytes=max_bytes, timeout_s=timeout_s)
-    return method(url, max_bytes=max_bytes)
+        kwargs["timeout_s"] = timeout_s
+    if headers and ("extra_headers" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+        kwargs["extra_headers"] = headers
+    return method(url, **kwargs)
 
 
 class ScopeStage:
@@ -622,6 +642,13 @@ class LivenessStage:
             fingerprints = parse_httpx_jsonl(result.stdout_path)
         httpx_ran = result is not None and (_usable(result) or bool(fingerprints))
         missing = [h for h in targets if h.host not in fingerprints]
+        # An httpx error status is not final either: a site that works in
+        # a browser can 403 the httpx probe (UA/TLS fingerprint). Those
+        # hosts get the builtin browser-header recheck before they are
+        # classified http_error and excluded from crawl.
+        recheck = [h for h in targets
+                   if h.host in fingerprints
+                   and fingerprints[h.host].status_code in RECHECK_STATUSES]
         if httpx_ran:
             notes.append(f"httpx returned {len({id(f) for f in fingerprints.values()})} "
                          f"fingerprints for {len(targets)} hosts")
@@ -655,7 +682,7 @@ class LivenessStage:
         # cannot lose the other hosts' answers.
         probed: dict[str, HttpFingerprint | None] = {}
         unchecked: set[str] = set()
-        to_probe = missing if httpx_ran else list(targets)
+        to_probe = (missing + recheck) if httpx_ran else list(targets)
         if to_probe and ctx.fetcher is None:
             unchecked.update(h.host for h in to_probe)
             notes.append(
@@ -666,8 +693,10 @@ class LivenessStage:
         if to_probe:
             if httpx_ran:
                 notes.append(
-                    f"{len(to_probe)} hosts httpx did not answer for were "
-                    "rechecked with the builtin probe (slow-host retry included)")
+                    f"{len(missing)} hosts httpx did not answer for and "
+                    f"{len(recheck)} hosts httpx got a refusal status from "
+                    "were rechecked with the builtin probe "
+                    "(browser-header recheck, slow-host retry included)")
 
             def _probe_host(host: Host):
                 started = time.monotonic()
@@ -710,6 +739,20 @@ class LivenessStage:
         for host in targets:
             fingerprint = fingerprints.get(host.host)
             source_path = ToolPath.EXTERNAL
+            if fingerprint is not None and host.host in probed:
+                retry = probed.get(host.host)
+                if retry is not None and 200 <= retry.status_code < 400:
+                    notes.append(
+                        f"{host.host}: httpx got HTTP {fingerprint.status_code} "
+                        f"but the builtin browser-header recheck got HTTP "
+                        f"{retry.status_code} - probe refusal, host is alive")
+                    fingerprint = retry
+                    source_path = ToolPath.BUILTIN
+                elif retry is not None:
+                    notes.append(
+                        f"{host.host}: httpx HTTP {fingerprint.status_code}, "
+                        f"browser-header recheck HTTP {retry.status_code} - "
+                        "still refusing, classified on the httpx answer")
             if fingerprint is None:
                 fingerprint = probed.get(host.host)
                 source_path = ToolPath.BUILTIN
@@ -802,9 +845,14 @@ class LivenessStage:
         parts = [f"{counts[k]} {k}" for k in order if counts.get(k)]
         parts += [f"{v} {k}" for k, v in sorted(counts.items()) if k not in order]
         checked = http_checked if http_checked is not None else len(targets)
+        detail = [f"{h.host} HTTP {h.http.status_code}"
+                  for h in targets
+                  if h.state in (AssetState.HTTP_ERROR, AssetState.CHALLENGED)
+                  and h.http is not None and h.http.status_code]
+        suffix = ("; " + ", ".join(detail[:5])) if detail else ""
         return (", ".join(parts) + f" of {len(targets)} hosts "
                 f"({checked} HTTP-checked; "
-                "alive = distinct HTTP 2xx/3xx answer)")
+                "alive = distinct HTTP 2xx/3xx answer)" + suffix)
 
     @staticmethod
     def _matches_baseline(fingerprint, baseline) -> bool:
@@ -853,48 +901,83 @@ class LivenessStage:
         return None
 
     def _builtin_probe(self, ctx: StageContext, host: Host, notes: list[str]) -> HttpFingerprint | None:
-        """https then http at the short probe timeout, with one accuracy
-        rule: a scheme that TIMED OUT is retried once at the longer
-        retry timeout, so a slow-but-alive host answering in 6-15s is
-        recovered instead of filtered. A refused scheme is an answer
-        and is never retried - that is what keeps dead hosts fast."""
+        """https and http, preferring a working answer over a refusal.
+
+        Accuracy rules, in order: a 2xx/3xx on either scheme wins (https
+        404 + http 200 is a live site, not an error); a refusal status
+        (401/403/406/429/503) is retried once with browser-like headers,
+        because WAFs commonly 403 the honest probe UA of a site that
+        works fine in a browser; a scheme that TIMED OUT is retried once
+        at the longer retry timeout, so a slow-but-alive host answering
+        in 6-15s is recovered instead of filtered. A refused connection
+        is an answer and is never retried - that is what keeps dead
+        hosts fast. If every answer is an error, the https answer (else
+        http) is returned for classification - never upgraded to alive.
+        """
         profile = ctx.state.profile
         probe_timeout = getattr(profile, "probe_timeout_s", 5.0)
         retry_timeout = profile.probe_retry_timeout_s
         timed_out: list[str] = []
-        for scheme in ("https", "http"):
+        errors: dict[str, HttpFingerprint] = {}
+
+        def attempt(scheme: str, *, headers=None, timeout_s=None):
             url = f"{scheme}://{host.host}"
             try:
-                status, headers, content_type, body = _probe(ctx, url)
+                status, resp_headers, content_type, body = _probe(
+                    ctx, url, timeout_s=timeout_s, headers=headers)
             except BudgetExhausted:
                 raise
             except (urllib.error.URLError, OSError) as exc:
-                if _is_timeout_error(exc):
+                if _is_timeout_error(exc) and timeout_s is None:
                     timed_out.append(scheme)
                     notes.append(
                         f"{host.host}: {scheme} probe timed out at "
                         f"{probe_timeout:.0f}s, retrying at {retry_timeout:.0f}s")
                 else:
                     notes.append(f"{host.host}: {scheme} probe failed ({type(exc).__name__})")
+                return None
+            return fingerprint_from_response(url, status, resp_headers, content_type, body)
+
+        for scheme in ("https", "http"):
+            fingerprint = attempt(scheme)
+            if fingerprint is None:
                 continue
-            return fingerprint_from_response(url, status, headers, content_type, body)
+            if 200 <= fingerprint.status_code < 400:
+                return fingerprint
+            errors[scheme] = fingerprint
+        # Browser-header recheck of refusal statuses only.
+        for scheme in ("https", "http"):
+            first = errors.get(scheme)
+            if first is None or first.status_code not in RECHECK_STATUSES:
+                continue
+            retry = attempt(scheme, headers=BROWSER_HEADERS)
+            if retry is None:
+                continue
+            if 200 <= retry.status_code < 400:
+                notes.append(
+                    f"{host.host}: {scheme} HTTP {first.status_code} to the "
+                    f"probe, HTTP {retry.status_code} with browser headers - "
+                    "probe refusal, host is alive")
+                return retry
+            notes.append(
+                f"{host.host}: {scheme} HTTP {first.status_code} to the "
+                f"probe and HTTP {retry.status_code} with browser headers - "
+                "still refusing")
+            errors[scheme] = retry
         if timed_out and retry_timeout > probe_timeout:
             for scheme in timed_out:
-                url = f"{scheme}://{host.host}"
-                try:
-                    status, headers, content_type, body = _probe(
-                        ctx, url, timeout_s=retry_timeout)
-                except BudgetExhausted:
-                    raise
-                except (urllib.error.URLError, OSError) as exc:
-                    notes.append(
-                        f"{host.host}: {scheme} slow retry also failed "
-                        f"({type(exc).__name__})")
+                fingerprint = attempt(scheme, headers=BROWSER_HEADERS,
+                                      timeout_s=retry_timeout)
+                if fingerprint is None:
                     continue
-                notes.append(
-                    f"{host.host}: slow host recovered on {scheme} retry "
-                    f"at {retry_timeout:.0f}s timeout")
-                return fingerprint_from_response(url, status, headers, content_type, body)
+                if 200 <= fingerprint.status_code < 400 or not errors:
+                    notes.append(
+                        f"{host.host}: slow host recovered on {scheme} retry "
+                        f"at {retry_timeout:.0f}s timeout")
+                    return fingerprint
+        for scheme in ("https", "http"):
+            if scheme in errors:
+                return errors[scheme]
         return None
 
     def _apply(self, ctx: StageContext, host: Host, fingerprint: HttpFingerprint, path: ToolPath) -> None:
@@ -966,11 +1049,16 @@ class LivenessStage:
 
 
 class PortScanStage:
-    """naabu for the port list, nmap for the service behind it.
+    """nmap is the PRIMARY port scanner (operator's original spec).
 
-    `-exclude-cdn` is the one flag that pays for itself: on a CDN-fronted host
-    every open port belongs to the edge, not to the target. The vuln profile is
-    a flag on the profile (`nmap_profile="vuln_opt_in"`), off by default.
+    Default: one bounded, sequential nmap pass per unique IP doing
+    discovery (--top-ports, default 100; CDN targets 80,443 only -
+    every open port on a CDN edge belongs to the edge, not the target)
+    plus service versions (-sV) in the same pass, all A/AAAA addresses.
+    naabu discovery is opt-in only (config portscan.scanner="naabu"),
+    with nmap then fingerprinting the open ports. The builtin connect
+    scan runs only when nmap is missing/fails. The vuln profile is a
+    flag on the profile (`nmap_profile="vuln_opt_in"`), off by default.
     """
 
     name = PipelineStage.PORTSCAN
@@ -1038,6 +1126,32 @@ class PortScanStage:
             is_cdn = exclude_cdn and all(
                 _host_is_cdn(h) for h in target_hosts.get(target, []))
             groups[is_cdn].append(target)
+
+        # --- nmap primary (default) ----------------------------------- #
+        scanner = str(getattr(getattr(getattr(ctx, "tool_config", None),
+                                      "portscan", None), "scanner", None)
+                      or state.profile.port_scanner or "nmap")
+        if scanner != "naabu":
+            artifact = self._nmap_primary(ctx, hosts, notes, groups,
+                                          target_hosts, _scan_targets)
+            if artifact is not None:
+                return artifact
+            # nmap missing/failed everywhere: builtin only, never naabu
+            # silently substituted for the primary scanner.
+            binary = None
+            group_results = []
+            naabu_ports = {}
+            all_usable = False
+            any_timed_out = False
+            used = False
+            builtin_recheck = False
+            coverage_note = (
+                "port coverage: builtin connect scan only (nmap missing/"
+                "failed), ports " + ",".join(str(port) for port in BUILTIN_PORTS)
+                + " per host; any other port was NOT checked")
+            # fall through to the builtin scan + no service versions
+            return self._builtin_only(ctx, hosts, notes, coverage_note,
+                                      _scan_targets)
         naabu_ports: dict[str, list[int]] = {}
         group_results: list = []
         if binary:
@@ -1125,8 +1239,20 @@ class PortScanStage:
                 + ",".join(str(port) for port in BUILTIN_PORTS)
                 + " per host; any other port was NOT checked")
         else:
-            notes.append("naabu did not run: ports came from a connect scan on a short list")
-            _warn(ctx, "[portscan] naabu did not run - builtin connect scan on "
+            # Say WHY: binary missing/unverified is a PATH problem, a
+            # nonzero exit is naabu itself failing (privileges, pcap,
+            # flags) - the operator cannot fix what the line hides.
+            if not binary:
+                reason = "naabu not found/verified on PATH"
+            elif group_results:
+                first = group_results[0]
+                tail = str(getattr(first, "stderr_tail", "") or "").strip()
+                reason = (f"naabu exited {getattr(first, 'exit_code', '?')}"
+                          + (f": {tail[:160]}" if tail else ""))
+            else:
+                reason = "naabu produced no result"
+            notes.append(f"{reason}: ports came from a connect scan on a short list")
+            _warn(ctx, f"[portscan] {reason} - builtin connect scan on "
                        f"{len(BUILTIN_PORTS)} ports only. Check PATH / run zer0x doctor")
             coverage_note = (
                 "port coverage: builtin connect scan only, ports "
@@ -1326,3 +1452,152 @@ class PortScanStage:
             # which ports were actually checked is a coverage fact.
             notes.insert(0, coverage_note)
         return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN, hosts, notes)
+
+    # -- nmap primary / builtin-only paths ------------------------------ #
+
+    def _nmap_primary(self, ctx, hosts, notes, groups, target_hosts,
+                      scan_targets):
+        """Sequential nmap discovery+service per unique IP.
+
+        Returns the finished artifact, or None when nmap is missing or
+        failed on every target (caller falls back to builtin only).
+        CDN-group targets get -p 80,443; others --top-ports (default
+        100, config nmap.top_ports). Partial failure: ports from the
+        targets that answered are kept and named incomplete.
+        """
+        state = ctx.state
+        nmap_binary = binary_for(ctx, "nmap")
+        if not nmap_binary:
+            _warn(ctx, "[portscan] nmap not found/verified on PATH - "
+                       "builtin connect scan only. Check PATH / run zer0x doctor")
+            notes.append("nmap (primary port scanner) not found/verified "
+                         "on PATH: builtin connect scan only")
+            return None
+        from .manifest import redact_command
+
+        top_ports = int(state.profile.nmap_top_ports or 100)
+        answered = 0
+        failed: list[str] = []
+        targets = [(t, True) for t in groups[True]] + \
+                  [(t, False) for t in groups[False]]
+        for done, (target, is_cdn) in enumerate(targets, 1):
+            group_hosts = target_hosts.get(target, [])
+            label = group_hosts[0].host if group_hosts else target
+            _progress(ctx, "portscan", done, len(targets),
+                      f"nmap hosts ({label})")
+            try:
+                resolved = resolve_nmap_args(
+                    [80, 443] if is_cdn else None,
+                    state_profile=state.profile,
+                    config=getattr(getattr(ctx, "tool_config", None),
+                                   "nmap", None),
+                    can_use_raw_sockets=bool(getattr(
+                        ctx.env, "nmap_can_use_raw_sockets", False)))
+            except ValueError as exc:
+                notes.append(f"nmap did not run: {exc}")
+                _warn(ctx, f"[portscan] nmap did not run: {exc}")
+                return None
+            if done == 1:
+                notes.append(resolved.describe())
+                notes.append(
+                    "port scanner: nmap primary (discovery + service "
+                    f"versions, --top-ports {top_ports}"
+                    + (", CDN targets 80,443 only" if groups[True] else "")
+                    + "); naabu is opt-in via config portscan.scanner")
+            out = ctx.workdir / f"nmap-{target.replace(':', '_')}.xml"
+            argv = [nmap_binary, *resolved.args, "-oX", str(out), target]
+            notes.append(f"nmap command for {label}: {redact_command(argv)}")
+            try:
+                result = _run_tool(ctx, argv, host=label, timeout_s=180.0)
+            except Exception as exc:
+                failed.append(target)
+                notes.append(f"nmap failed on {label} ({type(exc).__name__})")
+                continue
+            if not _usable(result):
+                tail = str(getattr(result, "stderr_tail", "") or "").strip()
+                failed.append(target)
+                timed_out = getattr(result, "exit_code", 0) == 124
+                notes.append(
+                    (f"nmap timed out on {label}" if timed_out else
+                     f"nmap exited {getattr(result, 'exit_code', '?')} on {label}")
+                    + (f": {tail[:160]}" if tail else "")
+                    + "; keeping ports already known for this host")
+                continue
+            answered += 1
+            parsed = parse_nmap_xml(out if out.is_file() else None)
+            findings = [f for host_findings in parsed.values()
+                        for f in host_findings]
+            for host in group_hosts:
+                by_port = {f.port: f for f in host.ports}
+                for finding in findings:
+                    by_port[finding.port] = finding.model_copy()
+                host.ports = [by_port[port] for port in sorted(by_port)]
+                ctx.store.upsert_host(host)
+        if not answered:
+            _warn(ctx, "[portscan] nmap failed on every target - "
+                       "builtin connect scan only")
+            return None
+        state.tool_paths[PipelineStage.PORTSCAN.value] = ToolPath.EXTERNAL.value
+        coverage = (
+            f"port coverage: nmap primary, --top-ports {top_ports} with "
+            "service versions per unique IP (all A/AAAA)"
+            + (f", 80,443 only on {len(groups[True])} CDN target(s)"
+               if groups[True] else "")
+            + "; a port outside the scanned set was NOT checked")
+        if failed:
+            coverage = ("port coverage INCOMPLETE: " + coverage +
+                        f"; nmap failed on {len(failed)} target(s): "
+                        + ", ".join(failed))
+            _warn(ctx, f"[portscan] nmap failed on {len(failed)} "
+                       "target(s) - coverage incomplete, see report")
+        notes.insert(0, coverage)
+        return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN,
+                           hosts, notes)
+
+    def _builtin_only(self, ctx, hosts, notes, coverage_note, scan_targets):
+        """Builtin connect scan when nmap is missing/failed. No naabu
+        substitution: naabu runs only when explicitly configured."""
+        state = ctx.state
+        addresses = sorted({t for h in hosts for t in scan_targets(h)})
+        if state.scope.fixture_mode:
+            addresses = sorted({h.host.split(":")[0] for h in hosts})
+
+        def _scan(address: str):
+            started = time.monotonic()
+            try:
+                ports = tcp_scan(
+                    address, timeout_s=state.profile.tcp_timeout_s,
+                    recheck_timeout_s=state.profile.tcp_recheck_timeout_s)
+                return address, sorted(ports), "", time.monotonic() - started
+            except Exception as exc:
+                return address, [], type(exc).__name__, time.monotonic() - started
+
+        scanned: dict[str, tuple] = {}
+        if addresses:
+            with ThreadPoolExecutor(max_workers=min(10, len(addresses))) as pool:
+                futures = {pool.submit(_scan, a): a for a in addresses}
+                for done, future in enumerate(as_completed(futures), 1):
+                    address = futures[future]
+                    try:
+                        outcome = future.result()
+                    except Exception as exc:
+                        outcome = (address, [], type(exc).__name__, 0.0)
+                    scanned[address] = outcome
+                    _progress(ctx, "portscan", done, len(addresses),
+                              f"addresses scanned ({address} {outcome[3]:.1f}s)")
+        for host in hosts:
+            targets = ([host.host.split(":")[0]] if state.scope.fixture_mode
+                       else scan_targets(host))
+            ports: set[int] = set()
+            for address in targets:
+                ports.update(scanned.get(address, (address, [], "", 0.0))[1])
+            known = {finding.port for finding in host.ports}
+            for port in sorted(ports):
+                if port not in known:
+                    host.ports.append(PortFinding(port=port))
+            host.ports.sort(key=lambda finding: finding.port)
+            ctx.store.upsert_host(host)
+        state.tool_paths[PipelineStage.PORTSCAN.value] = ToolPath.BUILTIN.value
+        notes.insert(0, coverage_note)
+        return Artifact.of(ArtifactKind.PORTS, PipelineStage.PORTSCAN,
+                           hosts, notes)

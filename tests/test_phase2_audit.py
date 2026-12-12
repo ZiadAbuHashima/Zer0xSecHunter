@@ -301,6 +301,7 @@ def test_point9_cdn_and_non_cdn_groups_in_one_run(tmp_path, monkeypatch):
                        env=Environment(), workdir=tmp_path,
                        tool_binaries={"naabu": "naabu", "nmap": ""})
     monkeypatch.setattr(stages_recon, "tcp_scan", lambda *a, **k: [])
+    state.profile.port_scanner = "naabu"  # opt-in path (point 9 groups)
     artifact = stages_recon.PortScanStage().run(ctx)
 
     assert len(calls) == 2

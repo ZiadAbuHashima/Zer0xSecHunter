@@ -1,9 +1,11 @@
-"""Portscan must never freeze the operator's machine.
+"""nmap is the PRIMARY port scanner, bounded so it never freezes Kali.
 
-Regression tests for the Kali crash: nmap was invoked with no `-p`, so it
-scanned its default top-1000 ports with -sV on top of discovery we had
-already done, and the loop broke after the first host and applied that
-one result to every host.
+Operator's original spec, restored: nmap does discovery + service
+versions by default (--top-ports 100, never the default top-1000,
+sequential per unique IP, --host-timeout). naabu is opt-in only.
+Regression context: an unbounded nmap once froze Kali in a VM, and a
+later design demoted nmap to fingerprinting naabu's ports - when naabu
+did not run, only a builtin 15-port scan remained.
 """
 
 import io
@@ -113,7 +115,7 @@ def make_ctx(tmp_path, monkeypatch, *, hosts, tools):
         env=Environment(),
         workdir=tmp_path,
         console=Console(stream=stream, color=False),
-        # naabu absent (ports are preset), nmap present under its own name.
+        # nmap primary by default; naabu absent and not configured.
         tool_binaries={"naabu": "", "nmap": "nmap"},
     )
     return ctx, stream
@@ -164,16 +166,17 @@ def test_nmap_per_host_exact_ports_and_own_services(tmp_path, monkeypatch):
 
     artifact = PortScanStage().run(ctx)
 
-    # One call per host WITH open ports; the port-less host gets none.
+    # nmap primary: one sequential discovery+service call per host/IP,
+    # bounded --top-ports 100 (never nmap's default top-1000), even for
+    # the host with no preset ports - discovery is nmap's job now.
     assert [call[-1] for call in tools.calls] == [
-        "app.example.com", "ssh.example.com",
+        "app.example.com", "bare.example.com", "ssh.example.com",
     ]
-    first, second = tools.calls
-    assert first[first.index("-p") + 1] == "80,443"
-    assert second[second.index("-p") + 1] == "22"
     for call in tools.calls:
-        assert "-Pn" in call
+        assert call[call.index("--top-ports") + 1] == "100"
+        assert "-Pn" in call and "-sV" in call
         assert call[call.index("--host-timeout") + 1] == "60s"
+    assert any("nmap primary" in note for note in artifact.notes)
     # Each host carries ITS OWN parsed services, not the first host's.
     app = {p.port: p for p in ctx.state.hosts["app.example.com"].ports}
     ssh = {p.port: p for p in ctx.state.hosts["ssh.example.com"].ports}
@@ -181,10 +184,8 @@ def test_nmap_per_host_exact_ports_and_own_services(tmp_path, monkeypatch):
     assert ssh[22].service == "ssh" and ssh[22].product == "OpenSSH"
     assert ctx.state.hosts["bare.example.com"].ports == []
     assert artifact.count == 3
-    # Live progress names the host and its port count.
     out = stream.getvalue()
-    assert "[portscan] 1/2 nmap hosts (app.example.com, 2 ports)" in out
-    assert "[portscan] 2/2 nmap hosts (ssh.example.com, 1 ports)" in out
+    assert "[portscan] 1/3 nmap hosts (app.example.com)" in out
 
 
 def test_nmap_timeout_keeps_ports_and_stage_completes(tmp_path, monkeypatch):
@@ -207,9 +208,9 @@ def test_nmap_timeout_keeps_ports_and_stage_completes(tmp_path, monkeypatch):
     assert app.ports[0].service == "http-proxy"  # later hosts still run
     assert any(
         "nmap timed out on slow.example.com" in note
-        and "keeping 2 open ports" in note
         for note in artifact.notes
     )
+    assert any("INCOMPLETE" in note for note in artifact.notes)
 
 
 def test_nmap_failure_keeps_ports_and_stage_completes(tmp_path, monkeypatch):
@@ -250,3 +251,34 @@ def test_tcp_scan_total_sockets_capped_across_hosts(monkeypatch):
         ))
     assert results == [[]] * 10
     assert peak <= recon.TCP_SCAN_MAX_SOCKETS
+
+
+def test_naabu_not_used_by_default_even_when_present(tmp_path, monkeypatch):
+    hosts = [alive("app.example.com")]
+    tools = FakeNmap(tmp_path, {"app.example.com": {443: ("https", "nginx", "1.24")}})
+    ctx, _ = make_ctx(tmp_path, monkeypatch, hosts=hosts, tools=tools)
+    ctx.tool_binaries = {"naabu": "naabu", "nmap": "nmap"}
+    PortScanStage().run(ctx)
+    assert tools.calls and all(c[0] == "nmap" for c in tools.calls)
+
+
+def test_nmap_missing_builtin_only_no_naabu_substitution(tmp_path, monkeypatch):
+    hosts = [alive("app.example.com")]
+    tools = FakeNmap(tmp_path, {})
+    ctx, stream = make_ctx(tmp_path, monkeypatch, hosts=hosts, tools=tools)
+    ctx.tool_binaries = {"naabu": "naabu", "nmap": ""}
+    artifact = PortScanStage().run(ctx)
+    assert tools.calls == []  # neither nmap nor naabu invoked
+    assert any("builtin connect scan only" in n for n in artifact.notes)
+    assert "nmap not found" in stream.getvalue()
+
+
+def test_cdn_target_scanned_80_443_only(tmp_path, monkeypatch):
+    host = alive("cdn.example.com")
+    host.cdn = "cloudflare"
+    tools = FakeNmap(tmp_path, {"cdn.example.com": {443: ("https", "cloudflare", "")}})
+    ctx, _ = make_ctx(tmp_path, monkeypatch, hosts=[host], tools=tools)
+    PortScanStage().run(ctx)
+    call = tools.calls[0]
+    assert call[call.index("-p") + 1] == "80,443"
+    assert "--top-ports" not in call

@@ -201,13 +201,16 @@ def test_portscan_stage_uses_config_and_records_settings(tmp_path, monkeypatch):
     artifact = PortScanStage().run(ctx)
     assert len(fake.calls) == 1
     argv = fake.calls[0]
+    # nmap primary discovery: same profile/extra args, --top-ports 100
+    # instead of a preset -p list.
     assert argv[1:-3] == nmap_service_args([80, 443], profile="service",
-                                           extra_args=["-T4"])
+                                           extra_args=["-T4"])[:-2] + \
+        ["--top-ports", "100"]
     notes = "\n".join(artifact.notes)
     assert "nmap settings: profile=service extra_args=-T4 " \
            "source=config.json nmap" in notes
     assert "nmap command for example.com: nmap " in notes
-    assert "--version-intensity 7" in notes and "-p 80,443" in notes
+    assert "--version-intensity 7" in notes and "--top-ports 100" in notes
     # Manifest invocation record carries the actual command too.
     assert invocations and invocations[0]["tool"] == "nmap"
     assert "--version-intensity 7" in invocations[0]["command"]
@@ -217,7 +220,9 @@ def test_portscan_stage_uses_config_and_records_settings(tmp_path, monkeypatch):
 def test_portscan_stage_default_command_unchanged(tmp_path, monkeypatch):
     ctx, fake, _inv = _portscan_ctx(tmp_path, monkeypatch)
     artifact = PortScanStage().run(ctx)
-    assert fake.calls[0][1:-3] == DEFAULT_ARGS
+    # Default = nmap primary discovery: historical bounded flags with
+    # --top-ports 100 in place of the old preset -p list.
+    assert fake.calls[0][1:-3] == DEFAULT_ARGS[:-2] + ["--top-ports", "100"]
     assert any("profile=safe" in note and "source=default" in note
                for note in artifact.notes)
 
