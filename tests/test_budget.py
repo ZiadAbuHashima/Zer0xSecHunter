@@ -27,6 +27,6 @@ def test_host_cap():
 
 def test_defaults_are_the_measured_ones():
     b = Budgets()
-    assert (b.rps_per_host, b.global_rps, b.global_concurrency) == (2.0, 50.0, 50)
-    assert (b.shallow_pages_per_host, b.deep_pages_per_host) == (25, 150)
+    assert (b.rps_per_host, b.global_rps, b.global_concurrency) == (10.0, 50.0, 50)
+    assert (b.shallow_pages_per_host, b.deep_pages_per_host) == (0, 0)  # no page cap
     assert b.max_hosts_crawl == 200

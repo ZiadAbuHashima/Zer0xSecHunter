@@ -195,6 +195,39 @@ def _probe(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
     return method(url, **kwargs)
 
 
+def _probe_meta(ctx: StageContext, url: str, *, max_bytes: int = 400_000,
+                timeout_s: float | None = None,
+                headers: dict[str, str] | None = None):
+    """(tuple, Response|None): redirect final_url/chain/error included.
+
+    Liveness must classify the FINAL destination. The tuple shape
+    discards final_url, which is how a bare 301 read as alive even
+    when it pointed at a dead/external target.
+    """
+    fetcher = ctx.fetcher
+    if fetcher is None:
+        raise RuntimeError("no fetcher configured")
+    if timeout_s is None:
+        timeout_s = getattr(ctx.state.profile, "probe_timeout_s", 5.0)
+    fetch_response = getattr(fetcher, "fetch_response", None)
+    if callable(fetch_response):
+        kwargs: dict = {"kind": "probe", "max_bytes": max_bytes}
+        try:
+            params = inspect.signature(fetch_response).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "timeout_s" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["timeout_s"] = timeout_s
+        if headers and ("extra_headers" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+            kwargs["extra_headers"] = headers
+        response = fetch_response(url, **kwargs)
+        return response.as_tuple(), response
+    return _probe(ctx, url, max_bytes=max_bytes, timeout_s=timeout_s,
+                  headers=headers), None
+
+
 class ScopeStage:
     """Validates the run before a single packet leaves: permission, scope, budgets."""
 
@@ -649,9 +682,17 @@ class LivenessStage:
         # a browser can 403 the httpx probe (UA/TLS fingerprint). Those
         # hosts get the builtin browser-header recheck before they are
         # classified http_error and excluded from crawl.
+        # httpx does not follow redirects here: a 301 fingerprint says
+        # nothing about the destination. Every 3xx gets the builtin
+        # governed probe, which follows in-scope hops and records the
+        # final URL/status - classification is on the final answer.
         recheck = [h for h in targets
                    if h.host in fingerprints
-                   and fingerprints[h.host].status_code in RECHECK_STATUSES]
+                   and (fingerprints[h.host].status_code in RECHECK_STATUSES
+                        or 300 <= fingerprints[h.host].status_code < 400
+                        or (200 <= fingerprints[h.host].status_code < 300
+                            and fingerprints[h.host].content_length == 0
+                            and not fingerprints[h.host].title))]
         if httpx_ran:
             notes.append(f"httpx returned {len({id(f) for f in fingerprints.values()})} "
                          f"fingerprints for {len(targets)} hosts")
@@ -697,7 +738,7 @@ class LivenessStage:
             if httpx_ran:
                 notes.append(
                     f"{len(missing)} hosts httpx did not answer for and "
-                    f"{len(recheck)} hosts httpx got a refusal status from "
+                    f"{len(recheck)} hosts httpx got a refusal/redirect status from "
                     "were rechecked with the builtin probe "
                     "(browser-header recheck, slow-host retry included)")
 
@@ -744,11 +785,24 @@ class LivenessStage:
             source_path = ToolPath.EXTERNAL
             if fingerprint is not None and host.host in probed:
                 retry = probed.get(host.host)
-                if retry is not None and 200 <= retry.status_code < 400:
+                if retry is not None and 200 <= retry.status_code < 300 \
+                        and retry.content_length != 0:
                     notes.append(
                         f"{host.host}: httpx got HTTP {fingerprint.status_code} "
-                        f"but the builtin browser-header recheck got HTTP "
-                        f"{retry.status_code} - probe refusal, host is alive")
+                        f"but the builtin recheck reached HTTP "
+                        f"{retry.status_code} at {retry.final_url or retry.url} "
+                        "- final destination is alive")
+                    fingerprint = retry
+                    source_path = ToolPath.BUILTIN
+                elif retry is not None and 300 <= fingerprint.status_code < 400:
+                    # Redirect verdict: the final destination decides.
+                    # 301 -> dead/error/external is NOT alive/crawlable.
+                    notes.append(
+                        f"{host.host}: HTTP {fingerprint.status_code} redirect "
+                        f"resolved to HTTP {retry.status_code} at "
+                        f"{retry.final_url or retry.url}"
+                        + (f" ({retry.redirect_error})" if retry.redirect_error else "")
+                        + " - not alive for crawl")
                     fingerprint = retry
                     source_path = ToolPath.BUILTIN
                 elif retry is not None:
@@ -887,7 +941,7 @@ class LivenessStage:
         suffix = ("; " + ", ".join(detail[:5])) if detail else ""
         return (", ".join(parts) + f" of {len(targets)} hosts "
                 f"({checked} HTTP-checked; "
-                "alive = distinct HTTP 2xx/3xx answer)" + suffix)
+                "alive = distinct final HTTP 2xx answer)" + suffix)
 
     @staticmethod
     def _matches_baseline(fingerprint, baseline) -> bool:
@@ -899,9 +953,17 @@ class LivenessStage:
         # httpx and builtin hashes can differ on truncated/dynamic
         # bodies; identical status + title + server is the same
         # generic page. An empty title proves nothing.
+        if (fingerprint.title and fingerprint.title == baseline.title
+                and (fingerprint.server or "") == (baseline.server or "")):
+            return True
+        # Title-less generic page: identical size + server + type as
+        # the answer for a name that cannot exist is the same page.
         return bool(
-            fingerprint.title and fingerprint.title == baseline.title
-            and (fingerprint.server or "") == (baseline.server or ""))
+            fingerprint.content_length > 0
+            and fingerprint.content_length == baseline.content_length
+            and (fingerprint.server or "") == (baseline.server or "")
+            and (fingerprint.content_type or "") == (baseline.content_type or "")
+            and (fingerprint.title or "") == (baseline.title or ""))
 
     def _http_wildcard_baseline(self, ctx, targets, notes):
         """What does a name that cannot exist answer over HTTP?
@@ -914,7 +976,10 @@ class LivenessStage:
         """
         state = ctx.state
         if (state.scope.fixture_mode or state.scope.scope_only
-                or ctx.fetcher is None or len(targets) < 2):
+                or ctx.fetcher is None
+                or all(h.host == state.scope.apex_host for h in targets)):
+            # Apex-only: no wildcard question to answer, and probing
+            # a random label would only add a slow DNS timeout.
             return None
         import uuid
 
@@ -958,7 +1023,7 @@ class LivenessStage:
         def attempt(scheme: str, *, headers=None, timeout_s=None):
             url = f"{scheme}://{host.host}"
             try:
-                status, resp_headers, content_type, body = _probe(
+                (status, resp_headers, content_type, body), response = _probe_meta(
                     ctx, url, timeout_s=timeout_s, headers=headers)
             except BudgetExhausted:
                 raise
@@ -971,14 +1036,24 @@ class LivenessStage:
                 else:
                     notes.append(f"{host.host}: {scheme} probe failed ({type(exc).__name__})")
                 return None
-            return fingerprint_from_response(url, status, resp_headers, content_type, body)
+            return fingerprint_from_response(
+                url, status, resp_headers, content_type, body,
+                final_url=str(getattr(response, "final_url", "") or url),
+                redirect_chain=tuple(getattr(response, "redirect_chain", ()) or ()),
+                redirect_error=str(getattr(response, "redirect_error", "") or ""))
 
         for scheme in ("https", "http"):
             fingerprint = attempt(scheme)
             if fingerprint is None:
                 continue
-            if 200 <= fingerprint.status_code < 400:
+            if 200 <= fingerprint.status_code < 300 \
+                    and fingerprint.content_length != 0:
                 return fingerprint
+            if 200 <= fingerprint.status_code < 300:
+                notes.append(
+                    f"{host.host}: {scheme} HTTP {fingerprint.status_code} "
+                    "with an empty body - not a working site, checking "
+                    "the other scheme")
             errors[scheme] = fingerprint
         # Browser-header recheck of refusal statuses only.
         for scheme in ("https", "http"):
@@ -988,7 +1063,7 @@ class LivenessStage:
             retry = attempt(scheme, headers=BROWSER_HEADERS)
             if retry is None:
                 continue
-            if 200 <= retry.status_code < 400:
+            if 200 <= retry.status_code < 300 and retry.content_length != 0:
                 notes.append(
                     f"{host.host}: {scheme} HTTP {first.status_code} to the "
                     f"probe, HTTP {retry.status_code} with browser headers - "
@@ -1005,7 +1080,8 @@ class LivenessStage:
                                       timeout_s=retry_timeout)
                 if fingerprint is None:
                     continue
-                if 200 <= fingerprint.status_code < 400 or not errors:
+                if (200 <= fingerprint.status_code < 300
+                        and fingerprint.content_length != 0) or not errors:
                     notes.append(
                         f"{host.host}: slow host recovered on {scheme} retry "
                         f"at {retry_timeout:.0f}s timeout")
@@ -1040,8 +1116,18 @@ class LivenessStage:
             body_markers=fingerprint.body_markers,
             body=fingerprint.title,
         )
+        # Classify the FINAL destination only. 2xx final = alive.
+        # 4xx/5xx (incl. 400) never alive/crawlable. An unfollowed or
+        # out-of-scope/external redirect (status still 3xx) is not a
+        # working host either - katana on it only fails.
+        if not fingerprint.final_url:
+            fingerprint.final_url = fingerprint.url
+        if not fingerprint.final_status_code:
+            fingerprint.final_status_code = fingerprint.status_code
         target = AssetState.ALIVE
-        reason = f"HTTP {fingerprint.status_code}"
+        reason = (f"HTTP {fingerprint.status_code}"
+                  + (f" final {fingerprint.final_url}"
+                     if fingerprint.final_url != fingerprint.url else ""))
         if assessment.classification in ("confirmed", "probable", "possible"):
             host.challenge = assessment.to_record()
         if assessment.classification in ("confirmed", "probable"):
@@ -1054,9 +1140,28 @@ class LivenessStage:
                       "- host is up, WAF is refusing the tool")
         elif fingerprint.status_code >= 400:
             # 4xx/5xx: the server answered, but this host is not a
-            # working site. Calling a generic 404/403 ALIVE is how
-            # 7 dead names read as "9 working" and got fed to crawl.
+            # working site. Calling a generic 400/404/403 ALIVE is how
+            # dead names read as working and got fed to katana.
             target = AssetState.HTTP_ERROR
+            reason = (f"HTTP {fingerprint.status_code} final "
+                      f"{fingerprint.final_url} - not alive for crawl")
+        elif 300 <= fingerprint.status_code < 400:
+            target = AssetState.HTTP_ERROR
+            reason = (f"HTTP {fingerprint.status_code} redirect not "
+                      f"resolved to a working final destination "
+                      f"({fingerprint.redirect_error or 'unfollowed'}; "
+                      f"location={fingerprint.location or fingerprint.final_url}) "
+                      "- not alive for crawl")
+        elif 200 <= fingerprint.status_code < 300 \
+                and fingerprint.content_length == 0 and not fingerprint.title:
+            # 200/204 with no body at all: something answered, but
+            # there is no site to crawl - katana on it finds nothing
+            # and the alive count lies. Recorded, portscanned, not
+            # crawled.
+            target = AssetState.HTTP_ERROR
+            reason = (f"HTTP {fingerprint.status_code} with an empty "
+                      f"body at {fingerprint.final_url} - no content, "
+                      "not alive for crawl")
         elif fingerprint.status_code == 0:
             target = AssetState.FILTERED
             reason = "no HTTP status in the answer"

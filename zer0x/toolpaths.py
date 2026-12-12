@@ -103,10 +103,18 @@ def logical_name(binary: str) -> str:
     return base
 
 
-def _version_output(path: str, runner=None) -> str:
+#: Documented version probe per tool: ProjectDiscovery tools take
+#: `-version`; nmap takes `--version`/`-V`; subzy's is the `version`
+#: subcommand (PentestPad/subzy README). Probing subzy/nmap with
+#: `-version` only ever read their error/help text.
+_VERSION_PROBE = {"nmap": ["--version"], "subzy": ["version"]}
+
+
+def _version_output(path: str, runner=None, logical: str = "") -> str:
     run = runner or subprocess.run
+    probe = _VERSION_PROBE.get(logical, ["-version"])
     try:
-        proc = run([path, "-version"], capture_output=True, text=True, timeout=25)
+        proc = run([path, *probe], capture_output=True, text=True, timeout=25)
     except Exception:
         return ""
     return ((getattr(proc, "stdout", "") or "") + "\n" + (getattr(proc, "stderr", "") or "")).strip()
@@ -120,7 +128,7 @@ def _check_candidate(logical: str, candidate: str, *, which, runner) -> dict | N
     if "/" in candidate and not Path(candidate).exists():
         return {"binary": candidate, "path": "", "version": "", "ok": False,
                 "note": f"{candidate} does not exist"}
-    blob = _version_output(path, runner)
+    blob = _version_output(path, runner, logical)
     found = VERSION_RE.search(blob)
     version = found.group(1) if found else ""
     ok = _verified(logical, blob)

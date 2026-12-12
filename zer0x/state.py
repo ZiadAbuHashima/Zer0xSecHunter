@@ -298,6 +298,15 @@ class HttpFingerprint(_Model):
     cookie_names: list[str] = Field(default_factory=list)
     body_markers: list[str] = Field(default_factory=list)
     location: str = ""
+    #: Final destination after followed redirects. Liveness classifies
+    #: THIS, never a bare 301: a redirect to a dead/error/external
+    #: target is not a working host for crawl.
+    final_url: str = ""
+    final_status_code: int = 0
+    redirect_error: str = ""
+    #: Body size of the final answer; -1 = unknown (older rows).
+    #: A 2xx with 0 bytes is not a working site for crawl.
+    content_length: int = -1
     observed_at: datetime = Field(default_factory=utcnow)
 
 
@@ -987,9 +996,12 @@ class Budgets(_Model):
     """
 
     max_hosts_crawl: int = 200
-    shallow_pages_per_host: int = 25     # every live host
-    deep_pages_per_host: int = 150       # only hosts that showed a signal
-    rps_per_host: float = 2.0            # politeness per host for governed fetches
+    shallow_pages_per_host: int = 0      # 0 = no page cap (chunked ingest keeps all)
+    deep_pages_per_host: int = 0         # 0 = no page cap
+    rps_per_host: float = 10.0           # governed fetches per host: 2 rps made
+    # JS harvest/form re-reads of a few hundred crawled pages take minutes
+    # (live run: js 97s, api 36s) while katana already crawled the same
+    # host at 20 rps. Adaptive backoff still halves on 429/503.
     crawl_rps_per_host: float = 20.0     # katana crawl rate: 2 rps made a
     # 16k-URL site take hours. 20 rps with -c 10 and -mrs 4MiB bounds
     # in-flight response RAM at ~40MiB, no -jsl, output streamed to
@@ -1059,14 +1071,14 @@ class ScanProfile(_Model):
     headless_attempts_per_host: int = 1   # one browser try per challenged host
     max_headless_attempts: int = 5        # and never more than this in a whole run
     headless_timeout_s: int = 60
-    headless_page_cap: int = 20
+    headless_page_cap: int = 0  # 0 = no page cap
     max_js_per_host: int = 40            # retained for compatibility; the JS stage now
                                           # reads EVERY bundle (no cap) — see stages.JsAnalysisStage
     max_js_candidates_per_host: int = 60 # strings per host that the AI may adjudicate
     js_max_bytes: int = 8_000_000        # per file, one bundle in RAM; 2MB lost the tail
     # (endpoints/secrets) of large Next.js chunks - truncation is noted, never silent
     max_spec_probes_per_host: int = 9    # /openapi.json, /swagger.json, /api-docs
-    max_form_pages_per_host: int = 20    # pages fetched to look for API forms
+    max_form_pages_per_host: int = 0     # 0 = all collected pages (forms/API links)
     frugal: bool = False                 # bigger batches, no prose pass: fewer model calls per run
     ai_single_shot: bool = False         # defer every model decision to one end-of-run conversation
     api_active: bool = True              # one read-only probe per endpoint; the operator asked for it

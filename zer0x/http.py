@@ -325,7 +325,8 @@ class GovernedClient:
     def fetch_response(self, url: str, *, kind: str = "probe",
                        max_bytes: int | None = None,
                        timeout_s: float | None = None,
-                       auth: bool = True) -> Response:
+                       auth: bool = True,
+                       extra_headers: dict[str, str] | None = None) -> Response:
         """Like the tuple methods, but returns the full Response so the
         caller can record truncation / redirect metadata.  Budget charging
         matches the kind (`page` costs a page, `api` costs a probe)."""
@@ -333,18 +334,19 @@ class GovernedClient:
             host = self._host(url)
             self._charge(lambda: self.budget.take_page(host))
             return self._get(url, purpose="page", max_bytes=max_bytes,
-                             timeout_s=timeout_s)
+                             timeout_s=timeout_s, extra_headers=extra_headers)
         if kind == "api":
             self._charge(lambda: self.budget.take_api_probe())
             return self._get(url, purpose="api", max_bytes=max_bytes,
-                             timeout_s=timeout_s)
+                             timeout_s=timeout_s, extra_headers=extra_headers)
         if kind == "passive":
             if self._host(url) not in self.PASSIVE_HOSTS:
                 raise ScopeRefusal(url, "passive_host_not_allowlisted")
             return self._get(url, purpose="passive", max_bytes=max_bytes,
                              timeout_s=timeout_s, passive=True)
         return self._get(url, purpose=kind, max_bytes=max_bytes,
-                         timeout_s=timeout_s, auth=auth)
+                         timeout_s=timeout_s, auth=auth,
+                         extra_headers=extra_headers)
 
     # -- internals ------------------------------------------------------ #
 

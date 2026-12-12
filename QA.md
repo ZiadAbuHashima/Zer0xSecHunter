@@ -1506,3 +1506,98 @@ them, so an interrupted slow crawl keeps what it found. Tests:
 normal-first invocation order, challenged normal-success never
 headless, run-cap at retry, incremental preserve mid-run, runner
 progress + no-timeout-kill on a slow process.
+
+## v1.14.0 — redirect-final liveness, manual-katana crawl, no page budget (2026-12-12)
+
+Live -s critique: 201 hosts, 3 alive, crawl truncated at page budget,
+js_analysis/api_discovery 0; hosts answering 400/301 treated alive and
+katana then failed; manual plain katana crawled fine.
+
+Root causes: (1) httpx does not follow redirects, so a bare 301 was
+ALIVE without checking the destination; builtin probe tuple discarded
+final_url/chain. (2) Ingest page caps 25 shallow/150 deep (+budget
+take_page charged by pre-crawl fetches) truncated kept pages at a few
+hundred URLs; katana excess flags (-fs fqdn, -mrs, -retry 0,
+-xhr-extraction, -p 1) diverged from working manual katana.
+(3) JS bucketed by .js suffix only (content-type bundles became
+pages); JS artifact count was secrets, so "0 items" hid bundles read.
+
+Fixes: every httpx 3xx gets governed builtin recheck following
+in-scope hops; HttpFingerprint final_url/final_status_code/
+redirect_chain/redirect_error recorded; ALIVE = distinct final 2xx
+only, 4xx/5xx incl. 400 and unresolved/external redirects =
+http_error, never crawled. Katana normal args close to manual:
+depth 3, -jc always, -fs rdn, rate/concurrency bounds, -timeout 10,
+-ob/-or; excess flags removed; seed = final_url. Page budgets
+default 0 = unlimited, chunked ingest keeps all rows (explicit
+positive cap still bounds + reported). JS by suffix or javascript
+content-type; JS/API/crawl stage summaries report real counts.
+
+Tests: tests/test_redirect_liveness_crawl.py (8: 301->dead,
+301->alive, 301 external, 400, httpx 301 recheck, katana args,
+600-page chunk continuation, crawl JS -> js_analysis).
+
+### v1.14 addendum — false-alive audit + external-tool command audit
+
+Alive paths audited: httpx fingerprint acceptance, builtin probe,
+browser recheck, redirect final, wildcard baseline, possible-WAF
+crawl attempt, delta/discovered hosts. Found+fixed: empty-body
+2xx (200/204, no title) counted ALIVE via httpx and builtin
+first-scheme win; wildcard baseline skipped with <2 targets and
+missed title-less generic pages. Now ALIVE = final distinct 2xx
+with real content; empty 2xx = http_error with reason (still
+portscanned, never crawled); https-empty + http-content = alive;
+baseline runs for any target count and matches identical
+size+server+content-type. Possible-WAF path unchanged and correct:
+only HTTP_ERROR 403/429/503 with known-provider possible record,
+bounded normal katana then headless retry, never counted alive;
+generic 400/404 never gets it. Delta hosts re-enter resolve+
+liveness (_apply) before any crawl.
+
+Tool commands vs official docs (ProjectDiscovery READMEs,
+assetnote/kiterunner, PentestPad/subzy, checked 2026-12-12):
+- subfinder `-d <apex> -silent -json` — documented, unchanged.
+- dnsx `-silent -json -a -aaaa -cname -resp -auto-wildcard -wt N
+  -l <file>` — documented; removed redundant `-t 100` (default).
+- httpx `-l <file> -silent -json -status-code -title -tech-detect
+  -web-server -cdn -hash sha256 -favicon -cname -threads 50
+  -timeout N [-rl N]` + ADDED documented `-location
+  -content-length`. No `-follow-redirects` (would follow external
+  redirects before scope gate; governed builtin resolves final)
+  and no `-mc/-fc` (would hide 400/403 classification evidence).
+- katana `-u <seed> -silent -jsonl -d 3 -fs rdn -rl 20 -c 10
+  -timeout 10 -ob -or -jc` — documented standard; `-fs rdn` is
+  katana's own default, `-jc` always, `-kf` off (pre-crawl ingests
+  robots/sitemap; -kf fed earlier OOM), headless `-hl -no-sandbox
+  -jc` only after normal katana blocked.
+- nmap `--open -sV --version-light -T3 --max-retries 2
+  --host-timeout <300s discovery/60s fingerprint>
+  --max-parallelism 10 --top-ports 1000|-p <open> -oX <file>
+  <target>`, no `-Pn` — documented, unchanged.
+- naabu (opt-in only) `-silent -json -top-ports 100|-p 80,443
+  -exclude-cdn -rate 1000 -c 25 -list <file>` — documented.
+- kiterunner FIXED: was `kr scan <target> -w <list> -o json
+  --delay Nms -q -m GET` — `-m` does not exist, kr exited
+  unknown-flag every run. Now `.kite` -> `kr scan`, plain `.txt`
+  -> `kr brute` (documented modes), `--force-method` only for a
+  single non-GET method.
+- subzy `run --targets <file> --hide_fails --concurrency 10
+  --timeout 10` — documented, unchanged.
+- Version probes FIXED: nmap `--version`, subzy `version`
+  subcommand (was `-version` for everything = error/help text);
+  ProjectDiscovery tools keep documented `-version`.
+- waybackurls/gau `<host>` positional and searchsploit
+  `--json <term>` — documented forms, unchanged.
+
+Tests added: empty-200 not alive, empty-https/real-http alive,
+baseline size match, official-docs command snapshot
+(tests/test_redirect_liveness_crawl.py, 12 total).
+Speed: removing page caps exposed sequential re-fetch of every
+crawled page (JS harvest + form read) at 2 rps/host - the live
+97s js / 36s api, and a fixture pipeline test >13min. Fixes:
+JS harvest is fallback-only per host (seed+seeded when katana
+already delivered JS; full harvest only when katana gave none),
+form pages fetched in parallel (10 workers, deterministic apply,
+every page still read), governed rps_per_host 2 -> 10 (katana
+already crawls same host at 20; adaptive 429/503 backoff kept).
+Fixture double-run test: >780s -> 86s.

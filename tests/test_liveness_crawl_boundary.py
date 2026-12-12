@@ -194,7 +194,7 @@ def _host(name, state):
                 http=HttpFingerprint(url=f"https://{name}", status_code=200))
 
 
-def test_crawl_plan_only_proven_alive_and_fqdn():
+def test_crawl_plan_only_proven_alive_and_rdn():
     for state in (AssetState.HTTP_ERROR, AssetState.FILTERED,
                   AssetState.WILDCARD_SUSPECT, AssetState.NXDOMAIN,
                   AssetState.RESOLVED):
@@ -203,7 +203,7 @@ def test_crawl_plan_only_proven_alive_and_fqdn():
     plan = plan_host(_host("x.example.com", AssetState.ALIVE),
                      ScanProfile(), Budgets())
     assert plan.mode == MODE_HTTP
-    assert plan.args[plan.args.index("-fs") + 1] == "fqdn"
+    assert plan.args[plan.args.index("-fs") + 1] == "rdn"  # katana default, like manual
     assert "-timeout" in plan.args
 
 

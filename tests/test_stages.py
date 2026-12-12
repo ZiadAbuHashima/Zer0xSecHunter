@@ -268,7 +268,7 @@ def test_a_json_page_becomes_an_observed_endpoint(tmp_path):
     assert endpoint.response_shape["status"] == "200"
 
 
-def test_a_headless_plan_is_capped_at_its_own_page_cap(tmp_path):
+def test_a_headless_plan_has_no_page_cap_truncation(tmp_path):
     urls = [f"https://app.example.com/p{i}" for i in range(40)]
     challenged = Host(
         host="app.example.com", state=AssetState.CHALLENGED, state_reason="cf-ray",
@@ -276,7 +276,8 @@ def test_a_headless_plan_is_capped_at_its_own_page_cap(tmp_path):
     )
     ctx = make_ctx(tmp_path, hosts=[challenged], tools=FakeTools(urls, tmp_path))
     CrawlStage().run(ctx)
-    assert len(ctx.state.pages) == ctx.state.profile.headless_page_cap
+    assert ctx.state.profile.headless_page_cap == 0  # 0 = no cap
+    assert len(ctx.state.pages) == 40
 
 
 def test_form_lookups_are_capped_per_host(tmp_path):

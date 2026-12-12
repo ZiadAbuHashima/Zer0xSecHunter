@@ -224,7 +224,11 @@ def parse_httpx_jsonl(path: str | Path | None) -> dict[str, HttpFingerprint]:
             # Title is often all httpx keeps of a WAF block page
             # ("Access Denied"); its markers are challenge evidence.
             body_markers=_title_markers(str(row.get("title") or "")),
-            location=str(row.get("location") or "")[:300],
+            content_length=int(row.get("content_length") or -1)
+            if str(row.get("content_length") or "").lstrip("-").isdigit() else -1,
+            location=str(row.get("location") or (
+                (row.get("header") or {}).get("location", "")
+                if isinstance(row.get("header"), dict) else ""))[:300],
         )
         # The state keys hosts as `host:port`, so the fingerprint has to answer to
         # that key. httpx reports `input` as the target it was given and `host` as
@@ -499,7 +503,8 @@ def tech_from(headers: dict[str, str], body: str = "") -> list[str]:
 
 
 def fingerprint_from_response(
-    url: str, status: int, headers: dict[str, str], content_type: str, body: str
+    url: str, status: int, headers: dict[str, str], content_type: str, body: str,
+    *, final_url: str = "", redirect_chain=(), redirect_error: str = "",
 ) -> HttpFingerprint:
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
     from .challenge import body_markers_in
@@ -528,6 +533,14 @@ def fingerprint_from_response(
         cookie_names=sorted(set(cookie_names))[:20],
         body_markers=body_markers_in(body or ""),
         location=lowered.get("location", "")[:300],
+        final_url=(final_url or url)[:500],
+        final_status_code=status,
+        redirect_chain=[
+            f"{h.get('status')} {h.get('from')} -> {h.get('to')}"
+            + ("" if h.get("followed") else f" (not followed: {h.get('reason')})")
+            for h in (redirect_chain or []) if isinstance(h, dict)][:10],
+        redirect_error=redirect_error or "",
+        content_length=len((body or "").encode("utf-8", "replace")),
     )
 
 

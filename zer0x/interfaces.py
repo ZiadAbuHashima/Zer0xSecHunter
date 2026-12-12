@@ -479,7 +479,7 @@ class Budget:
         )
         key = (host, phase)
         used = self.pages.get(key, 0)
-        if used >= cap:
+        if cap > 0 and used >= cap:
             raise BudgetExhausted(f"{host}: {phase.value} page limit {cap} reached")
         self.pages[key] = used + 1
 

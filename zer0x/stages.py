@@ -133,13 +133,15 @@ def katana_row(record: dict) -> dict:
     request = record.get("request") or {}
     response = record.get("response") or {}
     headers = response.get("headers") or {}
-    content_type = headers.get("content_type") or headers.get("Content-Type") or ""
+    content_type = (headers.get("content_type") or headers.get("Content-Type")
+                    or headers.get("content-type") or "")
     url = request.get("endpoint") or request.get("url") or record.get("url") or ""
     return {
         "url": url,
         "status": int(response.get("status_code") or 0),
         "content_type": str(content_type).split(";")[0].strip(),
         "depth": int(record.get("depth") or 0),
+        "source": str(record.get("source") or request.get("source") or ""),
     }
 
 
@@ -594,6 +596,8 @@ class CrawlStage:
         )
         if not external:
             notes.append("katana is not installed: the crawl used the built-in bounded crawler")
+        summary = (f"{len(collected)} URLs kept from {len(crawlable)} "
+                   f"hosts crawled; {len(excluded)} excluded as not proven alive")
         return Artifact.of(ArtifactKind.URLS, PipelineStage.CRAWL, collected,
                            notes, summary=summary)
 
@@ -706,9 +710,8 @@ class CrawlStage:
             if discovered:
                 if len(discovered) > 5000:
                     notes.append(
-                        f"{host_name}: pre-crawl discovery truncated at 5000 URLs "
-                        f"(cap); {len(discovered)} were found")
-                    discovered = discovered[:5000]
+                        f"{host_name}: pre-crawl discovery {len(discovered)} URLs "
+                        "(ingested in chunks, none truncated)")
                 _repaired = [repair_url(url) for url, _s in discovered]
                 _corrupt = sum(1 for _u, bad in _repaired if bad)
                 if _corrupt:
@@ -1028,9 +1031,12 @@ class CrawlStage:
             # handshake, so katana returned the seed and nothing else: no pages,
             # no bundles, and the whole JS/secret path stayed empty.
             record = ctx.state.hosts.get(plan.host)
+            # Seed the FINAL destination liveness resolved to, not a
+            # bare redirector URL katana then fails on.
             seed = (
-                record.http.url
-                if record is not None and record.http is not None and record.http.url
+                (record.http.final_url or record.http.url)
+                if record is not None and record.http is not None
+                and (record.http.final_url or record.http.url)
                 else f"https://{plan.host}"
             )
             from .toolpaths import binary_for
@@ -1229,7 +1235,7 @@ class CrawlStage:
                 # is a resource bound, and ingest/budget accounting
                 # records anything not kept. A large site must not
                 # stop at the shallow 25-page plan cap when katana died.
-                max_pages=max(plan.page_cap, 100),
+                max_pages=(plan.page_cap if plan.page_cap > 0 else 100_000),
                 max_depth=3,
                 host=plan.host.split(":")[0],
             )
@@ -1259,7 +1265,12 @@ class CrawlStage:
 
         state = ctx.state
         host_name = plan.host.split(":")[0].lower().rstrip(".")
-        bucket_cap = max(1000, plan.page_cap * 40)
+        # No coverage caps by default (page_cap 0 = unlimited): the
+        # old 25/150-page budget truncated a working crawl at a few
+        # hundred URLs. Rows are ingested in chunks below so memory
+        # stays bounded without losing results; an explicit positive
+        # page_cap (config) still bounds analysis and is reported.
+        bucket_cap = max(1000, plan.page_cap * 40) if plan.page_cap > 0 else 0
         caps = {"pages": plan.page_cap, "js": bucket_cap,
                 "files": bucket_cap, "api": bucket_cap}
         kept = {name: 0 for name in caps}
@@ -1327,6 +1338,10 @@ class CrawlStage:
                     int(row.get("depth", 0) or 0), url)
 
         rows.sort(key=_priority)
+        if len(rows) > 2000:
+            notes.append(
+                f"{plan.host}: ingesting {len(rows)} crawl rows in "
+                "chunks of 2000 (no page budget truncation)")
         _all_urls: list[str] = []
         _all_seen: set[str] = set()
         console = getattr(ctx, "console", None)
@@ -1363,7 +1378,11 @@ class CrawlStage:
                     out_of_scope += 1
                 continue
             buckets = []
-            if is_js_url(url):
+            _ctype = (row.get("content_type") or "").lower()
+            if is_js_url(url) or "javascript" in _ctype or "ecmascript" in _ctype:
+                # JS by URL suffix OR content-type: bundles served
+                # without a .js suffix were bucketed as pages, so
+                # js_analysis saw zero bundles from a real crawl.
                 buckets = ["js", "files"]
             elif is_file_url(url):
                 buckets = ["files"]
@@ -1372,7 +1391,7 @@ class CrawlStage:
             else:
                 buckets = ["pages"]
             for bucket in buckets:
-                if kept[bucket] >= caps[bucket] or (
+                if (caps[bucket] > 0 and kept[bucket] >= caps[bucket]) or (
                         bucket == "pages" and page_budget_hit):
                     truncated[bucket] += 1
                     continue
@@ -1388,7 +1407,7 @@ class CrawlStage:
                         status_code=row.get("status", 0),
                         content_type=row.get("content_type", ""),
                         depth=row.get("depth", 0),
-                        source=row.get("source", "katana" if "discovered_from" not in row else "builtin"),
+                        source=row.get("source") or ("builtin" if "discovered_from" in row else "katana"),
                         discovered_from=row.get("discovered_from", ""),
                     )
                     ctx.store.upsert_page(state.pages[url])
@@ -1401,7 +1420,7 @@ class CrawlStage:
                         url, host=plan.host,
                         content_type=row.get("content_type", ""),
                         status_code=row.get("status", 0),
-                        source=row.get("source", "katana"),
+                        source=row.get("source") or "katana",
                     )
                     state.files[url] = record
                     ctx.store.upsert_file(record)
@@ -1505,12 +1524,21 @@ class JsAnalysisStage:
         for host in sorted(state.hosts.values(), key=lambda h: h.host):
             if host.state not in (AssetState.ALIVE, AssetState.CHALLENGED):
                 continue
-            seed = (host.http.url if host.http and host.http.url
+            seed = ((host.http.final_url or host.http.url)
+                    if host.http and (host.http.final_url or host.http.url)
                     else f"https://{host.host}/")
             host_pages = [p for p in state.pages.values()
                           if p.host == host.host and p.url != seed]
             host_pages.sort(key=lambda p: (p.source != "seeded", p.url))
-            pages = [seed] + [p.url for p in host_pages][:40]
+            if any(a.host == host.host for a in state.js_assets.values()):
+                # Katana already delivered this host's JS (-jc rows
+                # bucketed by suffix/content-type). Re-fetching every
+                # crawled page body at the governed rate was the 97s
+                # js_analysis on the live run, for bundles already
+                # known. Seed + seeded pages only; the full harvest
+                # below is the katana-died fallback.
+                host_pages = [p for p in host_pages if p.source == "seeded"]
+            pages = [seed] + [p.url for p in host_pages]
             for page_url in pages:
                 try:
                     status, _h, _c, body = _fetch(
@@ -1807,7 +1835,16 @@ class JsAnalysisStage:
                 ctx, [DecisionKind.JS_LOGIC_REVIEW], stage="js_analysis")
             if outcome.calls or outcome.applied:
                 notes.append(outcome.summary())
-        return Artifact.of(ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, found_secrets, notes)
+        _read = sum(per_host.values())
+        notes.append(
+            f"js input: {len(state.js_assets)} bundle(s) collected, "
+            f"{_read} read, {len(found_secrets)} secret(s), "
+            f"{len(merged)} endpoint(s) from JS")
+        return Artifact.of(
+            ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, found_secrets,
+            notes,
+            summary=(f"{_read} JS bundles read, {len(found_secrets)} "
+                     f"secrets, {len(merged)} endpoints"))
 
 
 class ApiDiscoveryStage:
@@ -1957,29 +1994,55 @@ class ApiDiscoveryStage:
         html_docs: list[tuple[str, str, str]] = []
         if ctx.fetcher is not None:
             per_host: dict[str, int] = {}
+            form_pages = []
             for page in sorted(state.pages.values(),
                                key=lambda p: (p.source != "seeded", p.url)):
                 if page.content_type and "html" not in page.content_type:
                     continue
-                if per_host.get(page.host, 0) >= state.profile.max_form_pages_per_host:
-                    continue
-                try:
-                    status, _headers, _ctype, body = _fetch(
-                        ctx.fetcher, page.url, kind="page", max_bytes=500_000
-                    )
-                except BudgetExhausted:
-                    notes.append("page budget reached while looking for forms")
-                    break
-                except Exception:
+                if (state.profile.max_form_pages_per_host > 0
+                        and per_host.get(page.host, 0)
+                        >= state.profile.max_form_pages_per_host):
                     continue
                 per_host[page.host] = per_host.get(page.host, 0) + 1
-                if status >= 400 or not body:
+                form_pages.append(page)
+            # Parallel fetch, sequential apply in page order: every
+            # collected page is still read (no cap losing forms),
+            # but a few hundred pages no longer serialise behind
+            # one request at a time.
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _form_fetch(page):
+                try:
+                    status, _h, _c, body = _fetch(
+                        ctx.fetcher, page.url, kind="page", max_bytes=500_000)
+                    return page, status, body, ""
+                except BudgetExhausted:
+                    return page, 0, "", "budget"
+                except Exception:
+                    return page, 0, "", "error"
+
+            fetched: dict[str, tuple] = {}
+            if form_pages:
+                with ThreadPoolExecutor(
+                        max_workers=min(10, len(form_pages))) as pool:
+                    for page, status, body, error in pool.map(
+                            _form_fetch, form_pages):
+                        fetched[page.url] = (status, body, error)
+            budget_hit = False
+            for page in form_pages:
+                status, body, error = fetched.get(page.url, (0, "", "error"))
+                if error == "budget":
+                    budget_hit = True
+                    continue
+                if error or status >= 400 or not body:
                     continue
                 # Links/API paths in the HTML count even with no form:
                 # when katana died this is the API discovery path.
                 if "<form" in body.lower():
                     html_docs.append((body, page.host, page.url))
                 collected.extend(from_html(body, host=page.host, page_url=page.url))
+            if budget_hit:
+                notes.append("page budget reached while looking for forms")
 
         # 3. each API host's own spec document: in-scope hosts and the external
         #    API hosts the run found, because an API on another domain is still
@@ -2367,4 +2430,8 @@ class ApiDiscoveryStage:
                 ctx.store.upsert_endpoint(endpoint)
             for parameter in state.parameters:
                 ctx.store.add_parameter(parameter)
-        return Artifact.of(ArtifactKind.ENDPOINTS, PipelineStage.API_DISCOVERY, merged, notes)
+        return Artifact.of(
+            ArtifactKind.ENDPOINTS, PipelineStage.API_DISCOVERY, merged,
+            notes,
+            summary=(f"{len(merged)} endpoints, {len(state.pages)} pages, "
+                     f"{len(state.parameters)} parameters"))

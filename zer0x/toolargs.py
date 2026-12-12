@@ -36,7 +36,6 @@ def dnsx_args(*, wildcard_threshold: int = 5, resolvers: str | None = None) -> l
         "-silent", "-json",
         "-a", "-aaaa", "-cname", "-resp",
         "-auto-wildcard", "-wt", str(wildcard_threshold),
-        "-t", "100",
     ]
     if resolvers:
         args += ["-r", resolvers]
@@ -48,10 +47,20 @@ def httpx_args(profile: ScanProfile, *, rate: float | None = None) -> list[str]:
 
     `-hash sha256` gives the independent body signal the wildcard and shared-infra
     rules need; `-favicon` gives the mmh3 cluster key. Both ride on the same request.
+    Verified against the official ProjectDiscovery httpx README
+    (github.com/projectdiscovery/httpx): input is `-l <file>` of hosts
+    (stdin also documented), `-location` displays the redirect target,
+    `-content-length` the body size. Deliberately NOT used:
+    `-follow-redirects` (httpx would follow external/out-of-scope
+    redirects before the scope gate sees them - the governed builtin
+    probe resolves redirects in-scope and records the final URL), and
+    `-mc/-fc` status filtering (it would hide the 400/403 evidence
+    liveness classification and the report need).
     """
     args = [
         "-silent", "-json",
         "-status-code", "-title", "-tech-detect", "-web-server",
+        "-location", "-content-length",
         "-cdn", "-hash", "sha256", "-favicon", "-cname",
         "-threads", "50",
         "-timeout", str(max(1, int(profile.probe_timeout_s))),
@@ -136,22 +145,19 @@ def katana_args(
         raise ValueError(f"unsupported field scope {field_scope!r}")
     if known_files and depth < 3:
         raise ValueError("katana -kf needs depth >= 3")
+    # Close to plain manual katana (`katana -u <url> -jc`), which the
+    # operator verified crawls fine: depth 3, -jc always. Excess
+    # flags (-mrs response cap, -retry 0, -xhr-extraction, -p 1) are
+    # gone - they only diverged from the working manual invocation.
+    # Kept: -silent/-jsonl/-ob/-or (machine output without bodies in
+    # RAM/disk), -fs scope, -rl/-c rate bounds, -timeout 10 per
+    # request (not a crawl time limit).
     args = [
         "-silent", "-jsonl",
         "-d", str(depth), "-fs", field_scope,
-        "-rl", str(rate), "-c", str(concurrency), "-p", "1",
-        # Per-request timeout (katana's own -timeout, as used in qa/):
-        # a dead/hanging URL fails in 10s instead of stalling the
-        # crawl. This is not a crawl time limit - the crawl still
-        # takes as long as the site needs.
+        "-rl", str(rate), "-c", str(concurrency),
         "-timeout", "10",
-        # Omit bodies/raw from JSONL: we keep only url/status/type/depth,
-        # and full bodies made output (and katana RAM, with -jsl) explode
-        # on a large site until the kernel OOM-killed katana (exit -9).
         "-ob", "-or",
-        "-mrs", "4194304",
-        "-retry", "0",
-        "-xhr-extraction",
         "-jc",
     ]
     if known_files:
@@ -186,18 +192,15 @@ def katana_headless_args(*, page_cap: int = 20, rate: int = 1,
     `-jc` (JS crawling) is always on, like every katana mode here;
     `-jsl` stays off (OOM).
     """
-    if page_cap < 1:
-        raise ValueError("page_cap must be at least 1")
+    if page_cap < 0:
+        raise ValueError("page_cap must be at least 0 (0 = no cap)")
     args = [
         "-silent", "-jsonl",
         "-hl", "-no-sandbox",
         "-d", "3", "-fs", "fqdn",
-        "-rl", str(rate), "-c", "1", "-p", "1", "-timeout", "10",
+        "-rl", str(rate), "-c", "1", "-timeout", "10",
         "-filter-page-type", "captcha,error",
         "-ob", "-or",
-        "-mrs", "4194304",
-        "-retry", "0",
-        "-xhr-extraction",
         "-jc",
     ]
     for name, value in (extra_headers or {}).items():
@@ -530,7 +533,23 @@ def kiterunner_args(
     if rate <= 0:
         raise ValueError("kiterunner rate must be positive")
     delay_ms = max(1, int(1000 / rate))
-    args = ["kr", "scan", target, "-w", wordlist, "-o", "json", "--delay", f"{delay_ms}ms", "-q"]
-    for method in methods or ["GET"]:
-        args += ["-m", method.upper()]
+    # Verified against the official Kiterunner README
+    # (github.com/assetnote/kiterunner): `kr scan <input> -w routes.kite`
+    # replays a compiled .kite (ogl) wordlist with each route's own
+    # method; a plain .txt wordlist is `kr brute <input> -w list.txt`.
+    # There is NO `-m` flag - the old builder appended `-m GET`, which
+    # made kr exit with an unknown-flag error on every run. Forcing a
+    # method is `--force-method`, and only when the operator asked for
+    # exactly one non-GET method (forcing GET would destroy the route
+    # schemas that are the point of scan mode).
+    mode = "scan" if wordlist.lower().endswith(".kite") else "brute"
+    args = ["kr", mode, target, "-w", wordlist, "-o", "json",
+            "--delay", f"{delay_ms}ms", "-q"]
+    wanted = [m.upper() for m in (methods or ["GET"])]
+    if wanted != ["GET"]:
+        if len(wanted) != 1:
+            raise ValueError(
+                "kiterunner supports one forced method (--force-method); "
+                f"got {wanted}")
+        args += ["--force-method", wanted[0]]
     return args

@@ -150,9 +150,10 @@ def test_scope_only_katana_uses_fqdn():
     assert "-fs" in plan.args
     assert plan.args[plan.args.index("-fs") + 1] == "fqdn"
     plan = plan_host(_alive(), ScanProfile(), Budgets(), scope_only=False)
-    # Per-host crawl is always fqdn: -fs rdn wandered into dead sibling
-    # subdomains whose URLs ingest discarded anyway.
-    assert plan.args[plan.args.index("-fs") + 1] == "fqdn"
+    # v1.14: -s crawl uses katana's own default -fs rdn (fqdn dropped
+    # redirect/sibling URLs a working site serves; ingest scope-checks
+    # every URL). Scope-only -d stays fqdn above.
+    assert plan.args[plan.args.index("-fs") + 1] == "rdn"
 
 
 def test_scope_only_enumeration_skips_subfinder_and_crtsh(tmp_path):

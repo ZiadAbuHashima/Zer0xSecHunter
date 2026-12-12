@@ -47,7 +47,7 @@ def test_normal_crawl_still_depth3_no_jsl_no_kf():
     assert args[args.index("-d") + 1] == "3"
     assert "-jsl" not in args and "-kf" not in args
     assert "-jc" in args  # JS endpoint parsing stays
-    assert int(args[args.index("-mrs") + 1]) >= 4_194_304
+    assert "-mrs" not in args  # katana default is 4194304 (docs); excess flags removed v1.14
 
 
 def test_no_crawl_time_limit():
