@@ -119,8 +119,9 @@ def _param(name: str, *, host: str, origin: str, source: str,
     # minified-code fragments are not parameter names.
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]{0,60}", name):
         return None
-    return Parameter(name=name, host=host, origin=origin, source=source,
-                     endpoint_key=endpoint_key, url=url, method=method)
+    parameter = Parameter(name=name, host=host, origin=origin, source=source,
+                          endpoint_key=endpoint_key, url=url, method=method)
+    return apply_parameter_risk(parameter)
 
 
 def parameters_from_endpoints(endpoints: list[Endpoint]) -> list[Parameter]:
@@ -228,6 +229,13 @@ def collect_parameters(
     return sorted(by_key.values(), key=lambda p: (p.host, p.origin, p.name))
 
 
+def _counts(values) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for value in values:
+        out[value] = out.get(value, 0) + 1
+    return out
+
+
 def split_parameters(parameters: list[Parameter]) -> dict[str, list[Parameter]]:
     """The site/API split, as two lists the analysis can work on separately."""
     return {
@@ -257,4 +265,216 @@ def inventory_summary(state) -> dict:
         "js_assets": len(state.js_assets),
         "js_weaknesses": len(state.js_weaknesses),
         "js_weaknesses_by_kind": dict(sorted(weaknesses_by_kind.items())),
+        "parameters_by_risk": dict(sorted(_counts(
+            parameter_risk(p)["level"] for p in state.parameters).items())),
+        "parameters_risky": sum(
+            1 for p in state.parameters
+            if parameter_risk(p)["level"] in ("high", "medium")),
+        "js_review_candidates": len(
+            getattr(state, "js_review_candidates", []) or []),
+        "ai_observations": len(getattr(state, "ai_observations", []) or []),
+        "attack_scenarios": len(
+            getattr(state, "attack_scenarios", []) or []),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Parameter risk + endpoint surface classification (v1.12, deterministic first)
+# --------------------------------------------------------------------------- #
+#
+# Classification only: a label says "this name/context is worth a human
+# look", never "this parameter is vulnerable". No value is sent, fuzzed
+# or tested. Clear names are settled here and never reach the model;
+# only ambiguous names on sensitive surfaces become AI candidates
+# (ai.plan, PARAMETER_RISK, one batched call per run at most).
+
+PARAMETER_RISK_LABELS = frozenset({
+    "object_id", "idor_candidate", "redirect_url", "file_path",
+    "role_privilege", "amount_price", "token_secret",
+    "injection_surface", "account_reference", "generic_input",
+})
+
+_LABEL_LEVEL = {
+    "token_secret": "high",
+    "role_privilege": "high",
+    "amount_price": "medium",
+    "redirect_url": "medium",
+    "file_path": "medium",
+    "object_id": "medium",
+    "idor_candidate": "medium",
+    "account_reference": "medium",
+    "injection_surface": "low",
+    "generic_input": "info",
+}
+_LEVEL_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
+
+#: Names a rule cannot honestly settle alone: `ref` is an id on one
+#: site and a redirect on another, `code` is an OTP here and a promo
+#: code there. On a sensitive surface these are the AI residue; on an
+#: ordinary page they stay unclassified rather than costing a call.
+_AMBIGUOUS_PARAM_NAMES = frozenset({
+    "ref", "reference", "code", "type", "mode", "action", "target",
+    "dest", "destination", "state", "scope", "level", "status",
+    "category", "key", "value", "data", "input", "owner", "account",
+    "user", "customer", "item", "resource", "object", "callback",
+    "return", "back", "from", "to", "next_step", "step", "view",
+})
+
+_SENSITIVE_CONTEXT_RE = re.compile(
+    r"/(?:admin|auth|login|otp|wallet|payments?|pay|checkout|orders?|"
+    r"accounts?|profile|kyc|settings|export|users?|internal|private|"
+    r"withdraw|topup|top-up|commissions?|negotiation)(?=/|$|[\s?#])", re.I)
+
+
+def _name_tokens(name: str) -> list[str]:
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name or ""))
+    return [t for t in re.split(r"[_\-.\s]+", spaced.lower()) if t]
+
+
+def classify_parameter(name: str, *, endpoint_key: str = "",
+                       url: str = "") -> dict:
+    """Deterministic risk classification for one parameter name.
+
+    Returns labels/level/reason plus `ambiguous`: True only when the
+    name is genuinely unsettled *and* the surface is sensitive, which
+    is the exact residue the model may be asked about.
+    """
+    raw = str(name or "").strip()
+    tokens = _name_tokens(raw)
+    joined = "_".join(tokens)
+    context = f"{endpoint_key} {url}".lower()
+    labels: list[str] = []
+
+    def add(label: str) -> None:
+        if label not in labels:
+            labels.append(label)
+
+    if (joined in {"id", "uid", "uuid", "guid"} or joined.endswith("_id")
+            or joined.endswith("_uuid") or joined.endswith("_guid")):
+        add("object_id")
+        add("idor_candidate")
+    if any(t in tokens for t in ("token", "secret", "password", "passwd",
+                                  "otp", "jwt", "credential", "session",
+                                  "apikey")) or joined in {
+            "api_key", "access_key", "private_key", "auth", "pin"}:
+        add("token_secret")
+    if any(t in tokens for t in ("role", "admin", "permission",
+                                  "privilege", "isadmin")) or joined in {
+            "user_type", "account_type", "is_admin"}:
+        add("role_privilege")
+    if any(t in tokens for t in ("amount", "price", "total", "balance",
+                                  "cost", "fee", "discount", "currency",
+                                  "qty", "quantity")):
+        add("amount_price")
+    if (any(t in tokens for t in ("redirect", "callback", "continue",
+                                   "goto", "href", "link"))
+            or joined in {"next", "return_url", "redirect_url",
+                          "callback_url", "target_url", "url", "uri",
+                          "return_to", "redirect_to"}):
+        add("redirect_url")
+    if any(t in tokens for t in ("file", "filename", "filepath", "path",
+                                  "download", "upload", "template",
+                                  "include", "document", "doc")):
+        add("file_path")
+    if joined in {"q", "query", "search", "keyword", "filter", "sort",
+                  "order_by", "where"} or "search" in tokens:
+        add("injection_surface")
+    # Context settles a few otherwise-ambiguous names deterministically.
+    if joined == "code" and re.search(r"otp|verify|auth|login", context):
+        add("token_secret")
+    if joined in {"return", "target", "dest", "destination", "callback"} \
+            and re.search(r"redirect|callback|return|auth|login", context):
+        add("redirect_url")
+    if joined in {"name", "path", "file"} \
+            and re.search(r"download|file|export|document", context):
+        add("file_path")
+
+    sensitive = bool(_SENSITIVE_CONTEXT_RE.search(context))
+    ambiguous = (not labels and joined in _AMBIGUOUS_PARAM_NAMES
+                 and sensitive)
+    if labels:
+        level = max((_LABEL_LEVEL[label] for label in labels),
+                    key=lambda value: _LEVEL_RANK[value])
+        reason = (f"deterministic name rule: {raw} -> "
+                  f"{', '.join(labels)}")
+        source = "deterministic"
+    elif ambiguous:
+        level = "medium"
+        reason = (f"ambiguous name {raw} on a sensitive surface; "
+                  "deterministic rules cannot settle it")
+        source = "deterministic"
+    else:
+        level = "info"
+        reason = f"no deterministic risk signal in name {raw}"
+        source = "deterministic"
+    return {"labels": labels, "level": level, "reason": reason,
+            "source": source, "ambiguous": ambiguous,
+            "sensitive_context": sensitive}
+
+
+def parameter_key(parameter: Parameter) -> str:
+    """Stable identity for a parameter item (AI item id / reask)."""
+    return (f"{parameter.host}|{parameter.origin}|"
+            f"{parameter.endpoint_key}|{parameter.name}")
+
+
+def apply_parameter_risk(parameter: Parameter, *, force: bool = False) -> Parameter:
+    """Fill deterministic risk fields unless AI already reviewed it."""
+    if parameter.ai_reviewed and not force:
+        return parameter
+    result = classify_parameter(
+        parameter.name, endpoint_key=parameter.endpoint_key,
+        url=parameter.url)
+    parameter.risk_labels = list(result["labels"])
+    parameter.risk_level = result["level"]
+    parameter.risk_source = result["source"]
+    parameter.risk_reason = result["reason"]
+    return parameter
+
+
+def parameter_risk(parameter: Parameter) -> dict:
+    """Stored risk, or the deterministic classification for legacy rows."""
+    if parameter.risk_level or parameter.risk_labels or parameter.ai_reviewed:
+        return {"labels": list(parameter.risk_labels),
+                "level": parameter.risk_level or "info",
+                "reason": parameter.risk_reason,
+                "source": parameter.risk_source or "deterministic",
+                "ambiguous": False}
+    return classify_parameter(parameter.name,
+                              endpoint_key=parameter.endpoint_key,
+                              url=parameter.url)
+
+
+def deterministic_endpoint_labels(endpoint: Endpoint) -> list[str]:
+    """Surface labels a path rule can prove, no model involved."""
+    key = endpoint.key or ""
+    path = key.split(" ", 1)[-1].lower()
+    labels: list[str] = []
+
+    def add(label: str) -> None:
+        if label not in labels:
+            labels.append(label)
+
+    if re.search(r"/(?:admin|administrator|manage|dashboard|console)(?:/|$)", path):
+        add("admin_surface")
+    if re.search(r"/(?:auth|login|logout|register|signup|otp|password|"
+                 r"check-username|verify)(?:/|$)", path):
+        add("auth_surface")
+    if re.search(r"/(?:wallet|payment|payments|pay|checkout|withdraw|"
+                 r"topup|top-up|commission|commissions|billing|invoice)(?:/|$)", path):
+        add("wallet_payment_surface")
+    if re.search(r"/(?:me|account|profile|kyc|settings|users?)(?:/|$)", path):
+        add("account_surface")
+    if re.search(r"/(?:export|download|backup|debug|internal|private)(?:/|$)", path):
+        add("export_surface")
+    if "{" in path or any(
+            "object_id" in classify_parameter(p)["labels"]
+            for p in endpoint.params):
+        add("idor_candidate")
+    for param in endpoint.params:
+        param_labels = classify_parameter(param, endpoint_key=key)["labels"]
+        if "redirect_url" in param_labels:
+            add("redirect_surface")
+        if "injection_surface" in param_labels:
+            add("injection_surface")
+    return labels

@@ -288,5 +288,5 @@ def test_the_advisory_quota_stays_inside_the_call_cap():
     assert DecisionKind.ADVISORY_LEAD not in QUOTAS
     assert DecisionKind.VERSION_INFERENCE not in QUOTAS
     assert DecisionKind.CORRELATE not in QUOTAS
-    assert worst_case_calls() == 44
+    assert worst_case_calls() == 48
     assert worst_case_calls() <= 60

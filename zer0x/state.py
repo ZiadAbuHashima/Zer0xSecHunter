@@ -404,6 +404,14 @@ class Endpoint(_Model):
     response_shape: dict[str, str] = Field(default_factory=dict)
     origin: str = "in_scope"                    # in_scope | external | unknown (API scope class)
     notes: list[str] = Field(default_factory=list)
+    #: v1.12 API-surface review: deterministic path labels, plus the
+    #: model's proposal labels that survived deterministic
+    #: confirm/demote. Proposals are VERIFY observations, never
+    #: findings and never a reason to probe.
+    surface_labels: list[str] = Field(default_factory=list)
+    ai_surface_labels: list[str] = Field(default_factory=list)
+    ai_auth_expectation: str = ""   # required | none | unknown (proposal only)
+    ai_review_status: str = ""      # supported | verify | demoted | no_observation
 
     @model_validator(mode="after")
     def _confirmed_needs_two_classes(self) -> "Endpoint":
@@ -673,6 +681,15 @@ class Parameter(_Model):
     endpoint_key: str = ""
     url: str = ""
     method: str = ""
+    #: v1.12 parameter risk analysis. Deterministic name/context rules
+    #: classify first; the model only sees ambiguous names on
+    #: sensitive surfaces. Classification only - no value is ever
+    #: sent, fuzzed, or tested.
+    risk_labels: list[str] = Field(default_factory=list)
+    risk_level: str = ""        # high | medium | low | info | "" (unclassified legacy)
+    risk_source: str = ""       # deterministic | ai | deterministic+ai
+    risk_reason: str = ""
+    ai_reviewed: bool = False
 
 
 class SecurityHeaderCheck(_Model):
@@ -752,6 +769,69 @@ class JsWeakness(_Model):
     severity: str = "low"
     evidence: str = ""      # the matched line, redacted to 200 chars, never a secret value
     detail: str = ""
+
+
+class JsReviewCandidate(_Model):
+    """One bounded JS snippet worth a model look (v1.12).
+
+    Selected deterministically around auth logic, dynamic request
+    construction, or client-side validation. The snippet is stored
+    already redacted (secret-shaped values replaced by shape/length),
+    capped, and is the only bundle text the model may see for this
+    candidate. It is kept in state so `zer0x reask` can rebuild the
+    exact packet without re-fetching the bundle.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("jsr"))
+    host: str
+    file: str
+    line: int = 0
+    signal: str = ""       # auth_logic | dynamic_request | client_validation | token_handling
+    snippet: str = ""      # redacted, <= 600 chars
+    related_endpoints: list[str] = Field(default_factory=list)
+    reviewed: bool = False
+
+
+class AiObservation(_Model):
+    """A model observation that deterministic evidence judged (v1.12).
+
+    `status` is the honesty contract: `supported` = deterministic
+    evidence agrees with the proposal; `verify` = plausible surface
+    needing authorised confirmation; `demoted` = deterministic
+    evidence contradicts it. An observation is never a finding and
+    never raises confidence, whatever the model claimed.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("obs"))
+    kind: str = ""         # js_logic | api_surface
+    host: str
+    target: str = ""       # candidate id / endpoint key
+    labels: list[str] = Field(default_factory=list)
+    note: str = ""
+    status: str = "verify"  # supported | verify | demoted
+    support: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    source: str = "ai"
+
+
+class AttackScenario(_Model):
+    """One prioritised attack-surface hypothesis (v1.12).
+
+    Built by the model only from items already in state (findings,
+    checks, observations, endpoints); every step must cite a state
+    item id/key the validator sent. A hypothesis for authorised
+    manual testing - never a confirmed vulnerability, never tested
+    by this tool.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("scn"))
+    host: str
+    title: str = ""
+    priority: str = "medium"  # high | medium | low
+    steps: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    hypothesis: bool = True
+    source: str = "ai"
 
 
 class TakeoverSuspect(_Model):
@@ -1029,6 +1109,14 @@ class RunState(_Model):
     files: dict[str, CrawlFile] = Field(default_factory=dict)
     parameters: list[Parameter] = Field(default_factory=list)
     js_weaknesses: list[JsWeakness] = Field(default_factory=list)
+    #: v1.12 deeper AI analysis state: bounded JS snippets awaiting /
+    #: having had review, the observations deterministic evidence
+    #: judged, and scenario hypotheses. All three are state, so the
+    #: report/export/inventory read the same rows the stages wrote
+    #: and `zer0x reask` can rebuild packets without re-scanning.
+    js_review_candidates: list[JsReviewCandidate] = Field(default_factory=list)
+    ai_observations: list[AiObservation] = Field(default_factory=list)
+    attack_scenarios: list[AttackScenario] = Field(default_factory=list)
     #: Subdomain-takeover suspects (zer0x/takeover.py): kept as state so
     #: the correlate stage can turn them into findings and the report can
     #: list them — a suspect is never dropped because the next stage did

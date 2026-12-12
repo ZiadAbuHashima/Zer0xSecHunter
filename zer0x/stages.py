@@ -35,16 +35,24 @@ from .apidetect import (
     spec_probe_urls,
 )
 from .crawl import is_js_url, js_record, looks_like_api, page_record, plan_run, split_urls
-from .inventory import collect_parameters, file_record, is_file_url, parameters_from_html
+from .inventory import (
+    collect_parameters,
+    deterministic_endpoint_labels,
+    file_record,
+    is_file_url,
+    parameters_from_html,
+)
 from .simplecrawl import crawl as simple_crawl
 from .toolargs import kiterunner_args
 from .urlresolve import repair_url, resolve_url
 from .jsintel import (
     MAX_CANDIDATES_PER_HOST,
     MAX_CANDIDATES_TOTAL,
+    MAX_JS_REVIEW_TOTAL,
     extract_backend_info,
     extract_versions,
     find_candidates,
+    find_js_review_candidates,
     find_weaknesses,
     version_candidates,
 )
@@ -1491,6 +1499,26 @@ class JsAnalysisStage:
                 state.js_weaknesses.append(weakness)
                 ctx.store.add_js_weakness(weakness)
 
+            # Bounded JS logic review candidates (v1.12): redacted
+            # snippets around auth/dynamic/validation logic, exact
+            # duplicates dropped, hard total cap. The model sees at
+            # most 8 of these in one call (ai.QUOTAS); the rest are
+            # recorded unreviewed, never silently asked about later.
+            if len(state.js_review_candidates) < MAX_JS_REVIEW_TOTAL:
+                seen_snippets = {
+                    (c.host, c.file, c.snippet[:160])
+                    for c in state.js_review_candidates}
+                for candidate in find_js_review_candidates(
+                        body, host=asset.host, file=url):
+                    key = (candidate.host, candidate.file,
+                           candidate.snippet[:160])
+                    if key in seen_snippets:
+                        continue
+                    seen_snippets.add(key)
+                    state.js_review_candidates.append(candidate)
+                    if len(state.js_review_candidates) >= MAX_JS_REVIEW_TOTAL:
+                        break
+
             # versions: deterministic first, then only the leftovers become candidates
             versions = extract_versions(body, url=url)
             host = state.hosts.get(asset.host)
@@ -1559,6 +1587,24 @@ class JsAnalysisStage:
                     for h, n in sorted(over_cap.items())
                 )
             )
+        if state.js_review_candidates:
+            notes.append(
+                f"{len(state.js_review_candidates)} JS logic review "
+                "candidate(s) recorded (redacted snippets; at most 8 "
+                "asked about in one AI call)")
+        if getattr(ctx, "single_shot", False):
+            if state.js_review_candidates:
+                notes.append(
+                    "AI deferred (single-shot mode): JS logic review "
+                    "will be asked once, after correlate")
+        else:
+            from .actions import DecisionKind
+            from .decide import run_decisions
+
+            outcome = run_decisions(
+                ctx, [DecisionKind.JS_LOGIC_REVIEW], stage="js_analysis")
+            if outcome.calls or outcome.applied:
+                notes.append(outcome.summary())
         return Artifact.of(ArtifactKind.SECRETS, PipelineStage.JS_ANALYSIS, found_secrets, notes)
 
 
@@ -1985,6 +2031,7 @@ class ApiDiscoveryStage:
             # One classification rule for every endpoint, whatever source
             # found it (JS, form, spec, Kiterunner, observation).
             endpoint.origin = _api_scope_class(endpoint.host, state)
+            endpoint.surface_labels = deterministic_endpoint_labels(endpoint)
         # No-drop: EVERY merged endpoint goes into state.endpoints. The
         # per-host cap bounds only the surface's key list (what the report
         # prints per host), never what is kept — the old code dropped the
@@ -2090,4 +2137,32 @@ class ApiDiscoveryStage:
             f"parameter inventory: {len(state.parameters)} total "
             f"({split.get('site', 0)} site, {split.get('api', 0)} api)"
         )
+        risky = [p for p in state.parameters
+                 if p.risk_level in ("high", "medium")]
+        if risky:
+            notes.append(
+                f"parameter risk: {len(risky)} high/medium "
+                "classification(s) by deterministic name/context rules "
+                "(classification only, no parameter was tested)")
+        if getattr(ctx, "single_shot", False):
+            notes.append(
+                "AI deferred (single-shot mode): API surface + "
+                "parameter risk review will be asked once, after correlate")
+        else:
+            from .actions import DecisionKind
+            from .decide import run_decisions
+
+            # One merged call at most: 10 endpoints + 10 parameters.
+            outcome = run_decisions(
+                ctx,
+                [DecisionKind.API_SURFACE_REVIEW,
+                 DecisionKind.PARAMETER_RISK],
+                stage="api_discovery")
+            if outcome.calls or outcome.applied:
+                notes.append(outcome.summary())
+            # Persist AI labels/risk written back onto endpoints/params.
+            for endpoint in state.endpoints.values():
+                ctx.store.upsert_endpoint(endpoint)
+            for parameter in state.parameters:
+                ctx.store.add_parameter(parameter)
         return Artifact.of(ArtifactKind.ENDPOINTS, PipelineStage.API_DISCOVERY, merged, notes)

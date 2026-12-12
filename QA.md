@@ -1314,3 +1314,63 @@ confirmed/VERIFY grouping + not-checked honesty, store persistence,
 and stage integration (crawl checks, checkpoint skip = zero probes,
 JS source-map/signals). `tests/test_selftest.py` gains the E2E
 classification test. Full suite: **933 passed** (baseline 908; +24 checks-phase, +1 self-test E2E), 0 failed.
+
+## v1.12.0 — deeper AI roles, strictly bounded (2026-12-12)
+
+Four new decision kinds inside the existing AI machinery (quotas,
+cache-first, budget, pending_ai_review + reask/resume, closed
+action/label sets, untrusted-data isolation). Deterministic rules
+run first; AI sees only ambiguous/high-value residue. No crawl
+prioritisation (operator decision). No active parameter testing.
+
+- `js_logic_review`: ≤8 redacted snippets (≤600 chars stored,
+  ≤3/file, ≤24 stored) around auth logic / dynamic request building
+  / client validation / token handling, 1 planned call. Output cap
+  192/item. Observations are VERIFY notes with evidence ids, never
+  findings. Secret values are redacted before storage and sending.
+- `api_surface_review`: ≤10 sensitive/ambiguous in-scope endpoints,
+  1 planned call, closed labels (admin/auth/wallet/account surface,
+  likely auth, IDOR candidate, redirect/injection). Deterministic
+  path labels + probe/spec auth evidence support or demote each
+  proposal; proposals never become findings or trigger probes.
+- `parameter_risk`: deterministic classification first (object_id/
+  idor_candidate, redirect_url, file_path, role_privilege,
+  amount_price, token_secret, injection_surface); AI only for
+  ambiguous names on sensitive surfaces, ≤10, merged into the same
+  sent call as api_surface_review. Report/inventory/export group
+  parameters by risk level/label. Analysis only — no injection,
+  fuzzing, or value testing.
+- `scenario_correlation`: 1 call, ≤1 host/run, ≤3 scenarios total,
+  classification model. Steps may cite only evidence refs sent in
+  the packet and re-verified against live state; invented refs are
+  rejected/pending. Labelled hypothesis-only / not tested.
+
+Cost bound: the new roles add at most **3 sent calls** to a default
+run (JS 1 + API/parameter merged 1 + scenario 1), cache hits cost
+nothing, `--frugal` skips the scenario and never inflates the new
+batches, offline/no-AI completes deterministically with new items
+pending for reask. Worst-case planned calls 44 -> **48** (cap 60).
+Single-shot on the fixture now honestly splits into 2 decision
+chunks (recorded, never truncated) instead of forcing one call.
+
+E2E fixture (mock/stub model, self-test profile with explain on):
+14 endpoints, 16 findings, 3 secrets (unchanged), 12 parameters
+(5 risky), 4 JS review candidates, 14 AI observations
+(js_logic + api_surface), 1 attack scenario (hypothesis), 0
+pending. New-role calls exactly 3: js_logic_review (4 items, 1,605
+prompt tokens, 2,373 charged), api_surface_review+parameter_risk
+(12 items, 3,533 prompt, 5,389 charged), scenario_correlation
+(1 item, 1,202 prompt, 1,714 charged) — 6,340 prompt / 9,476
+charged tokens for the new roles. Total generate calls 7 including
+preflight and the opt-in explain pass.
+
+Tests: `tests/test_deeper_ai.py` (19) covers deterministic
+parameter labels/ambiguity/context, JS candidate bounds/redaction,
+quota/cost bounds, estimate/frugal behaviour, plan caps,
+deterministic-settled items not asked, validation rejection of
+invented labels/refs, apply support/demote/no-finding behaviour,
+parameter AI classification, scenario live-ref requirement,
+scenario needing two state items, and offline pending behaviour.
+`tests/test_selftest.py` gains the bounded-calls E2E test.
+Full suite: **953 passed** (baseline 933; +19 deeper-AI, +1
+self-test E2E), 0 failed.

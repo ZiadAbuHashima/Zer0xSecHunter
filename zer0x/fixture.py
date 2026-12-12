@@ -112,6 +112,14 @@ ADMIN_JS = """(function () {
     "Supervisors", "Verifications"];
   var adminRoutes = ["/admin/users", "/admin/roles", "/admin/reports",
     "/admin/settings"];
+  var isAdmin = localStorage.getItem("role") === "admin";
+  if (isAdmin) {
+    fetch(`/api/admin/users/${encodeURIComponent(userId)}`);
+  }
+  var otpCode = "";
+  if (otpCode.length < 4) { submitButton.disabled = true; }
+  var walletAmount = 0;
+  if (parseFloat(walletAmount) > balanceLimit) { submitButton.disabled = true; }
 })();
 """
 
@@ -156,7 +164,11 @@ OPENAPI_JSON = {
         "/api/v1/users": {"get": {"summary": "list users", "parameters": [
             {"name": "page", "in": "query"}, {"name": "q", "in": "query"}]}},
         "/api/v1/orders": {"get": {"summary": "list orders", "parameters": [
-            {"name": "status", "in": "query"}]}},
+            {"name": "status", "in": "query"},
+            {"name": "ref", "in": "query"},
+            {"name": "user_id", "in": "query"},
+            {"name": "redirect_url", "in": "query"},
+            {"name": "amount", "in": "query"}]}},
         "/api/v1/admin/export": {"get": {"summary": "export everything"}},
     },
 }
@@ -326,6 +338,84 @@ def _stub_answers(kind: str, count: int, summaries: list[str] | None = None) -> 
         return answers
     if kind == "correlate":
         return [{"action": "group_hosts"} for _ in range(count)]
+    if kind == "js_logic_review":
+        answers = []
+        for packet_summary in _summaries:
+            if "signal=auth_logic" in packet_summary:
+                labels = ["auth_logic", "client_side_check_bypass_surface"]
+            elif "signal=dynamic_request" in packet_summary:
+                labels = ["dynamic_request", "sensitive_endpoint_reference"]
+            elif "signal=client_validation" in packet_summary:
+                labels = ["client_validation"]
+            elif "signal=token_handling" in packet_summary:
+                labels = ["token_handling"]
+            else:
+                labels = ["auth_logic"]
+            answers.append({
+                "action": "record_js_observation", "labels": labels,
+                "note": "VERIFY: client-side logic surface; confirm "
+                        "server-side enforcement manually.",
+            })
+        return answers
+    if kind == "api_surface_review":
+        answers = []
+        for packet_summary in _summaries:
+            low = packet_summary.lower()
+            labels = []
+            if "/admin" in low:
+                labels.append("admin_surface")
+            if "/auth" in low or "login" in low or "otp" in low:
+                labels.append("auth_surface")
+            if "wallet" in low or "payment" in low:
+                labels.append("wallet_payment_surface")
+            if "/me" in low or "kyc" in low or "settings" in low:
+                labels.append("account_surface")
+            if "export" in low:
+                labels.append("export_surface")
+            labels.append("likely_auth_required")
+            answers.append({
+                "action": "record_api_observation",
+                "labels": list(dict.fromkeys(labels)),
+                "auth_expectation": "required",
+                "note": "VERIFY: sensitive surface; auth expectation "
+                        "is a proposal until probe/spec evidence proves it.",
+            })
+        return answers
+    if kind == "parameter_risk":
+        answers = []
+        for packet_summary in _summaries:
+            low = packet_summary.lower()
+            if "parameter code" in low:
+                labels, level = ["token_secret"], "high"
+            elif "parameter ref" in low:
+                labels, level = ["object_id", "idor_candidate"], "medium"
+            elif "parameter target" in low or "parameter return" in low:
+                labels, level = ["redirect_url"], "medium"
+            else:
+                labels, level = ["generic_input"], "info"
+            answers.append({
+                "action": "classify_parameter", "labels": labels,
+                "level": level,
+                "note": "Classification from name/context only; "
+                        "nothing was tested.",
+            })
+        return answers
+    if kind == "scenario_correlation":
+        # Refs are filled by the handler from allowed_refs: the stub
+        # may only cite state items it was actually sent.
+        return [{
+            "action": "record_scenario",
+            "title": "Admin/auth surface to wallet/account data (hypothesis)",
+            "priority": "high",
+            "steps": [
+                "Verify admin login and dictionary exposure manually.",
+                "Check auth/OTP policy on the cited endpoints.",
+                "With authorised accounts, verify wallet/account "
+                "authorisation and object ownership.",
+            ],
+            "evidence_refs": [],
+            "note": "Hypothesis only; not tested.",
+        } for _ in range(count)]
     return [{} for _ in range(count)]
 
 
@@ -370,20 +460,27 @@ class _ModelHandler(BaseHTTPRequestHandler):
             item_kinds = [str(item.get("kind") or kind) for item in items]
             item_ids = [str(item.get("item_id") or "") for item in items]
             evidence_ids = [list(item.get("evidence_ids") or []) for item in items]
+            allowed_refs = [
+                list((item.get("trusted_metadata") or {}).get(
+                    "allowed_refs") or [])
+                for item in items]
         except (IndexError, ValueError, AttributeError):
             summaries = [""] * count
+            allowed_refs = []
         if item_kinds:
             # A merged call labels every item with its own kind; answer each item
             # against that kind, the way a real model is asked to.
-            answers = [
-                {
+            answers = []
+            for i in range(len(item_kinds)):
+                answer = {
                     **_stub_answers(item_kinds[i], 1, [summaries[i]])[0],
                     "item_id": item_ids[i],
                     "index": i,
                     "evidence_ids": evidence_ids[i],
                 }
-                for i in range(len(item_kinds))
-            ]
+                if item_kinds[i] == "scenario_correlation" and allowed_refs:
+                    answer["evidence_refs"] = allowed_refs[i][:3]
+                answers.append(answer)
         else:
             answers = _stub_answers(kind, count, summaries)
         #: A `text/x.enum` call is answered the way the provider answers

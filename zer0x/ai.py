@@ -25,11 +25,20 @@ from typing import Protocol, runtime_checkable
 from enum import Enum
 
 from .actions import AiAction, DecisionKind, HostKind, is_allowed
+from .inventory import (
+    PARAMETER_RISK_LABELS,
+    classify_parameter,
+    deterministic_endpoint_labels,
+    parameter_key,
+    parameter_risk,
+)
 from .jsintel import candidate_secret_kind
 from .interfaces import BudgetExhausted
 from . import tokens as tokencount
 from .state import (
+    AiObservation,
     AssetState,
+    AttackScenario,
     ComponentVersion,
     Confidence,
     Endpoint,
@@ -64,6 +73,10 @@ class AiQuestion(str, Enum):
     RESULT_REALITY = "result_reality"
     SECRET_TRIAGE = "secret_triage"
     EXPLAIN = "explain"  # opt-in only (--explain); off by default, never spent otherwise
+    JS_LOGIC_REVIEW = "js_logic_review"
+    API_SURFACE_REVIEW = "api_surface_review"
+    PARAMETER_RISK = "parameter_risk"
+    SCENARIO_CORRELATION = "scenario_correlation"
 
 
 @dataclass(frozen=True)
@@ -251,6 +264,7 @@ def build_packet(
     summary: str = "",
     evidence: list[str] | tuple[str, ...] = (),
     limit: int = MAX_PACKET_CHARS,
+    trusted: dict | None = None,
 ) -> dict:
     """The only way a request is built. Bounded, cleaned, de-duplicated.
 
@@ -279,10 +293,22 @@ def build_packet(
     #: is still target-chosen text: strip frame/control characters and
     #: cap it, so it cannot pose as a prompt section either.
     safe_host = frame_untrusted(str(host or ""), limit=253)[1:-1].strip()
+    trusted_metadata = {"question": question.value, "host": safe_host}
+    for key, value in (trusted or {}).items():
+        # Tool-produced metadata only (e.g. scenario allowed_refs):
+        # bounded strings / string lists, frame chars stripped.
+        if isinstance(value, (list, tuple)):
+            trusted_metadata[str(key)[:40]] = [
+                frame_untrusted(str(v), limit=200)[1:-1].strip()
+                for v in list(value)[:16]
+            ]
+        else:
+            trusted_metadata[str(key)[:40]] = frame_untrusted(
+                str(value), limit=200)[1:-1].strip()
     packet = {
         "question": question.value,
         "host": safe_host,
-        "trusted_metadata": {"question": question.value, "host": safe_host},
+        "trusted_metadata": trusted_metadata,
         "untrusted_evidence": {
             "summary": {
                 "id": "summary",
@@ -557,11 +583,17 @@ class AiQueue:
 #   result_reality  4 calls  (10 secrets each) 40 secrets
 #   tool_remedy    10 calls  (one error each)  runtime only
 #   explain         8 calls  (5 findings each) 40 findings — opt-in only
+#   js_logic_review 1 call   (8 snippets)      v1.12, hard-bounded
+#   api_surface     1 call   (10 endpoints)    v1.12, hard-bounded
+#   parameter_risk  1 call   (10 parameters)   v1.12, hard-bounded
+#   scenario        1 call   (1 host)          v1.12, hard-bounded
 #                  ---------
-#                  44 calls worst case planned, against a cap of 60;
-#                  sent calls after merging and chunking: at most 11,
-#                  plus splits for oversized prompts. A default run
-#                  (explain off) plans at most 36.
+#                  48 calls worst case planned, against a cap of 60.
+#                  The v1.12 kinds add at most 3 *sent* calls to a
+#                  default run: api_surface + parameter_risk merge
+#                  into one call (10 + 10 items), js_logic is one,
+#                  scenario is one. Cache hits cost none; a frugal
+#                  run skips scenario and never inflates these batches.
 
 
 @dataclass(frozen=True)
@@ -577,20 +609,55 @@ QUOTAS: dict[DecisionKind, Quota] = {
     DecisionKind.SECRET_TRIAGE: Quota(10, 15),
     DecisionKind.TOOL_REMEDY: Quota(1, 10),
     DecisionKind.EXPLAIN: Quota(5, 8),
+    # v1.12 deeper analysis: one planned call each, ever. The batch
+    # is the whole allowance - more candidates than the batch are
+    # recorded unreviewed, not asked about in a second call.
+    DecisionKind.JS_LOGIC_REVIEW: Quota(8, 1),
+    DecisionKind.API_SURFACE_REVIEW: Quota(10, 1),
+    DecisionKind.PARAMETER_RISK: Quota(10, 1),
+    DecisionKind.SCENARIO_CORRELATION: Quota(1, 1),
 }
+
+#: Kinds whose batch must never be inflated by the frugal profile:
+#: frugal means fewer calls, not bigger prompts for the new roles.
+BOUNDED_KINDS = frozenset({
+    DecisionKind.JS_LOGIC_REVIEW,
+    DecisionKind.API_SURFACE_REVIEW,
+    DecisionKind.PARAMETER_RISK,
+    DecisionKind.SCENARIO_CORRELATION,
+})
+
+#: Closed label sets for the v1.12 observations. An answer carrying a
+#: label outside its set is invalid, never coerced.
+JS_OBSERVATION_LABELS = frozenset({
+    "auth_logic", "dynamic_request", "client_validation",
+    "token_handling", "client_side_check_bypass_surface",
+    "sensitive_endpoint_reference",
+})
+API_OBSERVATION_LABELS = frozenset({
+    "admin_surface", "auth_surface", "wallet_payment_surface",
+    "account_surface", "export_surface", "idor_candidate",
+    "redirect_surface", "injection_surface",
+    "likely_auth_required", "public_surface",
+})
+SCENARIO_PRIORITIES = frozenset({"high", "medium", "low"})
 
 #: The frugal profile: bigger batches, and the prose pass is skipped because it
 #: changes nothing the report's evidence depends on.
 FRUGAL_BATCH_FACTOR = 3
-FRUGAL_SKIPS = (DecisionKind.EXPLAIN,)
+FRUGAL_SKIPS = (DecisionKind.EXPLAIN, DecisionKind.SCENARIO_CORRELATION)
 
 #: Report-changing decisions run before prose.
 PRIORITY: tuple[DecisionKind, ...] = (
     DecisionKind.SECRET_TRIAGE,
     DecisionKind.RESULT_REALITY,
+    DecisionKind.JS_LOGIC_REVIEW,
+    DecisionKind.API_SURFACE_REVIEW,
+    DecisionKind.PARAMETER_RISK,
     DecisionKind.HOST_KIND,
     DecisionKind.DEEP_CRAWL,
     DecisionKind.TOOL_REMEDY,
+    DecisionKind.SCENARIO_CORRELATION,
     DecisionKind.EXPLAIN,
 )
 
@@ -609,6 +676,10 @@ OUTPUT_CAP_BY_KIND: dict[DecisionKind, int] = {
     DecisionKind.SECRET_TRIAGE: 256,
     DecisionKind.TOOL_REMEDY: 256,
     DecisionKind.EXPLAIN: 512,
+    DecisionKind.JS_LOGIC_REVIEW: 192,
+    DecisionKind.API_SURFACE_REVIEW: 160,
+    DecisionKind.PARAMETER_RISK: 128,
+    DecisionKind.SCENARIO_CORRELATION: 512,
 }
 
 #: What a call may write when no cap is configured: the ceiling that was always
@@ -659,6 +730,11 @@ PHASES: tuple[tuple[DecisionKind, ...], ...] = (
         DecisionKind.SECRET_TRIAGE,
         DecisionKind.RESULT_REALITY,
     ),
+    (DecisionKind.JS_LOGIC_REVIEW,),
+    # Asked together at the end of api_discovery: 10 + 10 items merge
+    # into exactly one sent call.
+    (DecisionKind.API_SURFACE_REVIEW, DecisionKind.PARAMETER_RISK),
+    (DecisionKind.SCENARIO_CORRELATION,),
     (DecisionKind.EXPLAIN,),
 )
 
@@ -951,6 +1027,89 @@ def validate_answers(request: AiRequest, answers) -> AnswerValidation:
                 result.problems[index] = f"answer for {item_id} has no explanation text"
                 continue
             clean["text"] = text
+        # v1.12 structured observations: closed label sets, bounded
+        # prose, and (scenario) evidence refs that must cite only
+        # state items actually sent in the packet.
+        if kind in BOUNDED_KINDS:
+            note = entry.get("note", "")
+            if note is not None and not isinstance(note, str):
+                result.problems[index] = f"answer for {item_id} has a non-text note"
+                continue
+            clean["note"] = redact(str(note or ""), limit=240)
+            label_sets = {
+                DecisionKind.JS_LOGIC_REVIEW: JS_OBSERVATION_LABELS,
+                DecisionKind.API_SURFACE_REVIEW: API_OBSERVATION_LABELS,
+                DecisionKind.PARAMETER_RISK: PARAMETER_RISK_LABELS,
+            }
+            if kind in label_sets:
+                labels = entry.get("labels")
+                if labels is None:
+                    labels = []
+                if (not isinstance(labels, list)
+                        or not all(isinstance(v, str) for v in labels)
+                        or any(v not in label_sets[kind] for v in labels)):
+                    result.problems[index] = (
+                        f"answer for {item_id} carries labels outside "
+                        f"the closed set for {kind.value}")
+                    continue
+                labels = list(dict.fromkeys(labels))[:6]
+                if act is not AiAction.NO_OBSERVATION and not labels:
+                    result.problems[index] = (
+                        f"answer for {item_id} records an observation "
+                        "with no labels")
+                    continue
+                clean["labels"] = labels
+            if kind is DecisionKind.API_SURFACE_REVIEW:
+                expectation = str(entry.get("auth_expectation") or "unknown")
+                if expectation not in ("required", "none", "unknown"):
+                    result.problems[index] = (
+                        f"answer for {item_id} has invalid "
+                        f"auth_expectation {expectation!r}")
+                    continue
+                clean["auth_expectation"] = expectation
+            if kind is DecisionKind.PARAMETER_RISK:
+                level = str(entry.get("level") or "info")
+                if level not in ("high", "medium", "low", "info"):
+                    result.problems[index] = (
+                        f"answer for {item_id} has invalid level {level!r}")
+                    continue
+                clean["level"] = level
+            if kind is DecisionKind.SCENARIO_CORRELATION:
+                if act is AiAction.RECORD_SCENARIO:
+                    title = entry.get("title")
+                    priority = str(entry.get("priority") or "")
+                    steps = entry.get("steps")
+                    refs = entry.get("evidence_refs")
+                    allowed_refs = list(
+                        ((packet.get("trusted_metadata") or {})
+                         .get("allowed_refs") or []))
+                    if not isinstance(title, str) or not title.strip():
+                        result.problems[index] = (
+                            f"answer for {item_id} has no scenario title")
+                        continue
+                    if priority not in SCENARIO_PRIORITIES:
+                        result.problems[index] = (
+                            f"answer for {item_id} has invalid "
+                            f"priority {priority!r}")
+                        continue
+                    if (not isinstance(steps, list) or not steps
+                            or len(steps) > 5
+                            or not all(isinstance(v, str) and v.strip()
+                                       for v in steps)):
+                        result.problems[index] = (
+                            f"answer for {item_id} has invalid steps")
+                        continue
+                    if (not isinstance(refs, list) or not refs
+                            or not all(isinstance(v, str) for v in refs)
+                            or any(v not in allowed_refs for v in refs)):
+                        result.problems[index] = (
+                            f"answer for {item_id} cites evidence refs "
+                            "that were not sent")
+                        continue
+                    clean["title"] = redact(title, limit=120)
+                    clean["priority"] = priority
+                    clean["steps"] = [redact(v, limit=240) for v in steps]
+                    clean["evidence_refs"] = list(dict.fromkeys(refs))[:8]
         result.valid[index] = clean
     return result
 
@@ -1019,6 +1178,168 @@ def _explain_candidates(state: RunState) -> list[Finding]:
     return [f for f in state.findings if not f.explanation]
 
 
+_JS_SIGNAL_RANK = {"auth_logic": 0, "token_handling": 1,
+                   "dynamic_request": 2, "client_validation": 3}
+
+
+def _js_review_candidates(state: RunState) -> list:
+    """Unreviewed snippets, highest-value signal first, quota-capped
+    by `plan` (one call, <= 8 items - the rest stay unreviewed)."""
+    return sorted(
+        [c for c in state.js_review_candidates if not c.reviewed],
+        key=lambda c: (_JS_SIGNAL_RANK.get(c.signal, 9),
+                       -len(c.related_endpoints), c.host, c.file, c.line),
+    )
+
+
+def _api_review_score(endpoint: Endpoint) -> tuple[int, list[str]]:
+    """Why this endpoint is worth one of ten AI slots, or (0, [])."""
+    labels = deterministic_endpoint_labels(endpoint)
+    reasons: list[str] = []
+    score = 0
+    sensitive = [label for label in labels if label in {
+        "admin_surface", "auth_surface", "wallet_payment_surface",
+        "account_surface", "export_surface"}]
+    if sensitive:
+        score += 2
+        reasons.append("deterministic labels: " + ",".join(sensitive))
+    if endpoint.dynamic_candidate:
+        score += 2
+        reasons.append("dynamic candidate (skeleton, never probed)")
+    if endpoint.auth_evidence in ("", "unknown"):
+        score += 1
+        reasons.append("auth requirement unknown")
+    risky = [param for param in endpoint.params
+             if parameter_risk_labels_for(param, endpoint.key)]
+    if risky:
+        score += 1
+        reasons.append("risky parameters: " + ",".join(risky[:4]))
+    if endpoint.method.upper() not in ("GET", "HEAD"):
+        score += 1
+        reasons.append(f"write method {endpoint.method}")
+    return score, reasons
+
+
+def parameter_risk_labels_for(name: str, endpoint_key: str) -> list[str]:
+    return classify_parameter(name, endpoint_key=endpoint_key)["labels"]
+
+
+def _api_review_candidates(state: RunState) -> list[Endpoint]:
+    """In-scope, unreviewed, sensitive-or-ambiguous endpoints only.
+
+    An endpoint deterministic rules already settled (auth proven by
+    probe/spec and no sensitive label) is never asked about; an
+    external endpoint is documented only and not sent for review.
+    """
+    scored = []
+    for endpoint in state.endpoints.values():
+        if endpoint.ai_review_status or endpoint.origin != "in_scope":
+            continue
+        score, _reasons = _api_review_score(endpoint)
+        if score >= 3:
+            scored.append((-score, endpoint.key, endpoint))
+    return [endpoint for _neg, _key, endpoint in sorted(scored)]
+
+
+def _parameter_risk_candidates(state: RunState) -> list:
+    """Ambiguous names on sensitive surfaces, not yet AI-reviewed."""
+    found = []
+    for parameter in state.parameters:
+        if parameter.ai_reviewed:
+            continue
+        result = classify_parameter(
+            parameter.name, endpoint_key=parameter.endpoint_key,
+            url=parameter.url)
+        if result["ambiguous"]:
+            found.append(parameter)
+    return sorted(found, key=lambda p: (p.host, p.endpoint_key, p.name))
+
+
+def _scenario_evidence(state: RunState, host: str) -> list[tuple[str, str]]:
+    """(ref, one-line summary) for state items a scenario may cite.
+
+    Bounded to 12 items, confirmed/VERIFY first. Only ids/keys that
+    exist in state are listed, and the validator rejects a scenario
+    citing anything else - the model cannot invent a surface.
+    """
+    items: list[tuple[int, str, str]] = []
+    for finding in state.findings:
+        if finding.host != host:
+            continue
+        rank = 0 if finding.status == "confirmed" else 1
+        items.append((rank, finding.id,
+                      f"finding {finding.category} status="
+                      f"{finding.status or finding.confidence.value} "
+                      f"severity={finding.severity} "
+                      f"endpoint={finding.endpoint_key or '-'}"))
+    for check in state.security_checks:
+        if check.host != host or check.status not in ("confirmed", "verify"):
+            continue
+        rank = 0 if check.status == "confirmed" else 1
+        items.append((rank, check.id,
+                      f"check {check.kind} status={check.status} "
+                      f"severity={check.severity} target={check.target}"))
+    for observation in state.ai_observations:
+        if observation.host != host or observation.status == "demoted":
+            continue
+        items.append((2, observation.id,
+                      f"observation {observation.kind} "
+                      f"labels={','.join(observation.labels)} "
+                      f"status={observation.status} "
+                      f"target={observation.target}"))
+    for endpoint in sorted(state.endpoints.values(), key=lambda e: e.key):
+        if endpoint.host != host:
+            continue
+        labels = deterministic_endpoint_labels(endpoint)
+        if labels:
+            items.append((3, endpoint.key,
+                          f"endpoint labels={','.join(labels)} "
+                          f"auth_evidence={endpoint.auth_evidence or 'unknown'} "
+                          f"probe={endpoint.probe_status}"))
+    for parameter in state.parameters:
+        if parameter.host != host:
+            continue
+        risk = parameter_risk(parameter)
+        if risk["level"] in ("high", "medium") and risk["labels"]:
+            items.append((4, parameter_key(parameter),
+                          f"parameter {parameter.name} "
+                          f"labels={','.join(risk['labels'])} "
+                          f"level={risk['level']}"))
+    items.sort(key=lambda row: (row[0], row[1]))
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for _rank, ref, summary in items:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        out.append((ref, summary))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _scenario_candidates(state: RunState) -> list[tuple[str, list[tuple[str, str]]]]:
+    """At most one host: the one with the richest citable evidence.
+
+    Needs at least two independent state items; a single finding is
+    already a finding, not a scenario. A host that already has a
+    scenario is not re-asked.
+    """
+    if len(state.attack_scenarios) >= 3:
+        return []
+    done = {scenario.host for scenario in state.attack_scenarios}
+    best: list[tuple[str, list[tuple[str, str]]]] = []
+    for host in sorted(state.hosts):
+        if host in done:
+            continue
+        evidence = _scenario_evidence(state, host)
+        if len(evidence) >= 2:
+            best.append((host, evidence))
+    best.sort(key=lambda row: (-len(row[1]), row[0]))
+    return best[:1]
+
+
+
 def plan(
     state: RunState,
     *,
@@ -1047,8 +1368,13 @@ def plan(
             skipped[kind.value] = skipped.get(kind.value, 0) + count
 
     frugal = bool(state.profile.frugal)
-    if frugal and wanted is None:
-        wanted = {k for k in PRIORITY if k not in FRUGAL_SKIPS}
+    if frugal:
+        # Frugal skips prose/scenario even when a stage names it:
+        # fewer calls is the whole point of the profile.
+        if wanted is None:
+            wanted = {k for k in PRIORITY if k not in FRUGAL_SKIPS}
+        else:
+            wanted = {k for k in wanted if k not in FRUGAL_SKIPS}
     #: EXPLAIN is opt-in only (`--explain`, `ScanProfile.explain_enabled`).
     #: A default run spends zero model calls on prose explanations, so the
     #: kind is dropped from the plan before any quota is spent on it —
@@ -1063,9 +1389,11 @@ def plan(
     def add(kind: DecisionKind, items: list[str], packets: list[dict]) -> None:
         nonlocal budget
         quota = QUOTAS[kind]
-        # A frugal run puts more items in each call. The packet limit still
-        # applies, so a batch that would overflow is chunked down below.
-        batch = quota.batch * (FRUGAL_BATCH_FACTOR if frugal else 1)
+        # A frugal run puts more items in each call - except the
+        # v1.12 bounded kinds, whose batch is a hard cost cap.
+        batch = quota.batch * (
+            FRUGAL_BATCH_FACTOR
+            if frugal and kind not in BOUNDED_KINDS else 1)
         calls = 0
         for start in range(0, len(items), batch):
             if calls >= quota.max_calls or budget <= 0:
@@ -1155,6 +1483,102 @@ def plan(
                         evidence=[c.window],
                     )
                     for c in candidates
+                ],
+            )
+        elif kind is DecisionKind.JS_LOGIC_REVIEW:
+            candidates = _js_review_candidates(state)
+            note_skipped(kind, sum(
+                1 for c in state.js_review_candidates if c.reviewed))
+            add(
+                kind,
+                [c.id for c in candidates],
+                [
+                    build_packet(
+                        AiQuestion.JS_LOGIC_REVIEW, host=c.host,
+                        summary=(f"signal={c.signal} file={c.file} "
+                                 f"line={c.line} endpoints="
+                                 f"{','.join(c.related_endpoints) or '-'}"),
+                        # Snippet in <=180-char evidence chunks: the
+                        # packet redactor caps each line at 200, and
+                        # the stored snippet is already secret-redacted.
+                        evidence=[
+                            c.snippet[i:i + 180]
+                            for i in range(0, min(len(c.snippet), 600), 180)
+                        ] or [c.signal],
+                    )
+                    for c in candidates
+                ],
+            )
+        elif kind is DecisionKind.API_SURFACE_REVIEW:
+            endpoints = _api_review_candidates(state)
+            note_skipped(kind, sum(
+                1 for e in state.endpoints.values()
+                if e.ai_review_status or e.origin != "in_scope"))
+            add(
+                kind,
+                [e.key for e in endpoints],
+                [
+                    build_packet(
+                        AiQuestion.API_SURFACE_REVIEW, host=e.host,
+                        summary=(f"{e.key} discovery={e.discovery.value} "
+                                 f"source_class={e.source_class or '-'} "
+                                 f"dynamic={e.dynamic_candidate}"),
+                        evidence=[
+                            "deterministic_labels=" + ",".join(
+                                deterministic_endpoint_labels(e) or ["none"]),
+                            f"auth={e.auth or 'unknown'} "
+                            f"auth_evidence={e.auth_evidence or 'unknown'} "
+                            f"probe_status={e.probe_status} "
+                            f"status={e.response_shape.get('status', '-')}",
+                            "params=" + (",".join(e.params) or "none"),
+                            *_api_review_score(e)[1],
+                        ],
+                    )
+                    for e in endpoints
+                ],
+            )
+        elif kind is DecisionKind.PARAMETER_RISK:
+            parameters = _parameter_risk_candidates(state)
+            note_skipped(kind, sum(
+                1 for p in state.parameters
+                if parameter_risk(p)["labels"]))
+            add(
+                kind,
+                [parameter_key(p) for p in parameters],
+                [
+                    build_packet(
+                        AiQuestion.PARAMETER_RISK, host=p.host,
+                        summary=(f"parameter {p.name} origin={p.origin} "
+                                 f"source={p.source} method={p.method or '-'}"),
+                        evidence=[
+                            f"endpoint={p.endpoint_key or p.url or '-'}",
+                            "deterministic: ambiguous name on a "
+                            "sensitive surface, no label settled",
+                        ],
+                    )
+                    for p in parameters
+                ],
+            )
+        elif kind is DecisionKind.SCENARIO_CORRELATION:
+            scenarios = _scenario_candidates(state)
+            add(
+                kind,
+                [host for host, _evidence in scenarios],
+                [
+                    build_packet(
+                        AiQuestion.SCENARIO_CORRELATION, host=host,
+                        summary=(f"host {host}: link the cited state "
+                                 "items into one prioritised, "
+                                 "hypothesis-only attack-surface scenario"),
+                        evidence=[
+                            f"{ref} | {summary}"
+                            for ref, summary in evidence
+                        ],
+                        trusted={
+                            "allowed_refs": [ref for ref, _s in evidence],
+                        },
+                    )
+                    for host, evidence in scenarios
                 ],
             )
         elif kind is DecisionKind.EXPLAIN:
@@ -1295,6 +1719,165 @@ def apply_answer(state: RunState, kind: DecisionKind, item: str, answer: dict) -
             )
         )
         state.js_candidates = [c for c in state.js_candidates if c.id != item]
+        return act.value
+
+    # -- v1.12 deeper analysis: observations/hypotheses only -------- #
+    # Deterministic evidence confirms or demotes every proposal here.
+    # Nothing below creates a finding, probes a target, changes a
+    # host state, or raises a confidence.
+    if kind is DecisionKind.JS_LOGIC_REVIEW:
+        candidate = next(
+            (c for c in state.js_review_candidates if c.id == item), None)
+        if candidate is None:
+            return ""
+        candidate.reviewed = True
+        if act is AiAction.NO_OBSERVATION:
+            return act.value
+        labels = [v for v in answer.get("labels") or []
+                  if v in JS_OBSERVATION_LABELS]
+        if not labels:
+            return ""
+        support = [f"deterministic signal={candidate.signal} "
+                   f"at {candidate.file}:{candidate.line}"]
+        # Supported only when the model's label agrees with the
+        # deterministic signal that selected the snippet; a different
+        # claim about the same snippet stays VERIFY.
+        status = "supported" if candidate.signal in labels else "verify"
+        if "client_side_check_bypass_surface" in labels:
+            status = "verify"
+            support.append(
+                "client-side check bypass needs authorised server-side "
+                "confirmation; never confirmed from bundle code alone")
+        state.ai_observations.append(AiObservation(
+            kind="js_logic", host=candidate.host, target=candidate.id,
+            labels=labels, note=str(answer.get("note") or ""),
+            status=status, support=support,
+            evidence_ids=list(answer.get("evidence_ids") or []),
+        ))
+        return act.value
+
+    if kind is DecisionKind.API_SURFACE_REVIEW:
+        endpoint = state.endpoints.get(item)
+        if endpoint is None:
+            return ""
+        if act is AiAction.NO_OBSERVATION:
+            endpoint.ai_review_status = "no_observation"
+            return act.value
+        labels = [v for v in answer.get("labels") or []
+                  if v in API_OBSERVATION_LABELS]
+        if not labels:
+            return ""
+        deterministic = deterministic_endpoint_labels(endpoint)
+        endpoint.surface_labels = deterministic
+        support: list[str] = []
+        demoted: list[str] = []
+        expectation = str(answer.get("auth_expectation") or "unknown")
+        if "likely_auth_required" in labels or expectation == "required":
+            if endpoint.auth_evidence == "authentication_required" \
+                    or endpoint.auth == "required":
+                support.append(
+                    "auth requirement proven by probe/spec evidence")
+            elif endpoint.auth_evidence == "unauthenticated_success":
+                demoted.append(
+                    "likely_auth_required contradicted by "
+                    "unauthenticated_success probe")
+            else:
+                support.append(
+                    "auth expectation is a proposal: probe/spec "
+                    "evidence does not settle it")
+        if "public_surface" in labels or expectation == "none":
+            if endpoint.auth_evidence == "unauthenticated_success":
+                support.append(
+                    "public surface proven by unauthenticated probe")
+            elif endpoint.auth_evidence == "authentication_required" \
+                    or endpoint.auth == "required":
+                demoted.append(
+                    "public_surface contradicted by "
+                    "authentication_required evidence")
+            else:
+                support.append(
+                    "public expectation is a proposal: no "
+                    "unauthenticated probe proves it")
+        agreed = [label for label in labels if label in deterministic]
+        if agreed:
+            support.append(
+                "deterministic path labels agree: " + ",".join(agreed))
+        if demoted and len(demoted) >= len(labels):
+            status = "demoted"
+        elif agreed and not demoted and (
+                "likely_auth_required" not in labels
+                or endpoint.auth_evidence == "authentication_required"
+                or endpoint.auth == "required"):
+            status = "supported"
+        else:
+            status = "verify"
+        endpoint.ai_surface_labels = labels
+        endpoint.ai_auth_expectation = expectation
+        endpoint.ai_review_status = status
+        state.ai_observations.append(AiObservation(
+            kind="api_surface", host=endpoint.host, target=endpoint.key,
+            labels=labels, note=str(answer.get("note") or ""),
+            status=status, support=[*support, *demoted],
+            evidence_ids=list(answer.get("evidence_ids") or []),
+        ))
+        return act.value
+
+    if kind is DecisionKind.PARAMETER_RISK:
+        parameter = next(
+            (p for p in state.parameters if parameter_key(p) == item),
+            None)
+        if parameter is None:
+            return ""
+        parameter.ai_reviewed = True
+        if act is AiAction.NO_OBSERVATION:
+            parameter.risk_labels = ["generic_input"]
+            parameter.risk_level = "info"
+            parameter.risk_source = "deterministic+ai"
+            parameter.risk_reason = (
+                "ambiguous name reviewed: model found no risk signal; "
+                "classification only, nothing was tested")
+            return act.value
+        labels = [v for v in answer.get("labels") or []
+                  if v in PARAMETER_RISK_LABELS]
+        if not labels:
+            return ""
+        level = str(answer.get("level") or "info")
+        if level not in ("high", "medium", "low", "info"):
+            level = "info"
+        parameter.risk_labels = labels
+        parameter.risk_level = level
+        parameter.risk_source = "deterministic+ai"
+        parameter.risk_reason = (
+            str(answer.get("note") or "")
+            or "ambiguous name classified by model from name/context; "
+               "classification only, nothing was tested")
+        return act.value
+
+    if kind is DecisionKind.SCENARIO_CORRELATION:
+        if act is AiAction.NO_OBSERVATION:
+            return act.value
+        host = state.hosts.get(item)
+        if host is None or len(state.attack_scenarios) >= 3:
+            return ""
+        refs = [v for v in answer.get("evidence_refs") or []
+                if isinstance(v, str)]
+        # Re-verify refs against live state: a replayed/cached answer
+        # citing an item that no longer exists is refused, not stored.
+        live_refs = {ref for ref, _s in _scenario_evidence(state, item)}
+        if not refs or any(ref not in live_refs for ref in refs):
+            return ""
+        if any(s.host == item and s.evidence_refs == refs
+               for s in state.attack_scenarios):
+            return act.value
+        state.attack_scenarios.append(AttackScenario(
+            host=item,
+            title=str(answer.get("title") or "")[:120],
+            priority=str(answer.get("priority") or "medium"),
+            steps=[str(v)[:240] for v in answer.get("steps") or []][:5],
+            evidence_refs=refs[:8],
+            hypothesis=True,
+            source="ai",
+        ))
         return act.value
 
     if kind is DecisionKind.EXPLAIN:

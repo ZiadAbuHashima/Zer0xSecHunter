@@ -33,6 +33,14 @@ class AiAction(str, Enum):
     TAG_HOST = "tag_host"
     GROUP_HOSTS = "group_hosts"
     EXPLAIN = "explain"
+    # deeper analysis (v1.12): observations/hypotheses only. None of
+    # these can create a finding, probe a target, or raise confidence;
+    # deterministic evidence confirms/demotes them in apply_answer.
+    RECORD_JS_OBSERVATION = "record_js_observation"
+    RECORD_API_OBSERVATION = "record_api_observation"
+    CLASSIFY_PARAMETER = "classify_parameter"
+    RECORD_SCENARIO = "record_scenario"
+    NO_OBSERVATION = "no_observation"
     # versions read out of a bundle
     RECORD_VERSION = "record_version"
     # an advisory the model proposes, which the table then has to confirm
@@ -46,6 +54,15 @@ class DecisionKind(str, Enum):
     DEEP_CRAWL = "deep_crawl"
     EXPLAIN = "explain"  # opt-in only (--explain); off by default
     SECRET_TRIAGE = "secret_triage"        # is this string in a bundle sensitive?
+    # Deeper, strictly bounded analysis (v1.12). Each kind is planned
+    # at most once per run (see ai.QUOTAS): JS logic snippets, API
+    # surface proposals, ambiguous-parameter classification, and one
+    # attack-surface scenario hypothesis. Deterministic rules run
+    # first; these only see the ambiguous/high-value residue.
+    JS_LOGIC_REVIEW = "js_logic_review"
+    API_SURFACE_REVIEW = "api_surface_review"
+    PARAMETER_RISK = "parameter_risk"
+    SCENARIO_CORRELATION = "scenario_correlation"
     # Retired (senior review, v1.4) — kept as enum members so old run.db rows
     # and cached answers still parse, but with no allowed actions: nothing
     # may be asked or applied under them any more. Versions are extracted
@@ -81,6 +98,14 @@ ALLOWED: dict[DecisionKind, frozenset[AiAction]] = {
     DecisionKind.DEEP_CRAWL: frozenset({AiAction.CRAWL_DEEP, AiAction.CRAWL_SHALLOW}),
     DecisionKind.EXPLAIN: frozenset({AiAction.EXPLAIN}),
     DecisionKind.SECRET_TRIAGE: frozenset({AiAction.KEEP_RESULT, AiAction.DROP_RESULT}),
+    DecisionKind.JS_LOGIC_REVIEW: frozenset(
+        {AiAction.RECORD_JS_OBSERVATION, AiAction.NO_OBSERVATION}),
+    DecisionKind.API_SURFACE_REVIEW: frozenset(
+        {AiAction.RECORD_API_OBSERVATION, AiAction.NO_OBSERVATION}),
+    DecisionKind.PARAMETER_RISK: frozenset(
+        {AiAction.CLASSIFY_PARAMETER, AiAction.NO_OBSERVATION}),
+    DecisionKind.SCENARIO_CORRELATION: frozenset(
+        {AiAction.RECORD_SCENARIO, AiAction.NO_OBSERVATION}),
     # Retired kinds: no actions. `is_allowed` refuses every answer for them.
     DecisionKind.CORRELATE: frozenset(),
     DecisionKind.VERSION_INFERENCE: frozenset(),

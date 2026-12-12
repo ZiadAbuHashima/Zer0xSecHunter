@@ -176,3 +176,33 @@ def test_deterministic_security_checks_classification(result):
     highlighted = {row["highlight"]
                    for row in payload["highlighted_endpoints"]}
     assert {"admin", "auth", "otp"} <= highlighted
+
+
+def test_deeper_ai_analysis_e2e_bounded_calls(result):
+    """v1.12: JS/API/parameter/scenario AI roles run on the fixture
+    in exactly three new sent calls, produce VERIFY observations and
+    one hypothesis, and never inflate findings."""
+    payload = json.loads(result.payload_path.read_text(encoding="utf-8"))
+    totals = payload["totals"]
+    assert totals["js_review_candidates"] >= 3
+    assert totals["ai_observations"] >= 10
+    assert totals["attack_scenarios"] == 1
+    assert totals["parameters_risky"] >= 4
+    by_kind = payload["coverage"]["ai_usage_summary"]["by_kind"]
+    assert by_kind["js_logic_review"] == 1
+    assert by_kind["api_surface_review+parameter_risk"] == 1
+    assert by_kind["scenario_correlation"] == 1
+    observations = payload["ai_analysis"]["observations"]
+    assert {o["kind"] for o in observations} == {"js_logic", "api_surface"}
+    assert all(o["status"] in ("supported", "verify", "demoted")
+               for o in observations)
+    scenario = payload["ai_analysis"]["scenarios"][0]
+    assert scenario["hypothesis"] is True
+    assert scenario["evidence_refs"]
+    risk_labels = {group["label"]
+                   for group in payload["ai_analysis"]["parameter_risk_groups"]}
+    assert {"object_id", "redirect_url", "amount_price"} <= risk_labels
+    markdown = result.report_path.read_text(encoding="utf-8")
+    for needle in ("### Parameter risk", "### AI observations",
+                   "### Attack-surface scenarios", "hypothesis"):
+        assert needle in markdown, needle

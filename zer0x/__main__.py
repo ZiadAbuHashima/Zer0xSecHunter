@@ -541,6 +541,15 @@ def _main(argv: list[str] | None = None) -> int:
                 "security_checks": [
                     c.model_dump(mode="json") for c in state.security_checks],
                 "js_weaknesses": [w.model_dump(mode="json") for w in state.js_weaknesses],
+                "ai_observations": [
+                    o.model_dump(mode="json")
+                    for o in getattr(state, "ai_observations", []) or []],
+                "attack_scenarios": [
+                    sc.model_dump(mode="json")
+                    for sc in getattr(state, "attack_scenarios", []) or []],
+                "js_review_candidates": [
+                    c.model_dump(mode="json")
+                    for c in getattr(state, "js_review_candidates", []) or []],
             }, ensure_ascii=False, indent=2))
             return 0
         print(f"run {state.run_id} · apex {state.scope.apex}"
@@ -565,6 +574,18 @@ def _main(argv: list[str] | None = None) -> int:
         for check in state.security_checks:
             print(f"  check [{check.status}/{check.severity}] "
                   f"{check.kind} {check.target}")
+        for param in state.parameters:
+            if (param.risk_level or "info") in ("high", "medium"):
+                print(f"  param-risk [{param.risk_level}] {param.name} "
+                      f"{','.join(param.risk_labels)} "
+                      f"({param.endpoint_key or param.url})")
+        for observation in getattr(state, "ai_observations", []) or []:
+            print(f"  ai-observation [{observation.status}] "
+                  f"{observation.kind} {','.join(observation.labels)} "
+                  f"{observation.target}")
+        for scenario in getattr(state, "attack_scenarios", []) or []:
+            print(f"  scenario [{scenario.priority}] {scenario.title} "
+                  f"(hypothesis, refs: {', '.join(scenario.evidence_refs)})")
         return 0
 
     with StateStore(args.db, read_only=True) as store:

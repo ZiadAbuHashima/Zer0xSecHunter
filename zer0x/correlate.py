@@ -550,6 +550,26 @@ class CorrelateStage:
         for host in state.hosts.values():
             ctx.store.upsert_host(host)
         notes.append(f"{added} new finding(s)")
+        # Scenario correlation (v1.12): one bounded call linking
+        # state items already recorded into a hypothesis. It runs
+        # after findings exist so it can cite them; it can never
+        # create a finding itself. Frugal/single-shot defer or skip
+        # it inside ai.plan / the single-shot pass.
+        if getattr(ctx, "single_shot", False):
+            notes.append(
+                "AI deferred (single-shot mode): scenario correlation "
+                "will be asked once, after correlate")
+        else:
+            outcome = run_decisions(
+                ctx, [DecisionKind.SCENARIO_CORRELATION],
+                stage="correlate")
+            if outcome.calls or outcome.applied:
+                notes.append(outcome.summary())
+            if state.attack_scenarios:
+                notes.append(
+                    f"{len(state.attack_scenarios)} attack-surface "
+                    "scenario hypothesis(es) recorded (hypothesis "
+                    "only, not tested)")
         return Artifact.of(ArtifactKind.FINDINGS, PipelineStage.CORRELATE, state.findings, notes)
 
     def _searchsploit_pass(self, ctx: StageContext, advisories, notes: list[str]) -> int:

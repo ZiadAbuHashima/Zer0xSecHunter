@@ -5,7 +5,7 @@
 
 ## الأفعال المقفولة (`actions.py`)
 
-`AiAction` فيه ١٣ فعل وبس، ومفيش موديل يقدر يخترع فعل جديد:
+`AiAction` فيه ٢٠ فعل وبس (منهم فعلان متقاعدان)، ومفيش موديل يقدر يخترع فعل جديد:
 
 | المجموعة | الأفعال |
 | --- | --- |
@@ -14,6 +14,7 @@
 | حقيقة النتيجة | `keep_result` `drop_result` |
 | وسوم وتجميع | `tag_host` `group_hosts` |
 | شرح | `explain` |
+| ملاحظات v1.12 | `record_js_observation` `record_api_observation` `classify_parameter` `record_scenario` `no_observation` |
 
 كل نوع قرار معلن له مجموعة فرعية، وأي إجابة برّه مجموعتها بتترمي (مش بتتحوّل):
 `ALLOWED[DecisionKind]`. الاختبارات بتتأكد إن كل نوع قرار له مجموعة، وإن مفيش فعل
@@ -31,6 +32,10 @@
 | `explain` | شرح بلغة عادية لكل finding | `explain` | `Finding.explanation` |
 | `secret_triage` | النص ده حساس فعلًا؟ (أي حاجة، مش الـ١١ صيغة بس) | `keep_result` / `drop_result` | `Secret` جديد |
 | `version_inference` | **متقاعد (v1.4)**: الإصدار بييجي من الاستخراج الحتمي بس؛ المجهول بيتسجل unknown ومبيتخمّنش | — | `Host.versions` |
+| `js_logic_review` | منطق auth/طلب ديناميكي/validation عميل في مقتطف JS منقّح صغير | `record_js_observation` / `no_observation` | `AiObservation` (VERIFY) |
+| `api_surface_review` | علاقة/تصنيف سطح endpoint حساس من الاسم والأدلة | `record_api_observation` / `no_observation` | `AiObservation` + labels |
+| `parameter_risk` | خطورة باراميتر غامض على سطح حساس | `classify_parameter` / `no_observation` | `Parameter.risk_*` |
+| `scenario_correlation` | ربط عناصر حالة موجودة في سيناريو فرضي | `record_scenario` / `no_observation` | `AttackScenario` (hypothesis) |
 
 ## إزاي كل قرار بيركب على المقفول
 
@@ -57,10 +62,14 @@
 | explain | ٥ | ٨ | ٤٠ finding |
 | secret_triage | ١٠ | ١٥ | ١٥٠ مرشح |
 | version_inference | متقاعد | — | — |
+| js_logic_review | ٨ | ١ | ٨ مقتطفات |
+| api_surface_review | ١٠ | ١ | ١٠ endpoints |
+| parameter_risk | ١٠ | ١ | ١٠ باراميترات (بيتدمج مع api_surface في نداء واحد) |
+| scenario_correlation | ١ | ١ | host واحد |
 
-أسوأ حالة = **٤٤ نداء**، والسقف `max_ai_calls = 60` (كانت ٥١ قبل ما
+أسوأ حالة = **٤٨ نداء مخطط** (الأدوار الجديدة v1.12 بتضيف ٣ نداءات مبعوتة كحد أقصى: JS + API/باراميترات مدمج + سيناريو)، والسقف `max_ai_calls = 60` (كانت ٥١ قبل ما
 القرارات التلاتة المتقاعدة تتشال؛ والتشغيلة الافتراضية من غير الشرح
-الاختياري ٣٦). وبحساب التوكنز: ٤٤ × ٤٠٠٠ حرف = ١٧٦ ألف، والسقف
+الاختياري ٣٦). وبحساب التوكنز: ٤٨ × ٤٠٠٠ حرف = ١٧٦ ألف، والسقف
 ٤٠٠ ألف. الاتنين تحت السقف بهوامش واضحة. والموديل مبقاش بيقترح
 استشارات (`advisory_lead` متقاعد هو كمان): الـ CVE من الجدول /
 `--feed` / `searchsploit` بس.

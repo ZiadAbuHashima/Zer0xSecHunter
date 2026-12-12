@@ -97,6 +97,12 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
             "positive_controls": sum(
                 1 for c in state.security_checks
                 if c.status == "positive_control"),
+            "ai_observations": len(
+                getattr(state, "ai_observations", []) or []),
+            "attack_scenarios": len(
+                getattr(state, "attack_scenarios", []) or []),
+            "js_review_candidates": len(
+                getattr(state, "js_review_candidates", []) or []),
         },
         "hosts": [
             {
@@ -153,6 +159,10 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
                 "dynamic_candidate": e.dynamic_candidate,
                 "response_shape": e.response_shape,
                 "origin": e.origin,
+                "surface_labels": list(e.surface_labels),
+                "ai_surface_labels": list(e.ai_surface_labels),
+                "ai_auth_expectation": e.ai_auth_expectation,
+                "ai_review_status": e.ai_review_status,
                 "notes": e.notes,
                 "raw_urls": e.raw_urls,
             }
@@ -224,18 +234,42 @@ def build_export(state: RunState, *, mask_secrets: bool = False) -> dict:
             ],
             "parameters_site": [
                 {"name": p.name, "host": p.host, "source": p.source,
-                 "endpoint": p.endpoint_key, "url": p.url, "method": p.method}
+                 "endpoint": p.endpoint_key, "url": p.url, "method": p.method,
+                 "risk_labels": list(p.risk_labels),
+                 "risk_level": p.risk_level or "info",
+                 "risk_source": p.risk_source,
+                 "risk_reason": p.risk_reason,
+                 "ai_reviewed": bool(p.ai_reviewed)}
                 for p in sorted(params["site"], key=lambda p: (p.host, p.name))
             ],
             "parameters_api": [
                 {"name": p.name, "host": p.host, "source": p.source,
-                 "endpoint": p.endpoint_key, "url": p.url, "method": p.method}
+                 "endpoint": p.endpoint_key, "url": p.url, "method": p.method,
+                 "risk_labels": list(p.risk_labels),
+                 "risk_level": p.risk_level or "info",
+                 "risk_source": p.risk_source,
+                 "risk_reason": p.risk_reason,
+                 "ai_reviewed": bool(p.ai_reviewed)}
                 for p in sorted(params["api"], key=lambda p: (p.host, p.name))
             ],
             "js_weaknesses": [
                 {"host": w.host, "file": w.file, "line": w.line, "kind": w.kind,
                  "severity": w.severity, "evidence": w.evidence, "detail": w.detail}
                 for w in sorted(state.js_weaknesses, key=lambda w: (w.host, w.file, w.line))
+            ],
+        },
+        "ai_analysis": {
+            "js_review_candidates": [
+                c.model_dump(mode="json")
+                for c in getattr(state, "js_review_candidates", []) or []
+            ],
+            "observations": [
+                o.model_dump(mode="json")
+                for o in getattr(state, "ai_observations", []) or []
+            ],
+            "scenarios": [
+                sc.model_dump(mode="json")
+                for sc in getattr(state, "attack_scenarios", []) or []
             ],
         },
         "security_checks": [

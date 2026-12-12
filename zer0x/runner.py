@@ -330,6 +330,31 @@ FIELDS_BY_KIND = {
     "secret_triage": "none",
     "explain": '"text": at most three sentences of plain language',
     "tool_remedy": "none",
+    # v1.12: structured observations only. Labels are closed sets;
+    # anything else is discarded by the validator. A proposal never
+    # becomes a finding - deterministic evidence judges it.
+    "js_logic_review": (
+        '"labels": subset of auth_logic, dynamic_request, '
+        'client_validation, token_handling, '
+        'client_side_check_bypass_surface, sensitive_endpoint_reference; '
+        '"note": at most 240 chars, VERIFY wording only'),
+    "api_surface_review": (
+        '"labels": subset of admin_surface, auth_surface, '
+        'wallet_payment_surface, account_surface, export_surface, '
+        'idor_candidate, redirect_surface, injection_surface, '
+        'likely_auth_required, public_surface; '
+        '"auth_expectation": required|none|unknown; '
+        '"note": at most 240 chars'),
+    "parameter_risk": (
+        '"labels": subset of object_id, idor_candidate, redirect_url, '
+        'file_path, role_privilege, amount_price, token_secret, '
+        'injection_surface, account_reference, generic_input; '
+        '"level": high|medium|low|info; "note": at most 240 chars'),
+    "scenario_correlation": (
+        '"title": at most 120 chars; "priority": high|medium|low; '
+        '"steps": 1-5 short hypothesis steps for authorised manual '
+        'testing; "evidence_refs": only refs from trusted_metadata '
+        'allowed_refs; "note": at most 240 chars'),
 }
 
 ACTIONS_BY_KIND = {
@@ -339,6 +364,10 @@ ACTIONS_BY_KIND = {
     "secret_triage": ["keep_result", "drop_result"],
     "explain": ["explain"],
     "tool_remedy": ["retry_same", "retry_pn", "retry_headless", "reduce_rate", "skip_host", "stop_tool"],
+    "js_logic_review": ["record_js_observation", "no_observation"],
+    "api_surface_review": ["record_api_observation", "no_observation"],
+    "parameter_risk": ["classify_parameter", "no_observation"],
+    "scenario_correlation": ["record_scenario", "no_observation"],
 }
 
 

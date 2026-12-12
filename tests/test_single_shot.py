@@ -137,17 +137,20 @@ def test_no_model_calls_during_the_stages(single_shot_run):
 def test_the_fixture_fits_in_one_call(single_shot_run):
     state = single_shot_run["state"]
     client = single_shot_run["client"]
-    # 1 preflight probe + 1 single-shot decision call; both counted
-    # in usage accounting (point 18), the decision call is the one
-    # the single-shot outcome reports.
-    assert client.calls == 2
+    # 1 preflight probe + the single-shot decision chunk(s); both
+    # counted in usage accounting (point 18). Since v1.12 the
+    # fixture's bounded JS/API/parameter/scenario items push the
+    # merged prompt past one honest chunk, so it splits into two
+    # decision calls - recorded, never truncated, still bounded.
+    assert client.calls == 1 + state.ai_single_shot_calls
+    assert state.ai_single_shot_calls <= 2
     assert [row["purpose"] for row in client.usage
-            if row["purpose"] != "count_tokens"] == ["preflight", "decision"]
+            if row["purpose"] != "count_tokens"] == (
+                ["preflight"] + ["decision"] * state.ai_single_shot_calls)
     assert state.ai_single_shot is True
-    assert state.ai_single_shot_chunks == 1
-    assert state.ai_single_shot_split is False
+    assert state.ai_single_shot_chunks == state.ai_single_shot_calls
+    assert state.ai_single_shot_split is (state.ai_single_shot_chunks > 1)
     assert state.ai_single_shot_items >= 10
-    assert state.ai_single_shot_calls == 1
 
 
 def test_the_single_shot_run_still_finds_what_the_default_run_finds(single_shot_run):

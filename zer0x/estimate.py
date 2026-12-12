@@ -34,11 +34,18 @@ FLAT: dict[DecisionKind, int] = {
     DecisionKind.RESULT_REALITY: 1,
     DecisionKind.EXPLAIN: 1,
     DecisionKind.TOOL_REMEDY: 1,
+    # v1.12 bounded kinds: at most one planned call each; API +
+    # parameter merge into one sent call (see ai.PHASES), so the
+    # three together add at most 3 sent calls to a default run.
+    DecisionKind.JS_LOGIC_REVIEW: 1,
+    DecisionKind.API_SURFACE_REVIEW: 1,
+    DecisionKind.PARAMETER_RISK: 1,
+    DecisionKind.SCENARIO_CORRELATION: 1,
 }
 
-#: A frugal run asks bigger batches and skips the prose pass.
+#: A frugal run asks bigger batches and skips prose + scenario.
 FRUGAL_BATCH_FACTOR = 3
-FRUGAL_SKIPS = (DecisionKind.EXPLAIN,)
+FRUGAL_SKIPS = (DecisionKind.EXPLAIN, DecisionKind.SCENARIO_CORRELATION)
 
 
 def estimate_calls(hosts: int, *, js_assets: int = 0, frugal: bool = False,
@@ -63,7 +70,11 @@ def estimate_calls(hosts: int, *, js_assets: int = 0, frugal: bool = False,
             candidates = float(FLAT[kind])
         else:
             candidates = 0.0
-        batch = quota.batch * (FRUGAL_BATCH_FACTOR if frugal else 1)
+        from .ai import BOUNDED_KINDS
+
+        batch = quota.batch * (
+            FRUGAL_BATCH_FACTOR
+            if frugal and kind not in BOUNDED_KINDS else 1)
         high = min(quota.max_calls, ceil(candidates / batch)) if candidates else 0
         low = min(high, ceil(candidates * 0.5 / batch)) if candidates else 0
         low_total += low

@@ -79,7 +79,7 @@ def test_no_action_can_be_produced_outside_its_decision():
 
 
 def test_every_quota_fits_under_the_ai_cap():
-    assert worst_case_calls() == 44
+    assert worst_case_calls() == 48
     assert worst_case_calls() <= Budgets().max_ai_calls
     assert worst_case_calls() == sum(q.max_calls for q in QUOTAS.values())
 
@@ -408,4 +408,4 @@ def test_the_js_decisions_are_inside_the_quota_arithmetic():
     # Version inference has no quota any more: versions are extracted
     # deterministically and never asked of the model.
     assert DecisionKind.VERSION_INFERENCE not in QUOTAS
-    assert worst_case_calls() == 44
+    assert worst_case_calls() == 48

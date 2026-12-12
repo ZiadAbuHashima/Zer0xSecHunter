@@ -547,3 +547,113 @@ def version_candidates(text: str, *, host: str, file: str, known: set[str]) -> l
             )
         )
     return out
+
+
+# -- bounded JS logic review candidates (v1.12) ------------------------------ #
+#
+# Deterministic selection around the three places client code actually
+# decides something: auth/role logic, dynamic request construction,
+# and client-side validation. The model sees at most a handful of
+# redacted snippets per run (ai.QUOTAS: one batched call, <= 8 items),
+# never a bundle. Framework internals without app signals are skipped
+# the same way dangerous sinks are.
+
+MAX_JS_REVIEW_PER_FILE = 3
+MAX_JS_REVIEW_TOTAL = 24
+MAX_JS_SNIPPET_CHARS = 600
+
+_JS_REVIEW_SIGNALS: tuple[tuple[str, re.Pattern], ...] = (
+    ("auth_logic", re.compile(
+        r"(?:isAdmin|isAuthenticated|isLoggedIn|hasPermission|canAccess|"
+        r"role\s*[!=]==?\s*[\"'][a-z_]+[\"']|"
+        r"(?:localStorage|sessionStorage)\s*\.\s*getItem\s*\(\s*[\"']"
+        r"(?:role|isAdmin|is_admin|admin|token|authToken)[\"']\s*\))", re.I)),
+    ("dynamic_request", re.compile(
+        r"(?:fetch|axios(?:\.\w+)?|XMLHttpRequest|\$\.ajax)\s*\([^)]{0,160}?"
+        r"(?:\$\{|\+|encodeURIComponent|template|url\s*[:=])", re.I | re.S)),
+    ("client_validation", re.compile(
+        r"(?:otp|password|amount|balance|withdraw|limit)[\w$.\s]{0,60}?"
+        r"(?:length\s*[<>=!]=?|<\s*\d|>\s*\d|\.test\s*\(|disabled\s*=|"
+        r"parseFloat|Number\s*\()", re.I)),
+    ("token_handling", re.compile(
+        r"(?:Authorization\s*[:=][^,}\n]{0,80}(?:\+|\$\{|getItem|token)|"
+        r"(?:localStorage|sessionStorage)\s*\.\s*setItem\s*\(\s*[\"']"
+        r"(?:token|authToken|access_token|jwt|refresh_token)[\"'])", re.I)),
+)
+
+_ENDPOINT_IN_SNIPPET_RE = re.compile(
+    r"[\"'`](/(?:api|auth|admin|wallet|account|settings|me)[^\"'`\s]{0,100})[\"'`]")
+
+
+def redact_js_snippet(snippet: str, *, confirmed: dict[str, str]) -> str:
+    """A snippet the model may see: code shape, never a secret value.
+
+    Provider-confirmed values become `<confirmed:rule:length>`;
+    connection strings, auth headers and sensitive assignments lose
+    their values; any remaining long mixed token is cut. Endpoint
+    paths survive - they are the point of the review.
+    """
+    text = snippet or ""
+    for value in sorted(confirmed, key=len, reverse=True):
+        if value and value in text:
+            text = text.replace(
+                value, f"<confirmed:{confirmed[value]}:{len(value)}>")
+    text = CONNECTION_RE.sub("[connection-string]", text)
+    text = AUTH_HEADER_RE.sub(
+        lambda m: m.group(0).split(m.group(1))[0] + "[token]", text)
+
+    def _assign(match: re.Match) -> str:
+        whole = match.group(0)
+        value = match.group(2)
+        return whole.replace(value, f"[redacted:{len(value)}]")
+
+    text = ASSIGN_RE.sub(_assign, text)
+    # JWT-shaped and other long mixed tokens that no rule claimed.
+    text = re.sub(r"\beyJ[A-Za-z0-9._\-]{20,}\b", "[jwt]", text)
+    text = re.sub(
+        r"(?<=[\"'`])[A-Za-z0-9+/=_.\-]{28,}(?=[\"'`])",
+        lambda m: m.group(0) if "/" in m.group(0) else "[long-value]",
+        text)
+    text = re.sub(r"\S{80,}", "[long-token]", text)
+    return text[:MAX_JS_SNIPPET_CHARS]
+
+
+def find_js_review_candidates(text: str, *, host: str, file: str,
+                              limit: int = MAX_JS_REVIEW_PER_FILE) -> list:
+    """Bounded, redacted snippets around sensitive client logic.
+
+    At most `limit` per file, one per signal kind first (auth before
+    dynamic before validation), exact-duplicate snippets dropped.
+    A snippet that is only framework machinery (no app endpoint, no
+    auth/validation vocabulary beyond the sink itself) is skipped.
+    """
+    from .state import JsReviewCandidate
+
+    if not text or limit <= 0:
+        return []
+    confirmed = _confirmed_values(text)
+    found: list = []
+    seen: set[str] = set()
+    for signal, pattern in _JS_REVIEW_SIGNALS:
+        for match in pattern.finditer(text):
+            start = max(0, match.start() - 220)
+            end = min(len(text), match.end() + 260)
+            snippet = redact_js_snippet(
+                text[start:end].replace("\r", " "), confirmed=confirmed)
+            snippet = re.sub(r"[ \t]+", " ", snippet).strip()
+            key = snippet[:160]
+            if not snippet or key in seen:
+                continue
+            seen.add(key)
+            endpoints = sorted(set(
+                _ENDPOINT_IN_SNIPPET_RE.findall(snippet)))[:4]
+            found.append(JsReviewCandidate(
+                host=host, file=file,
+                line=_line_index(text, match.start()) + 1,
+                signal=signal, snippet=snippet,
+                related_endpoints=endpoints,
+            ))
+            break  # one snippet per signal per file: breadth, not volume
+        if len(found) >= limit:
+            break
+    return found[:limit]

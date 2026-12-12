@@ -156,6 +156,29 @@ def _checks_not_checked(state: RunState) -> list[str]:
     return out
 
 
+def _parameter_risk_groups(state: RunState) -> list[dict]:
+    """Parameters grouped by risk level/label, highest first."""
+    from .inventory import parameter_risk
+
+    groups: dict[tuple[str, str], list[str]] = {}
+    for parameter in state.parameters:
+        risk = parameter_risk(parameter)
+        labels = risk["labels"] or ["unclassified"]
+        for label in labels:
+            groups.setdefault((risk["level"], label), []).append(
+                f"{parameter.name} ({parameter.origin}, "
+                f"{parameter.endpoint_key or parameter.url or parameter.host})")
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    return [
+        {"level": level, "label": label,
+         "count": len(sorted(set(names))),
+         "parameters": sorted(set(names))[:20]}
+        for (level, label), names in sorted(
+            groups.items(), key=lambda row: (order.get(row[0][0], 9), row[0][1]))
+        if level in ("high", "medium", "low")
+    ]
+
+
 def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
     """Everything the report says, as data. Built from state only.
 
@@ -285,6 +308,15 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "parameters": len(state.parameters),
             "parameters_site": sum(1 for p in state.parameters if p.origin == "site"),
             "parameters_api": sum(1 for p in state.parameters if p.origin == "api"),
+            "parameters_risky": sum(
+                1 for p in state.parameters
+                if (p.risk_level or "info") in ("high", "medium")),
+            "js_review_candidates": len(
+                getattr(state, "js_review_candidates", []) or []),
+            "ai_observations": len(
+                getattr(state, "ai_observations", []) or []),
+            "attack_scenarios": len(
+                getattr(state, "attack_scenarios", []) or []),
             "js_weaknesses": len(state.js_weaknesses),
             "security_checks": len(state.security_checks),
             "checks_confirmed": sum(
@@ -419,7 +451,15 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                      "auth_context": state.endpoints[k].auth_context,
                      "auth_evidence": state.endpoints[k].auth_evidence,
                      "probe_status": state.endpoints[k].probe_status,
-                     "source_class": state.endpoints[k].source_class}
+                     "source_class": state.endpoints[k].source_class,
+                     "surface_labels": list(
+                         state.endpoints[k].surface_labels),
+                     "ai_surface_labels": list(
+                         state.endpoints[k].ai_surface_labels),
+                     "ai_auth_expectation": (
+                         state.endpoints[k].ai_auth_expectation),
+                     "ai_review_status": (
+                         state.endpoints[k].ai_review_status)}
                     for k in a.endpoint_keys if k in state.endpoints],
             }
             for a in sorted(state.api_surfaces.values(), key=lambda a: a.host)
@@ -437,13 +477,23 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             ],
             "parameters_site": [
                 {"name": p.name, "host": p.host, "source": p.source,
-                 "endpoint": p.endpoint_key, "url": p.url}
+                 "endpoint": p.endpoint_key, "url": p.url,
+                 "risk_labels": list(p.risk_labels),
+                 "risk_level": p.risk_level or "info",
+                 "risk_source": p.risk_source,
+                 "risk_reason": p.risk_reason,
+                 "ai_reviewed": bool(p.ai_reviewed)}
                 for p in sorted((p for p in state.parameters if p.origin == "site"),
                                 key=lambda p: (p.host, p.name))
             ],
             "parameters_api": [
                 {"name": p.name, "host": p.host, "source": p.source,
-                 "endpoint": p.endpoint_key, "url": p.url}
+                 "endpoint": p.endpoint_key, "url": p.url,
+                 "risk_labels": list(p.risk_labels),
+                 "risk_level": p.risk_level or "info",
+                 "risk_source": p.risk_source,
+                 "risk_reason": p.risk_reason,
+                 "ai_reviewed": bool(p.ai_reviewed)}
                 for p in sorted((p for p in state.parameters if p.origin == "api"),
                                 key=lambda p: (p.host, p.name))
             ],
@@ -464,6 +514,37 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
                 for j in sorted(state.js_assets.values(), key=lambda j: j.url)
                 if j.api_bases or j.backend_hosts or j.websocket_urls
             ],
+        },
+        "ai_analysis": {
+            "js_review_candidates": [
+                {"id": c.id, "host": c.host, "file": c.file,
+                 "line": c.line, "signal": c.signal,
+                 "related_endpoints": c.related_endpoints,
+                 "reviewed": bool(c.reviewed)}
+                for c in sorted(
+                    getattr(state, "js_review_candidates", []) or [],
+                    key=lambda c: (c.host, c.file, c.line))
+            ],
+            "observations": [
+                {"id": o.id, "kind": o.kind, "host": o.host,
+                 "target": o.target, "labels": o.labels,
+                 "note": o.note, "status": o.status,
+                 "support": o.support,
+                 "evidence_ids": o.evidence_ids, "source": o.source}
+                for o in sorted(
+                    getattr(state, "ai_observations", []) or [],
+                    key=lambda o: (o.host, o.kind, o.target))
+            ],
+            "scenarios": [
+                {"id": sc.id, "host": sc.host, "title": sc.title,
+                 "priority": sc.priority, "steps": sc.steps,
+                 "evidence_refs": sc.evidence_refs,
+                 "hypothesis": True, "source": sc.source}
+                for sc in sorted(
+                    getattr(state, "attack_scenarios", []) or [],
+                    key=lambda sc: (sc.host, sc.title))
+            ],
+            "parameter_risk_groups": _parameter_risk_groups(state),
         },
         "coverage": {
             "stages": stages,
@@ -750,6 +831,16 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
     add(
         f"- Findings: **{totals['findings']}** "
         f"(confirmed {totals['findings_confirmed']} - inferred {totals['findings_inferred']})."
+    )
+    add(
+        f"- AI analysis (bounded, VERIFY/hypothesis only): "
+        f"**{totals.get('ai_observations', 0)}** observation(s) from "
+        f"**{totals.get('js_review_candidates', 0)}** JS snippet "
+        f"candidate(s), **{totals.get('attack_scenarios', 0)}** "
+        f"scenario hypothesis(es), "
+        f"**{totals.get('parameters_risky', 0)}** high/medium-risk "
+        "parameter classification(s). AI proposals never become "
+        "findings; deterministic evidence confirms or demotes them."
     )
     add(
         f"- Deterministic security checks: **{totals.get('security_checks', 0)}** "
@@ -1260,6 +1351,66 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
             )
         )
     add("")
+
+    # Parameter risk + AI observations + scenarios (v1.12), under
+    # the API/inventory section: classification and hypotheses,
+    # clearly fenced from confirmed findings.
+    ai_analysis = payload.get("ai_analysis") or {}
+    add("### Parameter risk (classification only - nothing was tested)")
+    add("")
+    risk_groups = ai_analysis.get("parameter_risk_groups") or []
+    if risk_groups:
+        lines.extend(_table(
+            ["Level", "Label", "Count", "Parameters (examples)"],
+            [[group["level"], group["label"], str(group["count"]),
+              "; ".join(group["parameters"][:5])]
+             for group in risk_groups]))
+    else:
+        add("_No high/medium/low parameter risk classifications in this run._")
+        add("")
+    add("### AI observations (VERIFY - proposals judged by deterministic evidence)")
+    add("")
+    observations = ai_analysis.get("observations") or []
+    if observations:
+        add("> Model proposals from bounded JS snippets and endpoint/"
+            "parameter names. `supported` means deterministic evidence "
+            "agrees, `verify` needs authorised confirmation, `demoted` "
+            "was contradicted by evidence. None of these is a finding.")
+        add("")
+        lines.extend(_table(
+            ["Kind", "Host", "Status", "Labels", "Target", "Note / support"],
+            [[o["kind"], f"`{o['host']}`", o["status"].upper(),
+              ", ".join(o["labels"]), f"`{o['target']}`",
+              (o["note"] + (" | " if o["note"] and o["support"] else "")
+               + "; ".join(o["support"][:2]))[:180]]
+             for o in observations[:40]]))
+        if len(observations) > 40:
+            add(f"_... and {len(observations) - 40} more observation(s) in `report.json`._")
+            add("")
+    else:
+        add("_No AI observations in this run (no model, no candidate "
+            "reached the threshold, or the model recorded none)._")
+        add("")
+    add("### Attack-surface scenarios (hypotheses - not tested)")
+    add("")
+    scenarios = ai_analysis.get("scenarios") or []
+    if scenarios:
+        add("> Prioritised hypotheses linking items already in this "
+            "report, for authorised manual testing. A scenario is "
+            "not a confirmed vulnerability and nothing in it was "
+            "exploited or tested by this tool.")
+        add("")
+        for scenario in scenarios:
+            add(f"- **[{scenario['priority']}] {scenario['title']}** "
+                f"(`{scenario['host']}`)")
+            for step in scenario["steps"]:
+                add(f"  - {step}")
+            add("  - Evidence refs: "
+                + ", ".join(f"`{ref}`" for ref in scenario["evidence_refs"]))
+        add("")
+    else:
+        add("_No scenario hypothesis in this run._")
+        add("")
 
     # 8. the model's prose, fenced off
     add("## 8. Plain-language explanation - written by a model, not evidence")
