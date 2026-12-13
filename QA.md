@@ -1601,3 +1601,36 @@ form pages fetched in parallel (10 workers, deterministic apply,
 every page still read), governed rps_per_host 2 -> 10 (katana
 already crawls same host at 20; adaptive 429/503 backoff kept).
 Fixture double-run test: >780s -> 86s.
+
+## v1.15.0 — no crawl truncation, parallel hosts, fast JS (2026-12-13)
+
+Live pepper.com run: 201 hosts, 17 alive, crawl 20 hosts / 5103
+items in 968s, jenkins crawl truncated at 18,055 URLs (output cap),
+js_analysis past 1012s and still running. User: crawl stopped at
+~5k though more exists; JS delay very long.
+
+Root causes: (1) KATANA_MAX_OUTPUT_BYTES=64MB killed katana stdout
+at ~18k JSONL rows; row cap 100k behind it. (2) Hosts crawled one
+katana at a time. (3) JS stage serial: every bundle fetch, then
+every source-map fetch, then analysis, one request at a time, plus
+serial harvest page fetches; identical vendor bundles re-scanned
+per host; no progress counts, so it looked hung.
+
+Fixes: runner max_output_bytes=0 = explicitly uncapped (streamed
+to disk, stream-parsed line by line, raw emptied after parse);
+katana row/byte caps 0. Normal katana for up to 4 hosts in
+parallel (per-host -rl/-c unchanged, headless sequential, ingest
+sequential in plan order; runner call indexing locked). JS:
+lookahead prefetch window (10 parallel bundle fetches, source map
+submitted when its bundle lands, bounded bodies in memory),
+harvest pages fetched in parallel chunks with exact-URL dedup,
+analysis cached by sha256+filename and re-attributed per
+host/file, live progress + heartbeat counts (fetched/analysed).
+
+Timing proof (synthetic, 5000 crawl URLs, 200 bundles = 20 unique
+bodies duplicated across hosts, 20ms/fetch, 420 fetches):
+before 16.40s, after 1.36s, identical counts (200 bundles read,
+200 endpoints). Tests: tests/test_perf_v115.py (4: uncapped runner
+vs capped, katana caps off, 4-host parallel crawl uncapped with
+peak>=3, JS parallel fetch peak>=5 + content dedup per-host
+endpoints + progress counts).

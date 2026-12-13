@@ -16,6 +16,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -61,12 +62,17 @@ from .state import (
 DEFAULT_MODEL_BASE = "https://generativelanguage.googleapis.com"
 
 
-#: Hard ceiling on one tool's stdout, for every external tool. Before
-#: this, subprocess.run(capture_output=True) loaded the tool's entire
-#: output into RAM and only then wrote it to disk - a katana crawl with
-#: no URL cap could grow output until the VM froze. Output now streams
+#: Default ceiling on one tool's stdout. Before this,
+#: subprocess.run(capture_output=True) loaded the tool's entire
+#: output into RAM and only then wrote it to disk. Output now streams
 #: straight to a file, the file size is polled, and the process group
 #: is killed at the cap, keeping the partial result.
+#: ``max_output_bytes=0`` is the explicit NO-CAP mode: output still
+#: streams to disk (never RAM) and is stream-parsed line by line by
+#: the caller, so a katana crawl is never truncated at an arbitrary
+#: byte count (the live jenkins crawl died at 18,055 URLs / 64MB of
+#: JSONL - coverage lost to a resource knob, against the operator
+#: rule). ``None`` keeps this default for every other tool.
 DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_STDERR_BYTES = 1024 * 1024
 
@@ -80,12 +86,16 @@ class SubprocessToolRunner:
     of the whole run dying because `naabu` is not installed.
 
     Resource bounds, always on: stdout streams to a file (never held in
-    RAM), capped at `max_output_bytes` (default 32MB, per-call override);
+    RAM), capped at `max_output_bytes` (default 32MB, per-call override;
+    0 = no cap, streamed to disk and stream-parsed by the caller - the
+    katana crawl path, where a byte cap truncates coverage);
     stderr likewise capped; the whole process group is killed on cap or
     timeout so a tool's children (katana's browser) cannot outlive it.
     A capped/timed-out result is `truncated=True` with the partial
     output kept - stages record the coverage limit, never present it
-    as complete.
+    as complete. Thread-safe: hosts crawl in parallel through one
+    runner, so call indexing is locked (two katana processes must
+    never share an output file).
     """
 
     def __init__(
@@ -102,6 +112,7 @@ class SubprocessToolRunner:
         self.concurrency = concurrency
         self.max_output_bytes = max_output_bytes
         self.calls: list[list[str]] = []
+        self._calls_lock = threading.Lock()
 
     def run(
         self,
@@ -114,7 +125,9 @@ class SubprocessToolRunner:
         progress_callback=None,
     ) -> ToolResult:
         argv = [str(a) for a in argv]
-        self.calls.append(argv)
+        with self._calls_lock:
+            self.calls.append(argv)
+            call_index = len(self.calls)
         binary = argv[0] if argv else ""
         started = time.monotonic()
         if not shutil.which(binary):
@@ -125,9 +138,11 @@ class SubprocessToolRunner:
                 stderr_tail=f"command not found: {binary}",
                 note="binary_missing",
             )
-        cap = max_output_bytes or self.max_output_bytes
-        out_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.out"
-        err_path = self.workdir / f"{Path(binary).name}-{len(self.calls)}.err"
+        # None = runner default; 0 = explicitly uncapped (streamed to
+        # disk, stream-parsed by caller); >0 = that byte cap.
+        cap = self.max_output_bytes if max_output_bytes is None else max_output_bytes
+        out_path = self.workdir / f"{Path(binary).name}-{call_index}.out"
+        err_path = self.workdir / f"{Path(binary).name}-{call_index}.err"
         deadline = None if timeout_s is None else started + (timeout_s or self.default_timeout_s)
         if self.concurrency is not None:
             with self.concurrency.slot():
@@ -168,7 +183,7 @@ class SubprocessToolRunner:
                                 now - started)
                         except Exception:
                             pass  # progress never kills the tool
-                    if out_path.stat().st_size > cap or err_path.stat().st_size > MAX_STDERR_BYTES:
+                    if (cap and out_path.stat().st_size > cap) or err_path.stat().st_size > MAX_STDERR_BYTES:
                         outcome = "output_cap"
                         self._kill_group(proc)
                         break
@@ -180,7 +195,7 @@ class SubprocessToolRunner:
             return ToolResult(argv=argv, exit_code=126,
                               stderr_tail=f"{type(exc).__name__}: {exc}")
         output_bytes = out_path.stat().st_size if out_path.exists() else 0
-        if output_bytes > cap:
+        if cap and output_bytes > cap:
             # Keep exactly the first `cap` bytes; parsers skip the
             # possibly-partial last line instead of inventing a record.
             with open(out_path, "r+b") as handle:

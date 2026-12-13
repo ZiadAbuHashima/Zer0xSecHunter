@@ -74,17 +74,26 @@ CRAWL_TIMEOUT_S = None  # no crawl time limit (user rule): a slow -c 1 crawl
 # takes the time the site needs; per-request -timeout 10 and the output
 # byte cap bound a hung/flooding tool without losing coverage to a clock.
 
-#: Katana RESOURCE bounds - deliberately not a crawl time limit. The
-#: operator rejected time limits: a site with many links legitimately
-#: needs minutes, and a clock cap silently loses half the links. What
-#: froze the VM was unbounded resources: stdout loaded into RAM, raw
-#: JSONL parsed whole, buckets uncapped. So output streams to disk,
-#: rows are flattened one line at a time (raw bodies discarded), raw
-#: output is truncated after parsing, and only a runaway-output safety
-#: stop (rows/bytes below) can cut a crawl - reported as truncated
-#: with counts, partial results kept, never as complete.
-KATANA_MAX_ROWS = 100_000
-KATANA_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+#: Katana output: NO row cap and NO byte cap (0 = uncapped). The
+#: operator rejected limits that lose results, and the live pepper.com
+#: run proved the point: the 64MB stdout cap killed the jenkins crawl
+#: at 18,055 URLs while more existed. What froze the VM historically
+#: was unbounded *memory*: stdout loaded into RAM, raw JSONL parsed
+#: whole. That is already fixed without a coverage cap: output
+#: streams to a file on disk, rows are flattened one line at a time
+#: (raw bodies discarded by -ob/-or and the parser), ingest is
+#: chunked, and the raw file is emptied after parsing. Disk, not a
+#: byte knob, is the bound - and a crawl that ends is katana's own
+#: depth/scope ending, reported complete only then.
+KATANA_MAX_ROWS = 0
+KATANA_MAX_OUTPUT_BYTES = 0
+
+#: Hosts crawled at once (normal katana only). Each katana keeps its
+#: own -rl/-c per-host bounds; this only overlaps the waiting.
+CRAWL_HOST_WORKERS = 4
+#: JS bundle/page fetches in flight at once. The governed rate
+#: limiter still paces per host; this overlaps request latency.
+JS_FETCH_WORKERS = 10
 
 
 def parse_katana_jsonl_capped(
@@ -396,6 +405,50 @@ class CrawlStage:
         # bundles - where auth/wallet/admin API endpoints live - are
         # harvested even when katana dies on the homepage crawl.
         self._seed_known_pages(ctx, [h for h in order if h in set(crawlable) and h not in duplicate_of], notes)
+        # Parallel host crawling (bounded): katana per host is the
+        # long pole - 20 hosts sequentially took 968s on the live
+        # pepper.com run while each host's own rate limit (20 rps,
+        # -c 10) sat mostly idle waiting on that one site. Normal
+        # katana now runs for up to CRAWL_HOST_WORKERS hosts at once;
+        # per-host rate/concurrency flags are unchanged, so no single
+        # host is hit harder. Headless plans stay sequential in the
+        # loop below (browser, cap accounting), and ingest/state
+        # mutation stays sequential in plan order - only the tool
+        # execution overlaps. Rows are flattened dicts; holding a
+        # few hosts' rows is the same memory the sequential loop
+        # already held for one large host.
+        _prefetched: dict[str, tuple] = {}
+        _to_crawl = [
+            plan for plan in plans
+            if not plan.skip and plan.mode != "headless"
+            and plan.host not in duplicate_of
+            and plan.host not in (state.crawl_completed_hosts or [])]
+        if len(_to_crawl) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _crawl_one(plan):
+                plan_notes: list[str] = []
+                try:
+                    return plan.host, self._rows_from_tool(
+                        ctx, plan, plan_notes), plan_notes, None
+                except BaseException as exc:  # re-raised in plan order
+                    return plan.host, None, plan_notes, exc
+
+            _workers = min(CRAWL_HOST_WORKERS, len(_to_crawl))
+            notes.append(
+                f"crawl parallelism: {_workers} hosts at once "
+                f"({len(_to_crawl)} normal katana crawls; per-host "
+                "rate/concurrency unchanged, headless sequential)")
+            console = getattr(ctx, "console", None)
+            if console is not None:
+                console.set_heartbeat_detail(
+                    f"katana crawling {_workers} hosts in parallel: "
+                    + ", ".join(p.host for p in _to_crawl[:_workers])
+                    + (" ..." if len(_to_crawl) > _workers else ""))
+            with ThreadPoolExecutor(max_workers=_workers) as pool:
+                for host_name, rows, plan_notes, exc in pool.map(
+                        _crawl_one, _to_crawl):
+                    _prefetched[host_name] = (rows, plan_notes, exc)
         headless_retries_used = 0
         for index, plan in enumerate(plans, 1):
             if plan.skip:
@@ -444,7 +497,13 @@ class CrawlStage:
             # Truncated partial rows are kept, counted and saved;
             # only a host with almost nothing (<10 rows) gets the
             # bounded builtin augment to fill gaps.
-            rows = self._rows_from_tool(ctx, plan, notes)
+            if plan.host in _prefetched:
+                rows, _plan_notes, _exc = _prefetched.pop(plan.host)
+                notes.extend(_plan_notes)
+                if _exc is not None:
+                    raise _exc
+            else:
+                rows = self._rows_from_tool(ctx, plan, notes)
             # Headless ONLY when there is a block and normal katana
             # cannot crawl (operator condition - never default, never
             # preventive): every normal row is a block status, or a
@@ -1177,7 +1236,7 @@ class CrawlStage:
         except Exception:
             pass
         rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
-        row_truncated = len(rows) >= row_cap
+        row_truncated = bool(row_cap) and len(rows) >= row_cap
         # Stream-parsed; now truncate the raw output so a large crawl
         # cannot fill the disk. Parsed rows are what the state keeps.
         try:
@@ -1467,6 +1526,231 @@ class CrawlStage:
                 + f" ({total} rows, {duplicates} duplicates)")
 
 
+class _JsPrefetchFetcher:
+    """Lookahead parallel fetcher for the JS stage.
+
+    The stage loop itself stays sequential and deterministic (apply
+    in sorted asset order, same findings), but bundle fetches - and
+    each bundle's source-map fetch, submitted as soon as its bundle
+    lands - run JS_FETCH_WORKERS at a time through the same governed
+    fetcher (scope gate + per-host rate limiter unchanged). Only a
+    bounded window of bodies is ever in memory: the next bundle is
+    submitted as the previous one is consumed. Before this, every
+    bundle and every source map was a serial request: 200 bundles
+    meant 420 sequential fetches, and on the live pepper.com run
+    js_analysis sat past 1000s looking hung.
+    """
+
+    def __init__(self, inner, bundle_urls, *, max_bytes,
+                 skip_map_urls=(), on_bundle_done=None):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._inner = inner
+        self._queue = list(dict.fromkeys(bundle_urls))
+        self._max_bytes = max_bytes
+        self._skip_maps = set(skip_map_urls)
+        self._on_bundle_done = on_bundle_done
+        self._pool = ThreadPoolExecutor(max_workers=JS_FETCH_WORKERS)
+        self._futures: dict[tuple, object] = {}
+        self._next = 0
+        self._submitted_bundles = 0
+        self.bundles_done = 0
+        self._stopped = False
+        # Preserve attributes stages read off the fetcher (auth).
+        self.auth_headers = getattr(inner, "auth_headers", None)
+        for _ in range(min(JS_FETCH_WORKERS, len(self._queue))):
+            self._submit_next_bundle()
+
+    def _submit_next_bundle(self):
+        if self._stopped or self._next >= len(self._queue):
+            return
+        url = self._queue[self._next]
+        self._next += 1
+        self._submitted_bundles += 1
+        key = ("script", url, self._max_bytes, True)
+        if key not in self._futures:
+            future = self._pool.submit(self._fetch_bundle, url)
+            self._futures[key] = future
+
+    def _fetch_bundle(self, url):
+        if self._stopped:
+            raise BudgetExhausted("js prefetch stopped")
+        try:
+            result = _fetch_meta(self._inner, url, kind="script",
+                                 max_bytes=self._max_bytes)
+        except BudgetExhausted:
+            # No more target traffic once the budget is spent, even
+            # from already-queued prefetch futures.
+            self._stopped = True
+            raise
+        self.bundles_done += 1
+        if self._on_bundle_done is not None:
+            try:
+                self._on_bundle_done(self.bundles_done, len(self._queue))
+            except Exception:
+                pass
+        # Source map for this bundle: submit now, in parallel with
+        # the stage analysing this bundle, instead of serially
+        # after the analysis. Same no-auth read the stage would do.
+        try:
+            body = result[0][3]
+            status = result[0][0]
+            if status < 400 and body:
+                from .checks import source_map_url
+
+                map_url, _declared = source_map_url(url, body)
+                if map_url and map_url != "data:" and not self._stopped \
+                        and map_url not in self._skip_maps:
+                    key = ("probe", map_url, 2_000_000, False)
+                    if key not in self._futures:
+                        self._futures[key] = self._pool.submit(
+                            _fetch_noauth, self._inner, map_url,
+                            max_bytes=2_000_000)
+        except Exception:
+            pass  # map prefetch is an optimisation, never a failure
+        return result
+
+    def fetch_response(self, url, *, kind="probe", max_bytes=None,
+                       timeout_s=None, auth=True, extra_headers=None):
+        key = (kind, url, max_bytes or 0, bool(auth))
+        # Bundle keys were registered with the stage's exact limit.
+        if kind == "script" and key not in self._futures:
+            key = ("script", url, self._max_bytes, True)
+        future = self._futures.pop(key, None)
+        if future is not None:
+            try:
+                (status, headers, ctype, body), response = future.result()
+            finally:
+                if kind == "script":
+                    self._submit_next_bundle()
+            return _PrefetchedResponse(status, headers, ctype, body,
+                                       response)
+        if not auth:
+            (status, headers, ctype, body), response = _fetch_noauth(
+                self._inner, url, max_bytes=max_bytes or 0)
+        else:
+            (status, headers, ctype, body), response = _fetch_meta(
+                self._inner, url, kind=kind, max_bytes=max_bytes or 0)
+        return _PrefetchedResponse(status, headers, ctype, body, response)
+
+    def close(self):
+        self._stopped = True
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _PrefetchedResponse:
+    """Response shim: tuple + truncation metadata, like http.Response."""
+
+    def __init__(self, status, headers, content_type, body, inner):
+        self.status_code = status
+        self.headers = headers or {}
+        self.content_type = content_type or ""
+        self.body = body or ""
+        self.truncated = bool(getattr(inner, "truncated", False))
+        self.bytes = int(getattr(inner, "bytes", 0) or 0) or len(
+            self.body.encode("utf-8", errors="replace"))
+        self.max_bytes = int(getattr(inner, "max_bytes", 0) or 0)
+
+    def as_tuple(self):
+        return (self.status_code, self.headers, self.content_type,
+                self.body)
+
+
+def _analyse_bundle(cache: dict, body: str, *, url: str, host: str,
+                    endpoint_host: str, scheme: str,
+                    candidate_limit: int) -> tuple[dict, bool]:
+    """Deterministic bundle analysis, cached by content hash.
+
+    The same bundle served from many hosts (shared vendor chunks
+    across 20 subdomains) was regex-scanned end to end every time.
+    Identical bytes + identical filename (filename versions are
+    evidence) analyse once; a hit is deep-copied and re-attributed
+    to this bundle's own host/file, so per-host secrets, endpoints,
+    weaknesses, versions and candidates are exactly what a fresh
+    scan would have produced. Returns (analysis, cache_hit).
+    """
+    import copy as _copy
+
+    from .normalize import endpoint_key as _endpoint_key
+    from .state import new_id as _new_id
+
+    digest = hashlib.sha256(
+        body.encode("utf-8", errors="replace")).hexdigest()
+    key = (digest, url.rsplit("/", 1)[-1])
+    cached = cache.get(key)
+    if cached is None:
+        analysis = {
+            "host": host, "endpoint_host": endpoint_host,
+            "secrets": scan_bundle(body, url=url, host=host),
+            "endpoints": from_js(body, host=endpoint_host, file=url,
+                                 scheme=scheme),
+            "routes": extract_js_routes(body),
+            "backend": extract_backend_info(body),
+            "weaknesses": find_weaknesses(body, host=host, file=url),
+            "review": find_js_review_candidates(body, host=host,
+                                                file=url),
+            "versions": extract_versions(body, url=url),
+            "version_candidates": version_candidates(
+                body, host=host, file=url, known=set()),
+            "candidates": find_candidates(
+                body, host=host, file=url,
+                limit=max(candidate_limit, 1)),
+        }
+        cache[key] = analysis
+        return analysis, False
+
+    analysis = _copy.deepcopy(cached)
+    for secret in analysis["secrets"]:
+        secret.id = _new_id("sec")
+        secret.host = host
+        secret.file = url
+    for endpoint in analysis["endpoints"]:
+        # Relative endpoints were keyed to the first bundle's host;
+        # re-key them to this host. Absolute external endpoints keep
+        # their real host - only the evidence ref moves.
+        if endpoint.host == cached["endpoint_host"] \
+                and endpoint.origin == "in_scope":
+            endpoint.host = endpoint_host
+            endpoint.raw_urls = [
+                f"{scheme}://{endpoint_host}"
+                + (urlsplit(u).path or "/")
+                + (f"?{urlsplit(u).query}" if urlsplit(u).query else "")
+                for u in endpoint.raw_urls]
+            endpoint.key = _endpoint_key(
+                endpoint.raw_urls[0] if endpoint.raw_urls else "",
+                endpoint.method)
+        endpoint.source_refs = [
+            url + (ref[ref.index("#"):] if "#" in ref else "")
+            for ref in endpoint.source_refs]
+        for indicator in endpoint.indicators:
+            if "#" in indicator.ref:
+                indicator.ref = url + indicator.ref[
+                    indicator.ref.index("#"):]
+            indicator.id = _new_id("ind")
+    for weakness in analysis["weaknesses"]:
+        weakness.id = _new_id("jsw")
+        weakness.host = host
+        weakness.file = url
+    for candidate in analysis["review"]:
+        candidate.id = _new_id("jsr")
+        candidate.host = host
+        candidate.file = url
+    for candidate in analysis["version_candidates"]:
+        candidate.id = _new_id("ver")
+        candidate.host = host
+        candidate.file = url
+    for candidate in analysis["candidates"]:
+        candidate.id = _new_id("cand")
+        candidate.host = host
+        candidate.file = url
+    for version in analysis["versions"]:
+        if version.evidence_ref.startswith("http"):
+            version.evidence_ref = url
+    analysis["host"] = host
+    analysis["endpoint_host"] = endpoint_host
+    return analysis, True
+
+
 class JsAnalysisStage:
     name = PipelineStage.JS_ANALYSIS
     touches_target = True
@@ -1521,6 +1805,13 @@ class JsAnalysisStage:
 
         state = ctx.state
         added = 0
+        # Collect first, fetch in parallel, apply in the original
+        # order. The sequential version refetched seed+seeded pages
+        # host by host (and every collected page when katana found
+        # no JS) - a silent serial loop inside js_analysis that
+        # looked like a hang on the live run. Exact-duplicate page
+        # URLs are fetched once.
+        jobs: list[tuple[str, str]] = []
         for host in sorted(state.hosts.values(), key=lambda h: h.host):
             if host.state not in (AssetState.ALIVE, AssetState.CHALLENGED):
                 continue
@@ -1539,24 +1830,66 @@ class JsAnalysisStage:
                 # below is the katana-died fallback.
                 host_pages = [p for p in host_pages if p.source == "seeded"]
             pages = [seed] + [p.url for p in host_pages]
-            for page_url in pages:
-                try:
-                    status, _h, _c, body = _fetch(
-                        ctx.fetcher, page_url, kind="probe", max_bytes=500_000)
-                except BudgetExhausted:
-                    raise
-                except Exception:
+            jobs.extend((host.host, page_url) for page_url in pages)
+        console = getattr(ctx, "console", None)
+        if jobs and console is not None:
+            console.progress(
+                "js_analysis", 0, len(jobs),
+                f"harvesting JS links from {len(jobs)} page(s) "
+                f"({JS_FETCH_WORKERS} parallel fetches)")
+            console.set_heartbeat_detail(
+                f"js harvest: 0/{len(jobs)} pages fetched")
+        fetched: dict[str, tuple] = {}
+        unique_urls = list(dict.fromkeys(url for _h, url in jobs))
+
+        def _harvest_fetch(page_url):
+            try:
+                return page_url, _fetch(
+                    ctx.fetcher, page_url, kind="probe",
+                    max_bytes=500_000), None
+            except BaseException as exc:
+                return page_url, None, exc
+
+        if unique_urls:
+            from concurrent.futures import ThreadPoolExecutor
+
+            done = 0
+            # Chunked so page bodies in memory stay bounded.
+            for start in range(0, len(unique_urls), 32):
+                chunk = unique_urls[start:start + 32]
+                with ThreadPoolExecutor(
+                        max_workers=min(JS_FETCH_WORKERS,
+                                        len(chunk))) as pool:
+                    for page_url, result, exc in pool.map(
+                            _harvest_fetch, chunk):
+                        fetched[page_url] = (result, exc)
+                        done += 1
+                if console is not None:
+                    console.progress(
+                        "js_analysis", done, len(unique_urls),
+                        "harvest pages fetched")
+                    console.set_heartbeat_detail(
+                        f"js harvest: {done}/{len(unique_urls)} "
+                        "pages fetched")
+        for host_name, page_url in jobs:
+            result, exc = fetched.get(page_url, (None, None))
+            if exc is not None:
+                if isinstance(exc, BudgetExhausted):
+                    raise exc
+                continue
+            if result is None:
+                continue
+            status, _h, _c, body = result
+            if status >= 400 or not body:
+                continue
+            for link in extract_links(body, page_url):
+                if not is_js_url(link) or link in state.js_assets:
                     continue
-                if status >= 400 or not body:
+                if ctx.gate is not None and not ctx.gate.check(link).allowed:
                     continue
-                for link in extract_links(body, page_url):
-                    if not is_js_url(link) or link in state.js_assets:
-                        continue
-                    if ctx.gate is not None and not ctx.gate.check(link).allowed:
-                        continue
-                    state.js_assets[link] = js_record(link, host=host.host)
-                    ctx.store.upsert_js_asset(state.js_assets[link])
-                    added += 1
+                state.js_assets[link] = js_record(link, host=host_name)
+                ctx.store.upsert_js_asset(state.js_assets[link])
+                added += 1
         if added:
             notes.append(f"js harvest: {added} bundle(s) collected from "
                          "homepages/collected pages (independent of katana)")
@@ -1584,6 +1917,53 @@ class JsAnalysisStage:
             (a.host, urlsplit(u).path)
             for u, a in state.js_assets.items()}
         _dup_bundles = 0
+        # Parallel lookahead fetching (see _JsPrefetchFetcher): only
+        # bundles the loop below will actually fetch are registered,
+        # in the loop's own order. Analysis/apply stays sequential.
+        _eligible_urls = []
+        for _u, _a in sorted(state.js_assets.items()):
+            _canon = state.duplicate_hosts.get(_a.host)
+            if _canon and (_canon, urlsplit(_u).path) in _canon_paths:
+                continue
+            if _a.fetched:
+                continue
+            _owner = state.hosts.get(_a.host)
+            if _owner is not None and _owner.state not in (
+                    AssetState.ALIVE, AssetState.CHALLENGED):
+                continue
+            if ctx.gate is not None and not ctx.gate.check(_u).allowed:
+                continue
+            _eligible_urls.append(_u)
+        _console = getattr(ctx, "console", None)
+        _total_bundles = len(_eligible_urls)
+        if _console is not None and _total_bundles:
+            _console.progress(
+                "js_analysis", 0, _total_bundles,
+                f"JS bundles to read ({JS_FETCH_WORKERS} parallel "
+                "fetches, analysis in order)")
+            _console.set_heartbeat_detail(
+                f"js_analysis: 0/{_total_bundles} bundles fetched, "
+                f"0/{_total_bundles} analysed")
+
+        def _bundle_done(done_count, total_count):
+            if _console is not None:
+                _console.set_heartbeat_detail(
+                    f"js_analysis: {done_count}/{total_count} bundles "
+                    f"fetched, {sum(per_host.values())}/{total_count} "
+                    "analysed")
+
+        _real_fetcher = ctx.fetcher
+        _prefetcher = _JsPrefetchFetcher(
+            _real_fetcher, _eligible_urls,
+            max_bytes=state.profile.js_max_bytes,
+            skip_map_urls={
+                c.target for c in state.security_checks
+                if c.kind in ("source_map_exposed", "source_map_absent")},
+            on_bundle_done=_bundle_done)
+        ctx.fetcher = _prefetcher
+        _analysis_cache: dict[tuple, dict] = {}
+        _cache_hits = 0
+        _processed = 0
         for url, asset in sorted(state.js_assets.items()):
             _canon = state.duplicate_hosts.get(asset.host)
             if _canon and (_canon, urlsplit(url).path) in _canon_paths:
@@ -1625,16 +2005,34 @@ class JsAnalysisStage:
             asset.sha256 = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()
             ctx.store.upsert_js_asset(asset)
             per_host[asset.host] = per_host.get(asset.host, 0) + 1
+            _processed += 1
+            if _console is not None and _total_bundles:
+                _console.progress(
+                    "js_analysis", _processed, _total_bundles,
+                    f"JS bundles analysed ({asset.host})")
+                _console.set_heartbeat_detail(
+                    f"js_analysis: {_prefetcher.bundles_done}/"
+                    f"{_total_bundles} bundles fetched, "
+                    f"{_processed}/{_total_bundles} analysed, "
+                    f"{len(found_secrets)} secrets, "
+                    f"{len(endpoints)} endpoints so far")
             if status >= 400 or not body:
                 notes.append(f"{url}: status {status}, nothing to scan")
                 continue
-            found_secrets.extend(scan_bundle(body, url=url, host=asset.host))
-            # Duplicate host (same content as canonical): its endpoints
-            # are the canonical host's endpoints, counted once - while
-            # genuinely different hosts keep distinct endpoint identity.
-            endpoints.extend(from_js(
-                body, host=state.duplicate_hosts.get(asset.host, asset.host),
-                file=url, scheme=urlsplit(url).scheme or "https"))
+            _analysis, _hit = _analyse_bundle(
+                _analysis_cache, body, url=url, host=asset.host,
+                # Duplicate host (same content as canonical): its
+                # endpoints are the canonical host's, counted once -
+                # while genuinely different hosts keep distinct
+                # endpoint identity.
+                endpoint_host=state.duplicate_hosts.get(
+                    asset.host, asset.host),
+                scheme=urlsplit(url).scheme or "https",
+                candidate_limit=state.profile.max_js_candidates_per_host)
+            if _hit:
+                _cache_hits += 1
+            found_secrets.extend(_analysis["secrets"])
+            endpoints.extend(_analysis["endpoints"])
             if asset.truncated:
                 notes.append(
                     f"{url}: bundle truncated at the {state.profile.js_max_bytes}-byte "
@@ -1647,7 +2045,7 @@ class JsAnalysisStage:
             scheme = "https"
             if owner_host is not None and owner_host.http and owner_host.http.url:
                 scheme = owner_host.http.url.split("://", 1)[0]
-            for route in extract_js_routes(body):
+            for route in _analysis["routes"]:
                 route_url = f"{scheme}://{asset.host}{route}"
                 if route_url in state.pages:
                     continue
@@ -1713,14 +2111,14 @@ class JsAnalysisStage:
                 pass  # a check must never kill JS analysis
 
             # Backend surface + replayable weaknesses: deterministic, every file.
-            backend = extract_backend_info(body)
+            backend = _analysis["backend"]
             asset.api_bases = backend["api_bases"]
             asset.backend_hosts = backend["backend_hosts"]
             asset.websocket_urls = backend["websocket_urls"]
             ctx.store.upsert_js_asset(asset)
             seen_weak = {(w.kind, w.file.rsplit("/", 1)[-1], w.evidence[:120])
                          for w in state.js_weaknesses}
-            for weakness in find_weaknesses(body, host=asset.host, file=url):
+            for weakness in _analysis["weaknesses"]:
                 weak_key = (weakness.kind, weakness.file.rsplit("/", 1)[-1],
                             weakness.evidence[:120])
                 if weak_key in seen_weak:
@@ -1738,8 +2136,7 @@ class JsAnalysisStage:
                 seen_snippets = {
                     (c.host, c.file, c.snippet[:160])
                     for c in state.js_review_candidates}
-                for candidate in find_js_review_candidates(
-                        body, host=asset.host, file=url):
+                for candidate in _analysis["review"]:
                     key = (candidate.host, candidate.file,
                            candidate.snippet[:160])
                     if key in seen_snippets:
@@ -1750,7 +2147,7 @@ class JsAnalysisStage:
                         break
 
             # versions: deterministic first, then only the leftovers become candidates
-            versions = extract_versions(body, url=url)
+            versions = _analysis["versions"]
             host = state.hosts.get(asset.host)
             if host is not None:
                 known = {(v.name, v.version) for v in host.versions}
@@ -1758,7 +2155,9 @@ class JsAnalysisStage:
                     if (version.name, version.version) not in known:
                         host.versions.append(version)
                 known_names = {v.name for v in host.versions}
-                for candidate in version_candidates(body, host=asset.host, file=url, known=known_names):
+                for candidate in _analysis["version_candidates"]:
+                    if candidate.component in known_names:
+                        continue
                     if len(state.version_candidates) < MAX_CANDIDATES_TOTAL:
                         state.version_candidates.append(candidate)
 
@@ -1769,9 +2168,19 @@ class JsAnalysisStage:
                 MAX_CANDIDATES_TOTAL - len(state.js_candidates),
             )
             if room > 0:
-                state.js_candidates.extend(
-                    find_candidates(body, host=asset.host, file=url, limit=room)
-                )
+                state.js_candidates.extend(_analysis["candidates"][:room])
+        _prefetcher.close()
+        ctx.fetcher = _real_fetcher
+        if _cache_hits:
+            notes.append(
+                f"js content dedup: {_cache_hits} bundle(s) had "
+                "identical content (same sha256) to an earlier bundle "
+                "and reused its analysis, re-attributed to their own "
+                "host/file - analysed once, counted per host")
+        if _console is not None and _total_bundles:
+            _console.progress(
+                "js_analysis", _total_bundles, _total_bundles,
+                "JS bundles analysed")
         _seen_secrets = {(x.kind, x.value)
                          for x in state.secrets}
         for secret in found_secrets:
