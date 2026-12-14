@@ -75,6 +75,14 @@ def estimate_calls(hosts: int, *, js_assets: int = 0, frugal: bool = False,
         batch = quota.batch * (
             FRUGAL_BATCH_FACTOR
             if frugal and kind not in BOUNDED_KINDS else 1)
+        # chunk_requests also splits by prompt size/output: at most
+        # MAX_ITEMS_PER_CALL items and ~MAX_PROMPT_CHARS per call.
+        # Model an average packet so the estimate cannot promise
+        # fewer calls than chunking will actually send.
+        from .batching import MAX_ITEMS_PER_CALL, MAX_PROMPT_CHARS
+        avg_packet_chars = 900
+        by_size = max(1, (MAX_PROMPT_CHARS - 2000) // avg_packet_chars)
+        batch = min(batch, MAX_ITEMS_PER_CALL, by_size)
         high = min(quota.max_calls, ceil(candidates / batch)) if candidates else 0
         low = min(high, ceil(candidates * 0.5 / batch)) if candidates else 0
         low_total += low
@@ -121,6 +129,8 @@ def render(estimate: dict) -> list[str]:
     lines.append("")
     lines.append(
         "> Candidate counts are a model: one question per answering host for host_kind, "
+        "and chunking by prompt size/output (max items per call, modelled average "
+        "packet) is included in the batch sizes above. "
         "half of that for deep_crawl, and so on. The batching and the caps are the code's own. "
         "The measured number after a run is in the report."
     )

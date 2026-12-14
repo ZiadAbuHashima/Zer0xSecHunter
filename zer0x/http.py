@@ -106,7 +106,8 @@ class ScopeRefusal(RuntimeError):
 @runtime_checkable
 class HttpTransport(Protocol):
     def get(self, url: str, *, timeout_s: float, max_bytes: int,
-            headers: dict[str, str] | None = None) -> Response: ...
+            headers: dict[str, str] | None = None,
+            method: str = "GET") -> Response: ...
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -183,12 +184,13 @@ class UrllibTransport:
 
     def get(self, url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S,
             max_bytes: int = DEFAULT_MAX_BYTES,
-            headers: dict[str, str] | None = None) -> Response:
+            headers: dict[str, str] | None = None,
+            method: str = "GET") -> Response:
         agent = self._user_agent()
         self.used_user_agents.append(agent)
         sent = {"User-Agent": agent}
         sent.update(self.extra_headers if headers is None else headers)
-        request = urllib.request.Request(url, method="GET", headers=sent)
+        request = urllib.request.Request(url, method=method.upper(), headers=sent)
         try:
             with self._opener.open(request, timeout=timeout_s) as raw:
                 raw_headers = {k.lower(): v for k, v in raw.headers.items()}
@@ -199,6 +201,15 @@ class UrllibTransport:
             # carry a status, headers (Location!) and a body.
             raw_headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
             return self._read(exc, url, exc.code, raw_headers, max_bytes)
+
+
+def _accepts(transport, name: str) -> bool:
+    try:
+        params = inspect.signature(transport.get).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _accepts_headers(transport) -> bool:
@@ -279,10 +290,12 @@ class GovernedClient:
         """A JS bundle. Counted per host by the stage, not as a crawled page."""
         return self._get(url, purpose="script", max_bytes=max_bytes).as_tuple()
 
-    def api(self, url: str, *, max_bytes: int | None = None) -> tuple[int, dict[str, str], str, str]:
+    def api(self, url: str, *, max_bytes: int | None = None,
+            method: str = "GET") -> tuple[int, dict[str, str], str, str]:
         """A spec document or one endpoint probe. Costs one probe."""
         self._charge(lambda: self.budget.take_api_probe())
-        return self._get(url, purpose="api", max_bytes=max_bytes).as_tuple()
+        return self._get(url, purpose="api", max_bytes=max_bytes,
+                         method=method).as_tuple()
 
     #: Third-party passive sources: querying them does not touch the
     #: target. Only these hosts, only GET, still recorded + limited.
@@ -326,7 +339,8 @@ class GovernedClient:
                        max_bytes: int | None = None,
                        timeout_s: float | None = None,
                        auth: bool = True,
-                       extra_headers: dict[str, str] | None = None) -> Response:
+                       extra_headers: dict[str, str] | None = None,
+                       method: str = "GET") -> Response:
         """Like the tuple methods, but returns the full Response so the
         caller can record truncation / redirect metadata.  Budget charging
         matches the kind (`page` costs a page, `api` costs a probe)."""
@@ -338,7 +352,8 @@ class GovernedClient:
         if kind == "api":
             self._charge(lambda: self.budget.take_api_probe())
             return self._get(url, purpose="api", max_bytes=max_bytes,
-                             timeout_s=timeout_s, extra_headers=extra_headers)
+                             timeout_s=timeout_s, extra_headers=extra_headers,
+                             method=method)
         if kind == "passive":
             if self._host(url) not in self.PASSIVE_HOSTS:
                 raise ScopeRefusal(url, "passive_host_not_allowlisted")
@@ -358,10 +373,15 @@ class GovernedClient:
             charge()
 
     def _call_transport(self, transport, url: str, *, timeout_s: float,
-                        max_bytes: int, headers: dict[str, str]) -> Response:
+                        max_bytes: int, headers: dict[str, str],
+                        method: str = "GET") -> Response:
         kwargs: dict = {"timeout_s": timeout_s, "max_bytes": max_bytes}
         if _accepts_headers(transport):
             kwargs["headers"] = headers
+        if method.upper() != "GET":
+            if not _accepts(transport, "method"):
+                raise ScopeRefusal("", f"transport cannot send {method.upper()}")
+            kwargs["method"] = method.upper()
         if self.concurrency is not None:
             with self.concurrency.slot():
                 return transport.get(url, **kwargs)
@@ -370,7 +390,10 @@ class GovernedClient:
     def _get(self, url: str, *, purpose: str, max_bytes: int | None = None,
              timeout_s: float | None = None, passive: bool = False,
              auth: bool = True,
-             extra_headers: dict[str, str] | None = None) -> Response:
+             extra_headers: dict[str, str] | None = None,
+             method: str = "GET") -> Response:
+        if method.upper() not in ("GET", "HEAD"):
+            raise ScopeRefusal(url, f"method_not_allowed:{method.upper()}")
         decision = self.gate.check(url)
         if passive and self._host(url) in self.PASSIVE_HOSTS:
             # crt.sh / Wayback CDX: read-only third-party query about
@@ -388,7 +411,8 @@ class GovernedClient:
         while True:
             response = self._follow(url, purpose=purpose, limit=limit,
                                     timeout_s=effective_timeout, passive=passive,
-                                    auth=auth, extra_headers=extra_headers)
+                                    auth=auth, extra_headers=extra_headers,
+                                    method=method)
             if (
                 self.respect_retry_after
                 and attempt < self.retry_after_retries
@@ -405,7 +429,8 @@ class GovernedClient:
 
     def _follow(self, url: str, *, purpose: str, limit: int,
                 timeout_s: float, passive: bool, auth: bool = True,
-                extra_headers: dict[str, str] | None = None) -> Response:
+                extra_headers: dict[str, str] | None = None,
+                method: str = "GET") -> Response:
         """One request plus its manually validated redirect chain."""
         transport = (self.external_transport
                      if passive and self.external_transport is not None
@@ -431,7 +456,7 @@ class GovernedClient:
             try:
                 response = self._call_transport(
                     transport, current, timeout_s=timeout_s,
-                    max_bytes=limit, headers=headers)
+                    max_bytes=limit, headers=headers, method=method)
             except Exception as exc:
                 with self._records_lock:
                     self.records.append(RequestRecord(

@@ -9,8 +9,11 @@ Order is fixed:
      of the six remedies in `actions.AiAction`;
   4. an answer outside the set, or no AI configured, means STOP_TOOL.
 
-Every attempt - the first one and each retry - goes through the same limiter and
-the same budget, so a retry is never a free request. Retries per tool are capped
+Every attempt - the first one and each retry - goes through the same limiter,
+so a retry is never unpaced. There is no per-tool-attempt budget counter:
+the budget here charges only AI remedy calls (take_ai in _remedy); stage
+budgets (pages/probes/kiterunner) are charged by the stages themselves.
+Retries per tool are capped
 at `max_retries` (2, from the profile).
 """
 

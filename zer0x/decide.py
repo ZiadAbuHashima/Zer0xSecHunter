@@ -247,6 +247,10 @@ def _send_request(
         answer = cache.get(key) if cache is not None else None
         if answer is not None:
             single = _subset(request, [index])
+            # Cached answers carry the index of their original batch
+            # position; as a single-item request the only valid index
+            # is 0. item_id still must echo, so identity is unchanged.
+            answer = {**answer, "index": 0} if isinstance(answer, dict) else answer
             checked = validate_answers(single, [answer])
             if 0 in checked.valid:
                 reusable.append((index, checked.valid[0]))
@@ -344,7 +348,7 @@ def _send_request(
                 cache.put(
                     cache_key(kind.value, request.items[index],
                               request.packets[index], model=model),
-                    answer,
+                    {**answer, "index": 0},
                 )
         else:
             unapplied[index] = (

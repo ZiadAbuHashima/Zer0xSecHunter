@@ -187,30 +187,46 @@ SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def _write_fixture_file(path: Path, text: str) -> None:
+    """Write without following a symlink planted in the output tree."""
+    import os
+    if path.is_symlink():
+        raise ValueError(f"refusing to write fixture through symlink: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
 def write_site(directory: str | Path) -> Path:
     root = Path(directory)
-    (root / "static").mkdir(parents=True, exist_ok=True)
-    (root / "api" / "v1").mkdir(parents=True, exist_ok=True)
-    (root / "index.html").write_text(INDEX_HTML, encoding="utf-8")
-    (root / "static" / "app.js").write_text(APP_JS, encoding="utf-8")
-    (root / "static" / "jquery-3.4.1.min.js").write_text(JQUERY_JS, encoding="utf-8")
-    (root / "static" / "admin.js").write_text(ADMIN_JS, encoding="utf-8")
-    (root / "static" / "app.js.map").write_text(
-        json.dumps(APP_SOURCE_MAP), encoding="utf-8")
-    (root / "static" / "framework.js").write_text(FRAMEWORK_JS, encoding="utf-8")
-    (root / "static" / "site.css").write_text("body{font-family:sans-serif}\n", encoding="utf-8")
-    (root / "openapi.json").write_text(json.dumps(OPENAPI_JSON, indent=1), encoding="utf-8")
-    (root / "robots.txt").write_text(ROBOTS_TXT, encoding="utf-8")
+    if root.is_symlink():
+        raise ValueError(f"refusing to write fixture through symlink: {root}")
+    for sub in ("static", "api/v1"):
+        target = root / sub
+        if target.is_symlink() or (root / sub.split("/")[0]).is_symlink():
+            raise ValueError(f"refusing to write fixture through symlink: {target}")
+        target.mkdir(parents=True, exist_ok=True)
+    _write_fixture_file((root / "index.html"), INDEX_HTML)
+    _write_fixture_file((root / "static" / "app.js"), APP_JS)
+    _write_fixture_file((root / "static" / "jquery-3.4.1.min.js"), JQUERY_JS)
+    _write_fixture_file((root / "static" / "admin.js"), ADMIN_JS)
+    _write_fixture_file((root / "static" / "app.js.map"), 
+        json.dumps(APP_SOURCE_MAP))
+    _write_fixture_file((root / "static" / "framework.js"), FRAMEWORK_JS)
+    _write_fixture_file((root / "static" / "site.css"), "body{font-family:sans-serif}\n")
+    _write_fixture_file((root / "openapi.json"), json.dumps(OPENAPI_JSON, indent=1))
+    _write_fixture_file((root / "robots.txt"), ROBOTS_TXT)
     # Large sitemap like a real marketplace target (232 URLs): pre-crawl
     # discovery must ingest it without choking crawl/JS/API stages.
     items = "\n".join(
         f"  <url><loc>/item/{i}?ref=sitemap</loc></url>" for i in range(228))
-    (root / "sitemap.xml").write_text(
-        SITEMAP_XML.replace("</urlset>", items + "\n</urlset>"), encoding="utf-8")
-    (root / "api" / "v1" / "users").write_text(
-        json.dumps({"users": [{"id": 1, "name": "fixture"}]}), encoding="utf-8"
+    _write_fixture_file((root / "sitemap.xml"), 
+        SITEMAP_XML.replace("</urlset>", items + "\n</urlset>"))
+    _write_fixture_file((root / "api" / "v1" / "users"), 
+        json.dumps({"users": [{"id": 1, "name": "fixture"}]})
     )
-    (root / "api" / "v1" / "orders").write_text(json.dumps({"orders": []}), encoding="utf-8")
+    _write_fixture_file((root / "api" / "v1" / "orders"), json.dumps({"orders": []}))
     return root
 
 

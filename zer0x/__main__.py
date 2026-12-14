@@ -246,7 +246,8 @@ def _main(argv: list[str] | None = None) -> int:
 
         from .apikey import ApiKeyError, load_api_config
         from .interfaces import ManualCheckpoint
-        from .runner import AutoCheckpoint, GeminiClient, OfflineAiClient, RunConfig, run_pipeline
+        from .runner import (AutoCheckpoint, GeminiClient, OfflineAiClient, RunConfig,
+                           existing_incomplete_run, run_pipeline)
         from .state import Authorization, Budgets, ScanProfile, TargetScope
 
         # Validate the target first: a usage error must not touch the
@@ -363,7 +364,12 @@ def _main(argv: list[str] | None = None) -> int:
         if args.estimate_only:
             return 0
         checkpoint = AutoCheckpoint() if args.yes else ManualCheckpoint(console=console)
-        state, ctx = run_pipeline(config, ai=ai, checkpoint=checkpoint, console=console)
+        resume = existing_incomplete_run(config.workdir, apex)
+        if resume:
+            console.info("resuming the unfinished run in "
+                         f"{config.workdir} (finished stages are kept)")
+        state, ctx = run_pipeline(config, ai=ai, checkpoint=checkpoint,
+                                  console=console, resume=resume)
         skipped = [r.stage.value for r in state.stage_runs
                    if getattr(r.status, "value", r.status) == "skipped"]
         console.ok(f"run {state.run_id} finished in {config.workdir}"

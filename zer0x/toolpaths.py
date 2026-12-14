@@ -61,6 +61,8 @@ EXPECTED: dict[str, str] = {
     "dnsx": "projectdiscovery",
     "naabu": "projectdiscovery",
     "nmap": "nmap",
+    "kr": "kiterunner",
+    "subzy": "subzy",
 }
 
 #: Tools whose real -version banner may name only themselves (with a
@@ -68,7 +70,8 @@ EXPECTED: dict[str, str] = {
 #: this set: the Python httpx CLI also names itself with a version,
 #: and accepting that is exactly the wrong-binary failure discovery
 #: exists to prevent. httpx still requires "projectdiscovery".
-_SELF_NAMING_TOOLS = frozenset({"subfinder", "katana", "dnsx", "naabu"})
+_SELF_NAMING_TOOLS = frozenset({"subfinder", "katana", "dnsx", "naabu", "kr", "subzy"})
+_SELF_NAMES = {"kr": ("kiterunner", "kr"), "subzy": ("subzy",)}
 
 
 def _verified(logical: str, blob: str) -> bool:
@@ -84,7 +87,8 @@ def _verified(logical: str, blob: str) -> bool:
     if "projectdiscovery" in lowered:
         return True
     if logical in _SELF_NAMING_TOOLS:
-        return logical in lowered and bool(VERSION_RE.search(blob))
+        names = _SELF_NAMES.get(logical, (logical,))
+        return any(name in lowered for name in names) and bool(VERSION_RE.search(blob))
     expected = EXPECTED.get(logical, "")
     return expected.lower() in lowered if expected else bool(blob)
 

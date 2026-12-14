@@ -201,8 +201,11 @@ def _backup_files(root: Path, rel_paths: list[str]) -> Path | None:
     existing = [p for p in rel_paths if (root / p).is_file()]
     if not existing:
         return None
+    import uuid
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    dest = root / ".zer0x" / f"backup-{stamp}"
+    dest = root / ".zer0x" / f"backup-{stamp}-{uuid.uuid4().hex[:8]}"
+    while dest.exists():  # never overwrite an earlier backup
+        dest = root / ".zer0x" / f"backup-{stamp}-{uuid.uuid4().hex[:8]}"
     for rel in existing:
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)

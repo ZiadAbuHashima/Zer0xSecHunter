@@ -75,7 +75,9 @@ def _requests_for(state: RunState, wanted: set[tuple[str, str]]) -> list[AiReque
     if DecisionKind.EXPLAIN in kinds:
         state.profile.explain_enabled = True
     requests: list[AiRequest] = []
-    for request in plan(state, kinds=kinds):
+    # Plan regardless of the spent cap: cached answers cost no call
+    # and must still apply; the budget gates only fresh calls.
+    for request in plan(state, kinds=kinds, max_calls=10**6):
         items: list[str] = []
         packets: list[dict] = []
         for index, (item, packet) in enumerate(zip(request.items, request.packets)):
@@ -141,10 +143,8 @@ def reask(db_path: str | Path, *, ai, out_dir: str | Path | None = None,
             result.skipped_reason = "no model configured"
             return result
 
-        cap = state.budgets.max_ai_calls
-        if state.ai_calls >= cap:
-            result.skipped_reason = f"the call cap is already spent ({state.ai_calls} of {cap})"
-            return result
+        # Cache-first even when the call cap is spent: cached answers
+        # cost no call. run_requests/budget refuse only fresh calls.
 
         wanted = {(row.kind, row.item) for row in state.skipped_decisions}
         requests = chunk_requests(_requests_for(state, wanted))

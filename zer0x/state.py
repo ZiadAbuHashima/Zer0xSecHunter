@@ -967,6 +967,22 @@ class TargetScope(_Model):
             raise ValueError("fixture_mode is only for a loopback literal apex") from exc
         if not ip.is_loopback:
             raise ValueError(f"fixture_mode refuses a non-loopback apex: {self.apex}")
+        # The apex being loopback is not enough: an extra allowed
+        # domain/IP must not widen fixture mode off loopback.
+        for entry in [*self.allowed_domains, *self.allowed_ips]:
+            host = entry.strip().lower().rstrip(".").split(":")[0].strip("[]")
+            if not host:
+                continue
+            if host == "localhost" or host.endswith(".localhost"):
+                continue
+            try:
+                entry_ip = ipaddress.ip_address(host)
+            except ValueError as exc:
+                raise ValueError(
+                    f"fixture_mode refuses a non-loopback allowed domain: {entry}") from exc
+            if not entry_ip.is_loopback:
+                raise ValueError(
+                    f"fixture_mode refuses a non-loopback allowed entry: {entry}")
         return self
 
     @model_validator(mode="after")

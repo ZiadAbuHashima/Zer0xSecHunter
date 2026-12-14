@@ -153,7 +153,7 @@ class ScopeGate:
             if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
                 # The self-test fixture is the one case where a loopback target is
                 # legitimate, and TargetScope only allows the flag for a loopback apex.
-                if self.scope.fixture_mode and (ip.is_loopback or ip.is_private):
+                if self.scope.fixture_mode and ip.is_loopback:
                     return ScopeDecision(True, host, "fixture")
                 return ScopeDecision(False, host, "private_address")
             if not self.scope.allow_raw_ips:
@@ -165,6 +165,9 @@ class ScopeGate:
         if host == "localhost" or host.endswith(_BAD_SUFFIXES):
             if not (self.scope.fixture_mode and host.endswith(".localhost")):
                 return ScopeDecision(False, host, "local_name")
+        if self.scope.fixture_mode and not (
+                host == "localhost" or host.endswith(".localhost")):
+            return ScopeDecision(False, host, "fixture_loopback_only")
         for suffix in self.scope.deny_suffixes:
             if host == suffix or host.endswith("." + suffix):
                 return ScopeDecision(False, host, "denied_suffix")

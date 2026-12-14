@@ -140,10 +140,12 @@ class RecordingToolRunner:
         self.versions = versions or {}
 
     def run(self, argv, *, host=None, timeout_s=120.0, group=None,
-            max_output_bytes=None, progress_callback=None):
+            max_output_bytes=None, progress_callback=None,
+            stall_timeout_s=None):
         kwargs = {"host": host, "timeout_s": timeout_s, "group": group,
                   "max_output_bytes": max_output_bytes,
-                  "progress_callback": progress_callback}
+                  "progress_callback": progress_callback,
+                  "stall_timeout_s": stall_timeout_s}
         try:
             params = inspect.signature(self.inner.run).parameters
             if not any(p.kind is inspect.Parameter.VAR_KEYWORD

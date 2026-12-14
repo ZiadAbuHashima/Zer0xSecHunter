@@ -183,6 +183,75 @@ def iter_katana_rows(path: str | Path | None, *, max_records: int = 0):
             kept += 1
             yield katana_row(record)
 
+class _CrawlRows:
+    """File-backed crawl rows: JSONL on disk, streamed on iteration.
+
+    Parallel prefetch and ingest used to hold every host's rows as
+    lists in RAM, so memory grew with crawl size. Rows now live in a
+    temp file in the workdir; only count/status summary is in memory.
+    Exact-duplicate handling happens in ingest (SQLite), unchanged.
+    """
+
+    def __init__(self, path, count=0, all_blocked=False, statuses=()):
+        self.path = Path(path)
+        self._count = count
+        self.all_blocked = all_blocked
+        self.statuses = tuple(statuses)
+
+    @classmethod
+    def write(cls, workdir, host, rows):
+        import uuid
+        path = Path(workdir) / f".crawl-rows-{host}-{uuid.uuid4().hex[:8]}.jsonl"
+        count = 0
+        statuses = set()
+        all_blocked = True
+        with open(path, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+                count += 1
+                status = int(row.get("status") or 0)
+                statuses.add(status)
+                if status not in (403, 429, 503):
+                    all_blocked = False
+        return cls(path, count, all_blocked and count > 0, sorted(statuses))
+
+    def __len__(self):
+        return self._count
+
+    def __bool__(self):
+        return self._count > 0
+
+    def __eq__(self, other):
+        if isinstance(other, list):
+            return self._count == len(other) and list(self) == other
+        return NotImplemented
+
+    def __iter__(self):
+        if not self.path.exists():
+            return
+        with open(self.path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    yield json.loads(line)
+
+    def extend_with(self, other, workdir, host):
+        def chained():
+            yield from self
+            yield from other
+        combined = _CrawlRows.write(workdir, host, chained())
+        self.cleanup()
+        if isinstance(other, _CrawlRows):
+            other.cleanup()
+        return combined
+
+    def cleanup(self):
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 
 def _api_scope_class(host: str, state) -> str:
     """Uniform API scope class for a host: in_scope | external | unknown."""
@@ -223,7 +292,7 @@ def _fetch(fetcher, url: str, *, kind: str, max_bytes: int = 0):
     return _fetch_meta(fetcher, url, kind=kind, max_bytes=max_bytes)[0]
 
 
-def _fetch_meta(fetcher, url: str, *, kind: str, max_bytes: int = 0):
+def _fetch_meta(fetcher, url: str, *, kind: str, max_bytes: int = 0, method: str = "GET"):
     """(tuple, Response|None): the tuple every caller already uses, plus
     the response metadata (bytes read, limit, truncated, redirect chain)
     when the fetcher can provide it, so partial reads are recorded."""
@@ -231,8 +300,13 @@ def _fetch_meta(fetcher, url: str, *, kind: str, max_bytes: int = 0):
 
     fetch_response = getattr(fetcher, "fetch_response", None)
     if callable(fetch_response):
-        response = fetch_response(url, kind=kind,
-                                  max_bytes=max_bytes or None)
+        import inspect as _inspect
+        _kw = {"kind": kind, "max_bytes": max_bytes or None}
+        if method.upper() != "GET":
+            if "method" not in _inspect.signature(fetch_response).parameters:
+                raise ValueError(f"fetcher cannot send {method.upper()}")
+            _kw["method"] = method.upper()
+        response = fetch_response(url, **_kw)
         return response.as_tuple(), response
     method = getattr(fetcher, kind, None)
     if callable(method):
@@ -510,8 +584,10 @@ class CrawlStage:
             # WAF-record host produced zero rows. A normal crawl that
             # returns usable rows never invokes headless.
             _host_rec = state.hosts.get(plan.host)
-            _blocked_rows = bool(rows) and all(
-                int(r.get("status") or 0) in (403, 429, 503) for r in rows)
+            _blocked_rows = bool(rows) and (
+                rows.all_blocked if isinstance(rows, _CrawlRows)
+                else all(int(r.get("status") or 0) in (403, 429, 503)
+                         for r in rows))
             _zero_on_waf = (rows == [] and _host_rec is not None
                             and _host_rec.challenge is not None)
             if plan.mode != "headless" and plan.headless_fallback and \
@@ -564,7 +640,9 @@ class CrawlStage:
                             f"{plan.host}: headless katana produced "
                             f"{len(retry_rows)} row(s) - WAF block "
                             "cleared for crawl")
-                        rows = list(rows or []) + list(retry_rows)
+                        rows = (rows.extend_with(retry_rows, getattr(ctx, "workdir", None) or ".", plan.host)
+                                if isinstance(rows, _CrawlRows)
+                                else list(rows or []) + list(retry_rows))
                     else:
                         notes.append(
                             f"{plan.host}: headless katana produced no "
@@ -629,7 +707,9 @@ class CrawlStage:
                     notes.append(
                         f"{plan.host}: builtin crawl augmented katana "
                         f"({len(rows)} katana row(s) + {len(extra)} builtin row(s))")
-                    rows = list(rows) + extra
+                    rows = (rows.extend_with(extra, getattr(ctx, "workdir", None) or ".", plan.host)
+                            if isinstance(rows, _CrawlRows)
+                            else list(rows) + extra)
             if rows is None:
                 # None means katana produced nothing (missing binary,
                 # failed/killed with zero rows): bounded builtin
@@ -1235,7 +1315,8 @@ class CrawlStage:
                          + (" (lighter retry)" if light else ""))
         except Exception:
             pass
-        rows = list(iter_katana_rows(result.stdout_path, max_records=row_cap))
+        rows = _CrawlRows.write(getattr(ctx, "workdir", None) or ".", plan.host,
+                iter_katana_rows(result.stdout_path, max_records=row_cap))
         row_truncated = bool(row_cap) and len(rows) >= row_cap
         # Stream-parsed; now truncate the raw output so a large crawl
         # cannot fill the disk. Parsed rows are what the state keeps.
@@ -1334,7 +1415,6 @@ class CrawlStage:
                 "files": bucket_cap, "api": bucket_cap}
         kept = {name: 0 for name in caps}
         truncated = {name: 0 for name in caps}
-        seen: set[str] = set()
         collected_seen = set(collected)
         total = duplicates = out_of_scope = other_hosts = 0
         page_budget_hit = False
@@ -1344,22 +1424,34 @@ class CrawlStage:
                 collected_seen.add(url)
                 collected.append(url)
 
-        # Prioritise before caps: with 16k rows and a 150-page cap,
-        # first-come kept 150 near-identical listing pages and dropped
-        # the API/JS/seeded URLs that matter. API > JS > files >
-        # seeded/unique-section pages > the rest. Exact-duplicate
-        # rule unchanged; every URL is accounted and the full
-        # deduped list is saved to the run folder, so a cap limits
-        # analysis, never loses the URL.
-        # Repair corrupt nested URLs at the boundary (katana -jc can
-        # join a chunk reference onto the page path:
-        # /ar/ads/static/chunks/static/chunks/x.js). Repaired to the
-        # origin-root asset path and counted in the notes - never
-        # inventoried, fetched, or counted as a distinct real URL.
-        # Duplicates created by repair fall into the exact-duplicate
-        # accounting below.
+        # Prioritise before caps: API > JS > files > seeded > rest,
+        # exact-duplicate rule unchanged. Rows spill to a temp SQLite
+        # table in batches of 2000 and are read back in priority
+        # order, so ingest memory does not grow with crawl size
+        # (state itself still holds the kept records). Corrupt
+        # nested URLs are repaired at this boundary and counted.
+        import sqlite3
+        import tempfile
         _corrupt_rows = 0
-        _clean_rows = []
+        _tmp = tempfile.NamedTemporaryFile(
+            prefix="zer0x-crawl-", suffix=".db", delete=False)
+        _tmp.close()
+        _db = sqlite3.connect(_tmp.name)
+        _db.execute("CREATE TABLE rows (rank INT, section TEXT, "
+                    "depth INT, url TEXT, body TEXT)")
+        _db.execute("CREATE TABLE seen (url TEXT PRIMARY KEY)")
+        def _rank(row, url):
+            if looks_like_api(url):
+                return 0
+            if is_js_url(url):
+                return 1
+            if is_file_url(url):
+                return 2
+            if row.get("source") in {"seeded", "sitemap", "robots"}:
+                return 3
+            return 4
+        _batch = []
+        _row_count = 0
         for _row in rows:
             _u = (_row.get("url") or "").strip()
             if _u and "://" in _u:
@@ -1367,60 +1459,63 @@ class CrawlStage:
                 if _bad:
                     _corrupt_rows += 1
                     _row = {**_row, "url": _fixed}
-            _clean_rows.append(_row)
+                    _u = _fixed
+            _path = urlsplit(_u).path
+            _section = _path.split("/")[1] if len(_path.split("/")) > 1 else ""
+            _batch.append((_rank(_row, _u), _section,
+                           int(_row.get("depth", 0) or 0), _u,
+                           json.dumps(_row)))
+            _row_count += 1
+            if len(_batch) >= 2000:
+                _db.executemany("INSERT INTO rows VALUES (?,?,?,?,?)", _batch)
+                _db.commit()
+                _batch = []
+        if _batch:
+            _db.executemany("INSERT INTO rows VALUES (?,?,?,?,?)", _batch)
+            _db.commit()
+        if isinstance(rows, _CrawlRows):
+            rows.cleanup()
         if _corrupt_rows:
             notes.append(
                 f"{plan.host}: {_corrupt_rows} corrupt nested URL(s) "
                 "repaired to origin-root asset path (not counted as "
                 "distinct URLs)")
-        rows = _clean_rows
-        from collections import Counter as _Counter
-        _sections = _Counter(
-            (urlsplit((r.get("url") or "")).path.split("/")[1]
-             if len(urlsplit((r.get("url") or "")).path.split("/")) > 1 else "")
-            for r in rows)
-
-        def _priority(row):
-            url = (row.get("url") or "")
-            if looks_like_api(url):
-                rank = 0
-            elif is_js_url(url):
-                rank = 1
-            elif is_file_url(url):
-                rank = 2
-            elif row.get("source") in {"seeded", "sitemap", "robots"}:
-                rank = 3
-            else:
-                rank = 4
-            section = urlsplit(url).path.split("/")[1] if "/" in urlsplit(url).path[1:] else ""
-            return (rank, _sections.get(section, 0),
-                    int(row.get("depth", 0) or 0), url)
-
-        rows.sort(key=_priority)
-        if len(rows) > 2000:
+        if _row_count > 2000:
             notes.append(
-                f"{plan.host}: ingesting {len(rows)} crawl rows in "
-                "chunks of 2000 (no page budget truncation)")
-        _all_urls: list[str] = []
-        _all_seen: set[str] = set()
+                f"{plan.host}: ingesting {_row_count} crawl rows in "
+                "SQLite batches of 2000 (streaming, no page budget "
+                "truncation)")
+        _list_path = Path(getattr(ctx, "workdir", None) or ".") / f"crawl-urls-{plan.host}.txt"
+        _all_count = 0
+        _list_handle = None
+        try:
+            _list_path.parent.mkdir(parents=True, exist_ok=True)
+            _list_handle = open(_list_path, "w", encoding="utf-8")
+        except Exception:
+            _list_handle = None
         console = getattr(ctx, "console", None)
-        for _i, row in enumerate(rows, 1):
+        _cursor = _db.execute(
+            "SELECT r.body FROM rows r JOIN "
+            "(SELECT section, COUNT(*) c FROM rows GROUP BY section) s "
+            "ON s.section = r.section "
+            "ORDER BY r.rank, s.c, r.depth, r.url")
+        for _i, (_body,) in enumerate(_cursor, 1):
+            row = json.loads(_body)
             if console is not None and _i % 2000 == 0:
-                console.progress("crawl", _i, len(rows),
+                console.progress("crawl", _i, _row_count,
                                  f"URLs ingested ({plan.host})")
-            _u = (row.get("url") or "").strip()
-            if _u and "://" in _u and _u not in _all_seen:
-                _all_seen.add(_u)
-                _all_urls.append(_u)
-        for row in rows:
             total += 1
             url = (row.get("url") or "").strip()
             if not url or "://" not in url:
                 continue
-            if url in seen:
+            _cur = _db.execute(
+                "INSERT OR IGNORE INTO seen VALUES (?)", (url,))
+            if _cur.rowcount == 0:
                 duplicates += 1
                 continue
-            seen.add(url)
+            _all_count += 1
+            if _list_handle is not None:
+                _list_handle.write(url + "\n")
             if ctx.gate is not None and not ctx.gate.check(url).allowed:
                 out_of_scope += 1
                 continue
@@ -1507,15 +1602,16 @@ class CrawlStage:
                          "(names recorded for the delta pass)")
         if page_budget_hit:
             notes.append(f"{plan.host}: page budget reached, crawl truncated")
-        try:
-            _list_path = Path(ctx.workdir) / f"crawl-urls-{plan.host}.txt"
-            _list_path.parent.mkdir(parents=True, exist_ok=True)
-            _list_path.write_text("\n".join(_all_urls) + "\n", encoding="utf-8")
+        if _list_handle is not None:
+            _list_handle.close()
             notes.append(
-                f"{plan.host}: {len(_all_urls)} exact-deduped crawl URL(s) "
+                f"{plan.host}: {_all_count} exact-deduped crawl URL(s) "
                 f"saved to {_list_path.name} (caps limit analysis, "
                 "no URL is lost)")
-        except Exception:
+        _db.close()
+        try:
+            Path(_tmp.name).unlink(missing_ok=True)
+        except OSError:
             pass
         if any(truncated.values()):
             notes.append(
@@ -1611,7 +1707,10 @@ class _JsPrefetchFetcher:
         return result
 
     def fetch_response(self, url, *, kind="probe", max_bytes=None,
-                       timeout_s=None, auth=True, extra_headers=None):
+                       timeout_s=None, auth=True, extra_headers=None,
+                       method="GET"):
+        if method.upper() != "GET":
+            raise ValueError("js prefetch fetcher only sends GET")
         key = (kind, url, max_bytes or 0, bool(auth))
         # Bundle keys were registered with the stage's exact limit.
         if kind == "script" and key not in self._futures:
@@ -2342,22 +2441,32 @@ class ApiDiscoveryStage:
                 return []
             kr_argv = kiterunner_args(base, wordlist, rate=rate, methods=methods)
             kr_argv[0] = kr_binary
-            result = ctx.tools.run(
-                kr_argv,
-                host=host, timeout_s=CRAWL_TIMEOUT_S,
-            )
+            # No hard time limit (operator rule): kr runs as long as
+            # it is working. Only a stall - no output and no CPU
+            # progress for 10 minutes - stops it, partial kept.
+            try:
+                result = ctx.tools.run(
+                    kr_argv, host=host, timeout_s=CRAWL_TIMEOUT_S,
+                    stall_timeout_s=600.0)
+            except TypeError:
+                result = ctx.tools.run(
+                    kr_argv, host=host, timeout_s=CRAWL_TIMEOUT_S)
         except BudgetExhausted:
             raise
         except Exception as exc:
             notes.append(f"{base}: kiterunner failed ({type(exc).__name__}: {exc})")
             return []
-        if result.exit_code != 0:
+        if result.exit_code != 0 and not getattr(result, "stdout_path", None):
             notes.append(f"{base}: kiterunner exited {result.exit_code}, no endpoints from it")
             return []
         from .recon import read_stdout_text
 
         text = read_stdout_text(getattr(result, "stdout_path", None))
         found = parse_kiterunner_output(text)
+        if result.exit_code != 0:
+            notes.append(
+                f"{base}: kiterunner stopped ({getattr(result, 'note', '') or result.exit_code}); "
+                f"kept {len(found)} endpoint(s) from partial output")
         if found:
             notes.append(f"{base}: kiterunner found {len(found)} endpoint(s) ({estimate} requests charged)")
         return found
@@ -2624,7 +2733,8 @@ class ApiDiscoveryStage:
                         plan.method, plan.reason)
                 try:
                     (status, headers, ctype, body), _resp = _fetch_meta(
-                        ctx.fetcher, plan.url, kind="api", max_bytes=200_000
+                        ctx.fetcher, plan.url, kind="api", max_bytes=200_000,
+                        method=plan.method,
                     )
                 except BudgetExhausted:
                     budget_hit = True

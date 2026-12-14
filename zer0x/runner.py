@@ -123,6 +123,7 @@ class SubprocessToolRunner:
         group: str | None = None,
         max_output_bytes: int | None = None,
         progress_callback=None,
+        stall_timeout_s: float | None = None,
     ) -> ToolResult:
         argv = [str(a) for a in argv]
         with self._calls_lock:
@@ -147,12 +148,14 @@ class SubprocessToolRunner:
         if self.concurrency is not None:
             with self.concurrency.slot():
                 return self._run_capped(argv, out_path, err_path, cap, deadline,
-                                        started, progress_callback)
+                                        started, progress_callback,
+                                        stall_timeout_s=stall_timeout_s)
         return self._run_capped(argv, out_path, err_path, cap, deadline,
-                                started, progress_callback)
+                                started, progress_callback,
+                                stall_timeout_s=stall_timeout_s)
 
     def _run_capped(self, argv, out_path, err_path, cap, deadline, started,
-                    progress_callback=None):
+                    progress_callback=None, stall_timeout_s=None):
         try:
             with open(out_path, "wb") as out_file, open(err_path, "wb") as err_file:
                 proc = subprocess.Popen(
@@ -161,6 +164,14 @@ class SubprocessToolRunner:
                 )
                 outcome = ""
                 last_progress = 0.0
+                # Stall = no output growth AND no CPU progress for
+                # stall_timeout_s. Not a time limit: a tool that is
+                # working (writing or computing) runs as long as it
+                # needs; only a hung process is stopped, partial
+                # output kept.
+                last_activity = time.monotonic()
+                last_size = -1
+                last_cpu = -1
                 while True:
                     try:
                         proc.wait(timeout=0.05)
@@ -191,6 +202,16 @@ class SubprocessToolRunner:
                         outcome = "timeout"
                         self._kill_group(proc)
                         break
+                    if stall_timeout_s:
+                        size = out_path.stat().st_size if out_path.exists() else 0
+                        cpu = self._group_cpu_ticks(proc.pid)
+                        if size != last_size or cpu != last_cpu:
+                            last_size, last_cpu = size, cpu
+                            last_activity = now
+                        elif now - last_activity >= stall_timeout_s:
+                            outcome = "stalled"
+                            self._kill_group(proc)
+                            break
         except OSError as exc:
             return ToolResult(argv=argv, exit_code=126,
                               stderr_tail=f"{type(exc).__name__}: {exc}")
@@ -208,6 +229,14 @@ class SubprocessToolRunner:
                 handle.seek(max(0, err_path.stat().st_size - 2000))
                 stderr_tail = handle.read().decode("utf-8", errors="replace")
             err_path.unlink(missing_ok=True)
+        if outcome == "stalled":
+            return ToolResult(
+                argv=argv, exit_code=124,
+                duration_s=time.monotonic() - started,
+                stdout_path=str(out_path),
+                stderr_tail=f"stalled: no output or CPU progress for {stall_timeout_s}s",
+                note="stalled", truncated=True, output_bytes=output_bytes,
+            )
         if outcome == "timeout":
             return ToolResult(
                 argv=argv, exit_code=124,
@@ -233,6 +262,26 @@ class SubprocessToolRunner:
             parsed_ok=proc.returncode == 0,
             output_bytes=output_bytes,
         )
+
+    @staticmethod
+    def _group_cpu_ticks(pid: int) -> int:
+        """Total utime+stime ticks of a process group via /proc (-1 if unknown)."""
+        total = 0
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError:
+            return -1
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text().rsplit(") ", 1)[-1].split()
+                # fields after comm: state ppid pgrp ... utime stime at 11,12
+                if int(stat[2]) == pid:
+                    total += int(stat[11]) + int(stat[12])
+            except (OSError, ValueError, IndexError):
+                continue
+        return total
 
     @staticmethod
     def _kill_group(proc) -> None:
@@ -1425,6 +1474,35 @@ def _run_delta(ctx) -> None:
     from .delta import run_delta_pass
 
     run_delta_pass(ctx)
+
+
+def existing_incomplete_run(workdir, apex: str) -> bool:
+    """True when workdir holds an unfinished run for the same apex.
+
+    Re-running the same command after a stage failure must resume
+    that run (finished stages are skipped by PipelineRunner), not
+    reset run.db and lose progress. A completed run, a different
+    apex, or no/unreadable state means a fresh run.
+    """
+    db = Path(workdir) / "run.db"
+    if not db.is_file():
+        return False
+    try:
+        store = StateStore(db)
+        try:
+            state = store.load()
+        finally:
+            store.close()
+    except Exception:
+        return False
+    if state.scope.apex_host != str(apex).strip().lower().rstrip(".").split(":")[0]:
+        return False
+    from .state import PipelineStage, StageStatus
+    latest = {}
+    for row in state.stage_runs:
+        latest[row.stage] = row.status
+    return any(latest.get(stage) not in (StageStatus.DONE, StageStatus.SKIPPED)
+               for stage in PipelineStage)
 
 
 def run_pipeline(
