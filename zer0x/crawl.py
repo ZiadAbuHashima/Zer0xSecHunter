@@ -90,6 +90,47 @@ def worth_deep(host: Host, *, extra_hosts: int = 0) -> bool:
     return extra_hosts >= 3
 
 
+#: Parallel normal-katana workers the crawl stage runs at once.
+#: Kept here so planning and execution agree on the divisor for
+#: the aggregate crawl rate. Headless stays sequential at -rl 1.
+CRAWL_HOST_WORKERS = 4
+
+
+def katana_rate_for_workers(budgets: Budgets | None,
+                            workers: int,
+                            *, reserved_rps: float = 0) -> int:
+    """Per-worker katana -rl under the aggregate crawl cap (v1.17).
+
+    Total crawl rate (`crawl_total_rps`, default 50) is divided
+    among the active parallel workers, bounded above by the
+    per-host ceiling (`crawl_rps_per_host`, default 20) and below
+    by 1 (katana's minimum integer rate). So: 1 worker -> 20
+    (single-host default command unchanged), 2 -> 20 (aggregate
+    40), 3 -> 16 (48), 4 -> 12 (48) - never 4 x 20 = 80. A total
+    of 0 disables the aggregate cap (per-host ceiling only), an
+    explicit operator choice. Rounding is floor, so the aggregate
+    never exceeds the total except at the -rl 1 floor.
+    """
+    limits = budgets or Budgets()
+    per_host = max(1, int(limits.crawl_rps_per_host))
+    total = float(limits.crawl_total_rps or 0)
+    if total <= 0:
+        return per_host
+    workers = max(1, int(workers))
+    available = max(0.0, total - max(0.0, float(reserved_rps or 0)))
+    return max(1, min(per_host, int(available // workers)))
+
+
+def with_katana_rate(plan: CrawlPlan, rate: int) -> CrawlPlan:
+    """Copy of `plan` with its -rl value set to `rate` (exact)."""
+    if "-rl" not in plan.args:
+        return plan
+    args = list(plan.args)
+    args[args.index("-rl") + 1] = str(max(1, int(rate)))
+    from dataclasses import replace as _replace
+    return _replace(plan, args=tuple(args))
+
+
 def plan_host(
     host: Host,
     profile: ScanProfile,
@@ -100,6 +141,7 @@ def plan_host(
     headless_attempts: int = 0,
     scope_only: bool = False,
     extra_headers: dict[str, str] | None = None,
+    crawl_workers: int = 1,
 ) -> CrawlPlan:
     """One host in, one decision out. No request is made here."""
     # Possible-WAF http_error: distinct block response (403/429/503)
@@ -138,7 +180,7 @@ def plan_host(
             return CrawlPlan(
                 host.host, MODE_HTTP, phase, profile.headless_page_cap,
                 tuple(katana_args(depth=2, rate=1, field_scope="fqdn",
-                                  known_files=False, js_crawl=profile.js_crawl,
+                                  known_files=False,
                                   concurrency=1, extra_headers=extra_headers)),
                 "browser pass already cleared the interstitial",
             )
@@ -146,7 +188,7 @@ def plan_host(
             return CrawlPlan(
                 host.host, MODE_HTTP, phase, profile.headless_page_cap,
                 tuple(katana_args(depth=2, rate=1, field_scope="fqdn",
-                                  known_files=False, js_crawl=profile.js_crawl,
+                                  known_files=False,
                                   concurrency=1, extra_headers=extra_headers)),
                 "operator cookie in use",
             )
@@ -162,7 +204,7 @@ def plan_host(
         return CrawlPlan(
             host.host, MODE_HTTP, phase, profile.headless_page_cap,
             tuple(katana_args(depth=3, rate=1, field_scope="fqdn",
-                              known_files=False, js_crawl=profile.js_crawl,
+                              known_files=False,
                               concurrency=1, extra_headers=extra_headers)),
             f"normal katana first on a {record.provider.value}-blocked "
             "host; headless (-hl -no-sandbox) only if normal katana "
@@ -174,7 +216,7 @@ def plan_host(
 
     return CrawlPlan(
         host.host, MODE_HTTP, phase, page_cap,
-        tuple(katana_args(depth=3, rate=max(1, int(limits.crawl_rps_per_host)),
+        tuple(katana_args(depth=3, rate=katana_rate_for_workers(limits, crawl_workers),
                           field_scope=field_scope,
                           # Pre-crawl ingests robots/sitemap itself; katana
                           # -kf re-crawling them fed the OOM. Concurrency
@@ -182,7 +224,7 @@ def plan_host(
                           # 16k-URL site. Memory is bounded by -mrs 4MiB
                           # per response (~40MiB in flight), no -jsl,
                           # output streamed to disk.
-                          known_files=profile.known_files, js_crawl=profile.js_crawl,
+                          known_files=profile.known_files,
                           concurrency=max(1, int(limits.crawl_concurrency)),
                           extra_headers=extra_headers)),
         f"{phase.value} crawl of an answering host",
@@ -216,6 +258,13 @@ def plan_run(
     plans: list[CrawlPlan] = []
     headless_used = 0
     per_host: dict[str, int] = {}
+    # Aggregate rate divisor: normal (alive, non-challenged) hosts
+    # that will actually run in parallel, capped at the worker
+    # count. The crawl stage re-derives this from the hosts it
+    # really crawls (duplicates/completed excluded) and rewrites
+    # -rl to match, so planning here is the honest estimate.
+    _normal = sum(1 for h in hosts if h.state is AssetState.ALIVE)
+    crawl_workers = max(1, min(CRAWL_HOST_WORKERS, _normal)) if _normal else 1
     if order:
         rank = {name: index for index, name in enumerate(order)}
         ordered = sorted(hosts, key=lambda h: (rank.get(h.host, len(rank)), h.host))
@@ -235,6 +284,7 @@ def plan_run(
             headless_attempts=per_host.get(host.host, 0),
             scope_only=scope_only,
             extra_headers=extra_headers,
+            crawl_workers=crawl_workers,
         )
         # No preventive budget spend: headless budget is consumed in
         # the crawl stage only when a normal crawl actually blocks.

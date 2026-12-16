@@ -148,9 +148,15 @@ def parameters_from_endpoints(endpoints: list[Endpoint]) -> list[Parameter]:
 
 def parameters_from_html(html: str, *, host: str, page_url: str) -> list[Parameter]:
     """Form inputs (name=) plus the form action's own query params, site-side."""
+    return parameters_from_forms(
+        extract_form_params(html), host=host, page_url=page_url)
+
+
+def parameters_from_forms(forms, *, host: str, page_url: str) -> list[Parameter]:
+    """Same as parameters_from_html, from cached extracted forms."""
     out: list[Parameter] = []
     seen: set[str] = set()
-    for form in extract_form_params(html):
+    for form in forms or []:
         for name in form.get("params", []):
             if name in seen:
                 continue
@@ -189,6 +195,7 @@ def collect_parameters(
     *,
     endpoints: list[Endpoint] | None = None,
     html_docs: list[tuple[str, str, str]] | None = None,
+    html_forms: list[tuple[list, str, str]] | None = None,
     specs: list[tuple[dict, str, str]] | None = None,
     urls: list[str] | None = None,
 ) -> list[Parameter]:
@@ -215,6 +222,9 @@ def collect_parameters(
         add(param)
     for html, host, page_url in html_docs or []:
         for param in parameters_from_html(html, host=host, page_url=page_url):
+            add(param)
+    for forms, host, page_url in html_forms or []:
+        for param in parameters_from_forms(forms, host=host, page_url=page_url):
             add(param)
     for doc, host, spec_url in specs or []:
         for param in parameters_from_spec(doc, host=host, spec_url=spec_url):

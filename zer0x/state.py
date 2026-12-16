@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import warnings
 import uuid
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -1025,19 +1026,58 @@ class Budgets(_Model):
     # still applies to governed fetches; operator can lower it with
     # --crawl-rate for a fragile target.
     crawl_concurrency: int = 10          # katana -c (parallel requests)
-    global_rps: float = 50.0             # aggregate cap for the whole run
+    #: Aggregate katana rate across ALL parallel crawl workers (v1.17).
+    #: `crawl_rps_per_host` stays the per-host ceiling (single-host
+    #: default -rl 20 unchanged); with N active workers each katana
+    #: gets floor(total / N), bounded by that ceiling, minimum 1.
+    #: 4 workers x -rl 12 = 48 aggregate, not 4 x 20 = 80. Governed
+    #: HTTP fetches keep their own global_rps limiter; nmap and other
+    #: external tools have their own limits and are not in this cap.
+    crawl_total_rps: float = 50.0
+    global_rps: float = 50.0             # aggregate cap for governed HTTP fetches
     global_concurrency: int = 50         # hosts in flight; matches httpx -threads 50
     max_wayback_urls_per_host: int = 100
+    #: Advisory threshold only (v1.17, operator boundary): crossing it
+    #: warns in the console/stage notes/report and the run CONTINUES -
+    #: it never truncates nmap/crawl, never shortens a host timeout,
+    #: and never silently skips remaining targets. Coverage over clock.
     max_wall_clock_s: int = 3600
     max_ai_calls: int = 60
     max_ai_tokens: int = 400_000
     max_api_hosts: int = 50
     max_api_endpoints_per_host: int = 200
-    max_api_probes: int = 500            # one read-only request per endpoint, capped per run
+    max_api_probes: int = 500            # endpoint probes ONLY (v1.17): one
+    # read-only request per discovered endpoint, capped per run. Spec
+    # discovery has its own budget below and can never eat this one.
+    max_spec_probes: int = 200           # OpenAPI spec attempts ONLY, capped
+    # per run separately from endpoint probes: 3 common paths per host
+    # first (50 hosts = 150), remaining paths only on an HTML/JS signal,
+    # all inside this total. Exhausting it defers spec attempts by name;
+    # discovered endpoints keep their full max_api_probes budget.
     max_kiterunner_requests: int = 0     # bruteforce: zero unless the stage was asked for
 
 
 class ScanProfile(_Model):
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_deprecated(cls, data):
+        # Load-time deprecation warning (v1.17): old state/config that
+        # still carries the dead fields loads unchanged in behaviour,
+        # but the operator is told they no longer do anything. New
+        # dumps exclude them (Field(exclude=True) below), so a fresh
+        # run never writes them back.
+        if isinstance(data, dict):
+            dead = [name for name in ("max_js_per_host", "js_crawl")
+                    if name in data]
+            if dead:
+                warnings.warn(
+                    "deprecated ScanProfile setting(s) "
+                    + ", ".join(dead)
+                    + " ignored: every JS bundle is read and katana "
+                      "-jc is always on; remove them from config/state",
+                    DeprecationWarning, stacklevel=2)
+        return data
+
     nmap_profile: str = "safe"          # safe | service | vuln_opt_in
     nmap_extra_args: list[str] = Field(default_factory=list)
 
@@ -1075,7 +1115,10 @@ class ScanProfile(_Model):
     tcp_recheck_timeout_s: float = 5.0
     crawl_field_scope: str = "fqdn"  # katana -fs: exact host only, per-host plans
     known_files: bool = False        # katana -kf all: off (pre-crawl ingests robots/sitemap; -kf fed OOM)
-    js_crawl: bool = True            # katana -jsl -jc: crawl what the bundle links to
+    #: DEPRECATED (v1.17): katana -jc is always on and cannot be
+    #: disabled. Accepted only so old saved state loads (with a
+    #: DeprecationWarning); excluded from new state/config dumps.
+    js_crawl: bool = Field(default=True, exclude=True)
     wildcard_threshold: int = 5      # dnsx -wt
     exclude_cdn_ports: bool = True   # CDN targets scanned on 80,443 only
     #: nmap is the PRIMARY port scanner (operator's original spec):
@@ -1088,8 +1131,10 @@ class ScanProfile(_Model):
     max_headless_attempts: int = 5        # and never more than this in a whole run
     headless_timeout_s: int = 60
     headless_page_cap: int = 0  # 0 = no page cap
-    max_js_per_host: int = 40            # retained for compatibility; the JS stage now
-                                          # reads EVERY bundle (no cap) — see stages.JsAnalysisStage
+    #: DEPRECATED (v1.17): the JS stage reads EVERY bundle; there is
+    #: no per-host bundle cap. Accepted only so old saved state loads
+    #: (with a DeprecationWarning); excluded from new dumps.
+    max_js_per_host: int = Field(default=40, exclude=True)
     max_js_candidates_per_host: int = 60 # strings per host that the AI may adjudicate
     js_max_bytes: int = 8_000_000        # per file, one bundle in RAM; 2MB lost the tail
     # (endpoints/secrets) of large Next.js chunks - truncation is noted, never silent

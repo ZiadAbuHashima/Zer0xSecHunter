@@ -95,7 +95,9 @@ def test_kiterunner_is_off_at_zero_and_stops_at_its_cap():
         budget.take_kiterunner()
 
 
-def test_wall_clock_cap_stops_the_run():
+def test_wall_clock_is_advisory_and_never_stops_the_run():
+    # v1.17 operator boundary: the wall clock warns and the run
+    # continues; it must not truncate nmap/crawl or skip targets.
     class Clock:
         t = 0.0
 
@@ -105,10 +107,10 @@ def test_wall_clock_cap_stops_the_run():
     clock = Clock()
     budget = Budget(Budgets(max_wall_clock_s=10), clock=clock)
     clock.t = 5
-    budget.check()
+    assert budget.check() == ""
     clock.t = 11
-    with pytest.raises(BudgetExhausted):
-        budget.check()
+    warning = budget.check()
+    assert "advisory" in warning and "continuing" in warning
 
 
 def test_ai_caps_stop_at_the_call_and_the_token_count():

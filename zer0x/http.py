@@ -292,10 +292,16 @@ class GovernedClient:
 
     def api(self, url: str, *, max_bytes: int | None = None,
             method: str = "GET") -> tuple[int, dict[str, str], str, str]:
-        """A spec document or one endpoint probe. Costs one probe."""
+        """One discovered-endpoint probe. Costs one endpoint probe."""
         self._charge(lambda: self.budget.take_api_probe())
         return self._get(url, purpose="api", max_bytes=max_bytes,
                          method=method).as_tuple()
+
+    def spec(self, url: str, *, max_bytes: int | None = None) -> tuple[int, dict[str, str], str, str]:
+        """One OpenAPI spec attempt. Costs one SPEC probe (v1.17):
+        its own budget, never the endpoint-probe budget."""
+        self._charge(lambda: self.budget.take_spec_probe())
+        return self._get(url, purpose="spec", max_bytes=max_bytes).as_tuple()
 
     #: Third-party passive sources: querying them does not touch the
     #: target. Only these hosts, only GET, still recorded + limited.
@@ -343,7 +349,8 @@ class GovernedClient:
                        method: str = "GET") -> Response:
         """Like the tuple methods, but returns the full Response so the
         caller can record truncation / redirect metadata.  Budget charging
-        matches the kind (`page` costs a page, `api` costs a probe)."""
+        matches the kind (`page` costs a page, `api` costs an endpoint
+        probe, `spec` costs a spec probe on its separate budget)."""
         if kind == "page":
             host = self._host(url)
             self._charge(lambda: self.budget.take_page(host))
@@ -354,6 +361,12 @@ class GovernedClient:
             return self._get(url, purpose="api", max_bytes=max_bytes,
                              timeout_s=timeout_s, extra_headers=extra_headers,
                              method=method)
+        if kind == "spec":
+            # Separate spec budget: spec discovery cannot starve
+            # probing of endpoints that were actually discovered.
+            self._charge(lambda: self.budget.take_spec_probe())
+            return self._get(url, purpose="spec", max_bytes=max_bytes,
+                             timeout_s=timeout_s, extra_headers=extra_headers)
         if kind == "passive":
             if self._host(url) not in self.PASSIVE_HOSTS:
                 raise ScopeRefusal(url, "passive_host_not_allowlisted")

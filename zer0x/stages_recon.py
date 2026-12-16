@@ -1530,6 +1530,16 @@ class PortScanStage:
                 nmap_binary = None
         for done, (scan_target, ports_key, group_hosts) in enumerate(
                 nmap_groups if nmap_binary else [], 1):
+            try:
+                _wall = ctx.budget.wall_clock_warning(
+                    "portscan/nmap fingerprint")
+            except Exception:
+                _wall = ""
+            if _wall:
+                notes.append(
+                    _wall + f"; {len(nmap_groups) - done + 1} nmap "
+                    "fingerprint target(s) remaining, all will be scanned")
+                _warn(ctx, "[portscan] " + _wall)
             host = group_hosts[0]
             open_ports = list(ports_key)
             _progress(ctx, "portscan", done, len(nmap_groups),
@@ -1630,6 +1640,20 @@ class PortScanStage:
         for done, (target, is_cdn) in enumerate(targets, 1):
             group_hosts = target_hosts.get(target, [])
             label = group_hosts[0].host if group_hosts else target
+            # Wall-clock advisory only (v1.17): warn once and keep
+            # scanning every remaining target at the full default
+            # port set/host-timeout. The clock never truncates
+            # nmap, never shortens --host-timeout, and never skips
+            # or defers a target; partial ports already found stay.
+            try:
+                _wall = ctx.budget.wall_clock_warning("portscan/nmap")
+            except Exception:
+                _wall = ""
+            if _wall:
+                notes.append(
+                    _wall + f"; {len(targets) - done + 1} nmap "
+                    "target(s) remaining, all will be scanned")
+                _warn(ctx, "[portscan] " + _wall)
             _progress(ctx, "portscan", done, len(targets),
                       f"nmap hosts ({label})")
             try:

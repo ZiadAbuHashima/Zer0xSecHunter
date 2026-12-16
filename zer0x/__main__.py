@@ -91,8 +91,12 @@ def _main(argv: list[str] | None = None) -> int:
                           "no model calls during the stages")
     run.add_argument("--max-hosts", type=int, default=200)
     run.add_argument("--crawl-rate", type=int, default=20,
-                     help="katana crawl requests/second per host "
+                     help="katana crawl requests/second per-host ceiling "
                           "(default 20; lower it for a fragile target)")
+    run.add_argument("--crawl-total-rate", type=int, default=50,
+                     help="aggregate katana requests/second across all "
+                          "parallel crawl workers (default 50, divided "
+                          "among active workers; 0 = per-host ceiling only)")
     run.add_argument("--crawl-concurrency", type=int, default=10,
                      help="katana parallel requests (default 10)")
     run.add_argument("--yes", action="store_true", help="answer the human checkpoints in advance")
@@ -299,6 +303,7 @@ def _main(argv: list[str] | None = None) -> int:
         # it exists; without it Kiterunner stays off, as its default says.
         tool_config = None
         budgets = Budgets(crawl_rps_per_host=float(args.crawl_rate),
+                          crawl_total_rps=float(args.crawl_total_rate),
                           crawl_concurrency=args.crawl_concurrency)
         scan_config_path = Path(args.scan_config)
         if scan_config_path.is_file():

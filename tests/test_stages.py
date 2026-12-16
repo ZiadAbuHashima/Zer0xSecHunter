@@ -327,17 +327,22 @@ def test_the_js_stage_reads_every_bundle_without_a_cap(tmp_path):
     # profile cap of 1 are all fetched, and no cap note is written.
     from zer0x.state import JsAsset
 
+    # Deprecated setting: loads with a warning, changes nothing.
+    import warnings as _warnings
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        profile = ScanProfile(max_js_per_host=1)
+    assert any("deprecated" in str(w.message) for w in caught)
     ctx = make_ctx(tmp_path, hosts=[alive()], fetcher=FakeFetcher({}),
-                   profile=ScanProfile(max_js_per_host=1))
+                   profile=profile)
     for i in range(3):
         url = f"https://app.example.com/{i}.js"
         ctx.state.js_assets[url] = JsAsset(url=url, host="app.example.com")
     artifact = JsAnalysisStage().run(ctx)
     assert all(a.fetched for a in ctx.state.js_assets.values())
     assert not any("cap reached" in note or "remaining bundles unread" in note
+                   or "cap retired" in note
                    for note in artifact.notes)
-    # The run says the old cap no longer truncates, instead of truncating.
-    assert any("cap retired" in note for note in artifact.notes)
 
 
 def test_a_bundle_with_candidates_reaches_the_state(tmp_path):

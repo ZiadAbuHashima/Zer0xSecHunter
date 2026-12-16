@@ -16,6 +16,7 @@ Wordlists are configuration, never hardcoded and never downloaded:
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
@@ -286,6 +287,29 @@ class ToolConfig(BaseModel):
     def load(cls, path: str | Path) -> "ToolConfig":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         raw.pop("_hints", None)  # documentation, not configuration
+        # Deprecated dead settings (v1.17): accepted for backward
+        # compatibility with a load-time warning, then dropped.
+        # Every JS bundle is read and katana -jc is always on, so
+        # neither setting can change behaviour. New config templates
+        # do not contain them.
+        _dead = [name for name in ("max_js_per_host", "js_crawl")
+                 if name in raw]
+        if isinstance(raw.get("profile"), dict):
+            _dead += [f"profile.{name}"
+                      for name in ("max_js_per_host", "js_crawl")
+                      if name in raw["profile"]]
+            for name in ("max_js_per_host", "js_crawl"):
+                raw["profile"].pop(name, None)
+            if not raw["profile"]:
+                raw.pop("profile", None)
+        for name in ("max_js_per_host", "js_crawl"):
+            raw.pop(name, None)
+        if _dead:
+            warnings.warn(
+                "deprecated config setting(s) " + ", ".join(_dead)
+                + " ignored: every JS bundle is read and katana "
+                  "-jc is always on; remove them from config.json",
+                DeprecationWarning, stacklevel=2)
         if isinstance(raw.get("auth"), dict):
             raw["auth"].pop("_comment", None)  # template documentation, not a setting
         if isinstance(raw.get("tools"), dict):

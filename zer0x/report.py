@@ -138,7 +138,7 @@ def _checks_not_checked(state: RunState) -> list[str]:
          "security headers / CSP / cookie flags"),
         ({"exposed_file", "exposed_file_absent", "exposed_file_possible"},
          "exposed well-known files"),
-        ({"source_map_exposed", "source_map_absent"}, "source maps"),
+        ({"source_map_exposed", "source_map_absent", "source_map_not_checked"}, "source maps"),
         ({"admin_login_public", "admin_auth_required",
           "admin_dictionary_disclosure"}, "admin panel surface"),
         ({"username_enumeration_surface", "auth_surface",
@@ -600,6 +600,30 @@ def build_payload(state: RunState, *, mask_secrets: bool = False) -> dict:
             "ai_single_shot_split": state.ai_single_shot_split,
             "ai_single_shot_items": state.ai_single_shot_items,
             "caps": state.budgets.model_dump(mode="json"),
+            # Resource limits as they actually bound the run (v1.17):
+            # katana aggregate divided among workers, spec attempts
+            # on a budget separate from endpoint probes, and the
+            # wall clock as an advisory that never truncates.
+            "resource_limits": {
+                "katana_total_rps": state.budgets.crawl_total_rps,
+                "katana_per_host_rps_ceiling":
+                    state.budgets.crawl_rps_per_host,
+                "katana_aggregate_note": (
+                    "total crawl rate divided among active parallel "
+                    "katana workers (per-host ceiling applies); "
+                    "governed HTTP fetches keep global_rps; nmap and "
+                    "other external tools have their own limits"),
+                "spec_probe_cap": state.budgets.max_spec_probes,
+                "endpoint_probe_cap": state.budgets.max_api_probes,
+                "spec_budget_note": (
+                    "spec discovery is charged separately and cannot "
+                    "consume the endpoint-probe budget"),
+                "wall_clock_advisory_s": state.budgets.max_wall_clock_s,
+                "wall_clock_note": (
+                    "advisory only: crossing it warns and the run "
+                    "continues; it never truncates nmap/crawl or "
+                    "silently skips remaining targets"),
+            },
             # Point 16: the nmap settings on the state profile; the
             # actual resolved command per host is in the portscan
             # stage notes + manifest tool invocations.
@@ -906,6 +930,19 @@ def render_markdown(state: RunState, payload: dict | None = None) -> str:
         add("- Stages skipped by operator at a checkpoint: "
             + ", ".join(f"`{name}`" for name in skipped_stages)
             + " - their results are absent here; nothing was invented in their place.")
+    _limits = payload["coverage"].get("resource_limits") or {}
+    if _limits:
+        add(
+            "- Resource limits: katana aggregate "
+            f"{_limits.get('katana_total_rps')} rps total divided among "
+            "active parallel workers (per-host ceiling "
+            f"{_limits.get('katana_per_host_rps_ceiling')} rps; nmap/other "
+            "tools have their own limits); spec attempts capped at "
+            f"{_limits.get('spec_probe_cap')} on a budget separate from "
+            f"the {_limits.get('endpoint_probe_cap')} endpoint probes; "
+            f"wall-clock {_limits.get('wall_clock_advisory_s')}s is "
+            "advisory only and never truncates nmap/crawl or silently "
+            "skips remaining targets.")
     add(f"- Advisory data source: {payload['coverage']['advisory_source'] or '—'}")
     model = payload["coverage"]["ai_model"] or "not configured"
     add(

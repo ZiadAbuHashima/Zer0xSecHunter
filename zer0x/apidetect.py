@@ -70,6 +70,13 @@ SPEC_PATHS = ("/openapi.json", "/swagger.json", "/api/openapi.json", "/api/swagg
               "/v3/api-docs", "/api-docs", "/api/docs", "/swagger/v1/swagger.json",
               "/.well-known/openapi.json")
 
+#: The three common spec locations tried for every API host first
+#: (v1.17). The remaining SPEC_PATHS are tried only when HTML/JS
+#: already signals a spec (swagger/openapi/api-docs reference), so
+#: spec discovery stays bounded without losing signalled specs.
+COMMON_SPEC_PATHS = SPEC_PATHS[:3]
+SIGNAL_SPEC_PATHS = SPEC_PATHS[3:]
+
 #: Response headers that mean "you are not authenticated", in order of certainty.
 _AUTH_CHALLENGE_HEADERS = ("www-authenticate", "x-auth-required", "x-amzn-errortype")
 
@@ -640,8 +647,17 @@ def from_html(html: str, *, host: str, page_url: str) -> list[Endpoint]:
     names (not just the action's query string): a login form's `username`
     and `password` are parameters the site actually accepts.
     """
+    return from_forms(extract_form_params(html), host=host, page_url=page_url)
+
+
+def from_forms(forms, *, host: str, page_url: str) -> list[Endpoint]:
+    """Same as from_html, from already-extracted forms (HTML cache).
+
+    The shared HTML cache stores extracted forms, not bodies; this
+    produces byte-identical endpoints to parsing the body again.
+    """
     found: list[Endpoint] = []
-    for form in extract_form_params(html):
+    for form in forms or []:
         action = form.get("action") or ""
         if not action or action.startswith(("javascript:", "#")):
             continue
@@ -1282,10 +1298,16 @@ def auth_requirement(evidence: str, declared: str = "") -> str:
     return declared or "unknown"
 
 
-def spec_probe_urls(base_url: str, *, limit: int = 3) -> list[str]:
-    """Where an OpenAPI document usually sits. A handful of GETs, then stop."""
+def spec_probe_urls(base_url: str, *, limit: int = 3,
+                    paths=None) -> list[str]:
+    """Where an OpenAPI document usually sits. A handful of GETs, then stop.
+
+    `paths` selects an explicit subset (common vs signal-only);
+    `limit` still bounds how many of them are returned.
+    """
     root = base_url.rstrip("/")
-    return [root + path for path in SPEC_PATHS[: max(0, limit)]]
+    chosen = tuple(paths) if paths is not None else SPEC_PATHS
+    return [root + path for path in chosen[: max(0, limit)]]
 
 
 _JS_ROUTE_RE = re.compile(

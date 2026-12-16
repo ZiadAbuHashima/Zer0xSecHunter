@@ -9,6 +9,7 @@ not just the flag: JSONL in, typed records out, no text scraping.
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 
 from .state import ScanProfile
@@ -135,12 +136,17 @@ def katana_args(
     ingests robots/sitemap, and katana re-crawling a 232-URL sitemap at
     depth 3 was part of the memory blow-up.
     `-jc` (JavaScript crawling: links/endpoints inside JS) is ALWAYS
-    on in every katana mode (operator rule); `js_crawl` is accepted
-    for call-site compatibility and cannot turn it off. `-jsl` stays
+    on in every katana mode (operator rule); `js_crawl` is a
+    deprecated compatibility parameter and cannot turn it off
+    (passing False warns). `-jsl` stays
     removed (OOM). `extra_headers` adds one `-H "Name: value"` per header (authenticated
     crawling, from config only — the values are passed to katana as
     arguments, so they are visible in the local process list while it runs).
     """
+    if not js_crawl:
+        warnings.warn(
+            "js_crawl=False is deprecated and ignored: katana -jc "
+            "is always on", DeprecationWarning, stacklevel=2)
     if field_scope not in {"dn", "rdn", "fqdn"}:
         raise ValueError(f"unsupported field scope {field_scope!r}")
     if known_files and depth < 3:

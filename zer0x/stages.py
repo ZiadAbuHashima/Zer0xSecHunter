@@ -18,6 +18,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .apidetect import (
+    COMMON_SPEC_PATHS,
+    SIGNAL_SPEC_PATHS,
     api_bases_from_urls,
     auth_requirement,
     classify_api_base,
@@ -25,6 +27,7 @@ from .apidetect import (
     classify_probe,
     extract_form_params,
     extract_js_routes,
+    from_forms,
     from_html,
     from_js,
     from_observation,
@@ -34,7 +37,11 @@ from .apidetect import (
     probe_plan,
     spec_probe_urls,
 )
-from .crawl import is_js_url, js_record, looks_like_api, page_record, plan_run, split_urls
+from .crawl import (
+    CRAWL_HOST_WORKERS as _PLAN_CRAWL_WORKERS,
+    is_js_url, js_record, katana_rate_for_workers, looks_like_api,
+    page_record, plan_run, split_urls, with_katana_rate,
+)
 from .inventory import (
     collect_parameters,
     deterministic_endpoint_labels,
@@ -88,9 +95,11 @@ CRAWL_TIMEOUT_S = None  # no crawl time limit (user rule): a slow -c 1 crawl
 KATANA_MAX_ROWS = 0
 KATANA_MAX_OUTPUT_BYTES = 0
 
-#: Hosts crawled at once (normal katana only). Each katana keeps its
-#: own -rl/-c per-host bounds; this only overlaps the waiting.
-CRAWL_HOST_WORKERS = 4
+#: Hosts crawled at once (normal katana only). The aggregate
+#: crawl rate (Budgets.crawl_total_rps) is divided among these
+#: workers; each katana keeps its -c bound and the per-host -rl
+#: ceiling. This only overlaps the waiting.
+CRAWL_HOST_WORKERS = _PLAN_CRAWL_WORKERS
 #: JS bundle/page fetches in flight at once. The governed rate
 #: limiter still paces per host; this overlaps request latency.
 JS_FETCH_WORKERS = 10
@@ -351,6 +360,53 @@ def _fetch_noauth(fetcher, url: str, *, max_bytes: int = 0):
     return _fetch_meta(fetcher, url, kind="probe", max_bytes=max_bytes)
 
 
+def _html_cache(ctx):
+    """The run's shared HTML feature cache, created on first use.
+
+    Hand-built contexts (unit tests) may carry the default cache
+    from StageContext or none at all; either way stages sharing a
+    ctx share the cache, which is the whole point (crawl -> JS ->
+    API reuse of one fetch per exact URL).
+    """
+    cache = getattr(ctx, "html_cache", None)
+    if cache is None:
+        from .htmlcache import HtmlCache
+        cache = HtmlCache()
+        try:
+            ctx.html_cache = cache
+        except Exception:
+            pass
+    return cache
+
+
+def _fetch_html(ctx, url: str, *, kind: str, max_bytes: int):
+    """(features, body_or_None, response_or_None, cache_hit).
+
+    Cache hit: extracted links/forms/config signals from the first
+    fetch of this exact URL, no new request, no budget charge.
+    Miss: one governed fetch, features extracted and cached, body
+    returned for callers that still need it this once. Errors are
+    never cached and propagate exactly as _fetch_meta raises them.
+    """
+    cache = _html_cache(ctx)
+    hit = cache.get(url, max_bytes=max_bytes)
+    if hit is not None:
+        return hit, None, None, True
+    (status, headers, ctype, body), response = _fetch_meta(
+        ctx.fetcher, url, kind=kind, max_bytes=max_bytes)
+    from .htmlcache import extract_features
+    truncated = bool(getattr(response, "truncated", False)) or (
+        response is None and bool(max_bytes)
+        and len((body or "").encode("utf-8", errors="replace")) >= max_bytes)
+    features = extract_features(
+        url, status=status, headers=headers, content_type=ctype,
+        body=body or "", max_bytes=max_bytes, truncated=truncated,
+        final_url=str(getattr(response, "final_url", "") or ""),
+        redirect_chain=tuple(getattr(response, "redirect_chain", ()) or ()))
+    cache.put(features)
+    return features, body, response, False
+
+
 def _truncation_note(url: str, response, body: str, limit: int) -> str:
     """A partial-read note when the response was cut at its limit."""
     truncated = bool(getattr(response, "truncated", False))
@@ -497,6 +553,51 @@ class CrawlStage:
             if not plan.skip and plan.mode != "headless"
             and plan.host not in duplicate_of
             and plan.host not in (state.crawl_completed_hosts or [])]
+        # Aggregate katana rate (v1.17): the total crawl rate is
+        # divided among the workers that will actually run in
+        # parallel (duplicates/completed excluded), bounded by the
+        # per-host ceiling. Challenged hosts keep their sequential
+        # -rl 1 and reserve 1 rps each in the aggregate. Single
+        # alive host: -rl 20, exactly the old default command.
+        if _to_crawl:
+            _workers = min(CRAWL_HOST_WORKERS, len(_to_crawl))
+            _alive_plans = [
+                plan for plan in _to_crawl
+                if (state.hosts.get(plan.host) is not None
+                    and state.hosts[plan.host].state is AssetState.ALIVE)]
+            _bounded_plans = [plan for plan in _to_crawl
+                              if plan not in _alive_plans]
+            _alive_workers = min(_workers, len(_alive_plans)) or 1
+            _reserved = min(_workers, len(_bounded_plans))
+            _rate = katana_rate_for_workers(
+                state.budgets, _alive_workers, reserved_rps=_reserved)
+            if _alive_plans:
+                plans = [
+                    with_katana_rate(plan, _rate)
+                    if plan in _alive_plans else plan
+                    for plan in plans]
+                _to_crawl = [
+                    with_katana_rate(plan, _rate)
+                    if plan in _alive_plans else plan
+                    for plan in _to_crawl]
+                _aggregate = _alive_workers * _rate + _reserved
+                notes.insert(0, (
+                    f"katana aggregate rate: {_alive_workers} parallel "
+                    f"worker(s) x -rl {_rate} = {_aggregate} rps "
+                    f"aggregate (total crawl cap "
+                    f"{state.budgets.crawl_total_rps:g} rps, per-host "
+                    f"ceiling {state.budgets.crawl_rps_per_host:g} rps"
+                    + (f", plus {_reserved} challenged host(s) at -rl 1"
+                       if _reserved else "")
+                    + "); governed HTTP fetches keep global_rps, "
+                      "nmap/other tools have their own limits"))
+            _wall = ""
+            try:
+                _wall = ctx.budget.wall_clock_warning("crawl")
+            except Exception:
+                _wall = ""
+            if _wall:
+                notes.insert(0, _wall)
         if len(_to_crawl) > 1:
             from concurrent.futures import ThreadPoolExecutor
 
@@ -511,8 +612,9 @@ class CrawlStage:
             _workers = min(CRAWL_HOST_WORKERS, len(_to_crawl))
             notes.append(
                 f"crawl parallelism: {_workers} hosts at once "
-                f"({len(_to_crawl)} normal katana crawls; per-host "
-                "rate/concurrency unchanged, headless sequential)")
+                f"({len(_to_crawl)} normal katana crawls; aggregate "
+                "rate divided among workers, per-host concurrency "
+                "unchanged, headless sequential)")
             console = getattr(ctx, "console", None)
             if console is not None:
                 console.set_heartbeat_detail(
@@ -780,7 +882,12 @@ class CrawlStage:
             # Security headers: one GET of the seed URL, headers only.
             # The body is not needed; the check is on the header names.
             try:
-                status, headers, _ctype, _body = _fetch(ctx.fetcher, seed, kind="page", max_bytes=50_000)
+                # Through the shared HTML cache: this homepage read
+                # is reused by JS harvest / API form reads instead
+                # of being downloaded again per stage.
+                _features, _body, _resp, _hit = _fetch_html(
+                    ctx, seed, kind="page", max_bytes=50_000)
+                status, headers = _features.status, _features.headers
                 issue = check_security_headers(headers, host=host_name, url=seed)
                 # Replace, never duplicate, on a resumed stage.
                 state.header_checks = [
@@ -955,14 +1062,11 @@ class CrawlStage:
             # hreflang alternates on the homepage name every locale the
             # site itself declares (/ar, /en, /fr...): multiply seeds.
             try:
-                _st, _h, _c, home = _fetch(ctx.fetcher, seed, kind="probe",
-                                           max_bytes=300_000)
-                import re as _re
-                for loc in _re.findall(
-                        r'hreflang=["\']([a-z]{2})(?:-[A-Za-z]{2})?["\']',
-                        home or "", _re.I):
-                    if loc.lower() in self._LOCALES:
-                        locales.add(loc.lower())
+                _features, _home, _resp, _hit = _fetch_html(
+                    ctx, seed, kind="probe", max_bytes=300_000)
+                for loc in _features.hreflang_locales:
+                    if loc in self._LOCALES:
+                        locales.add(loc)
             except Exception:
                 pass
             locales = sorted(locales)
@@ -991,8 +1095,10 @@ class CrawlStage:
                 try:
                     # probe, not page: the bounded seed wordlist is its
                     # own cap; it must not eat the crawl page budget.
-                    (status, _h, ctype, body), _resp = _fetch_meta(
-                        ctx.fetcher, url, kind="probe", max_bytes=500_000)
+                    # Cached features are reused by JS/API stages.
+                    _features, body, _resp, _hit = _fetch_html(
+                        ctx, url, kind="probe", max_bytes=500_000)
+                    status, ctype = _features.status, _features.content_type
                 except BudgetExhausted:
                     notes.append(f"{host_name}: seeded-page budget reached")
                     break
@@ -1001,21 +1107,24 @@ class CrawlStage:
                 visited += 1
                 # Admin surface classification on the response already
                 # collected (status/title/login form/redirect/dictionary).
+                # On a cache hit the extracted features carry the same
+                # evidence; the body itself is not retained.
                 try:
-                    from .checks import check_admin_page
+                    from .checks import check_admin_page_features
 
-                    check_admin_page(
+                    check_admin_page_features(
                         state, ctx.store, host=host_name, url=url,
-                        status=status, body=body or "",
-                        final_url=str(getattr(_resp, "final_url", "") or ""),
-                        redirect_chain=tuple(
-                            getattr(_resp, "redirect_chain", ()) or ()),
+                        status=status, title=_features.title,
+                        login_form=_features.has_password_input,
+                        admin_signals=_features.admin_signals,
+                        final_url=_features.final_url,
+                        redirect_chain=_features.redirect_chain,
                         auth_sent=_auth_configured(ctx))
                 except Exception:
                     pass  # a check must never kill the crawl
-                if status in (404, 410) or not body:
+                if status in (404, 410) or not _features.body_bytes:
                     continue
-                scripts = [link for link in extract_links(body, url)
+                scripts = [link for link in _features.links
                            if is_js_url(link)]
                 if status >= 400 and status not in (401, 403) and not scripts:
                     continue
@@ -1366,10 +1475,24 @@ class CrawlStage:
         start = host.http.url if host is not None and host.http else f"http://{plan.host}"
         seeded = [p.url for p in ctx.state.pages.values()
                   if p.host == plan.host and p.source == "seeded"]
+        def _builtin_fetch(url):
+            # Shared HTML cache: builtin-crawled pages are reused by
+            # JS/API stages; a hit replays the extracted links as a
+            # minimal link document (same links, no re-download).
+            features, body, _resp, hit = _fetch_html(
+                ctx, url, kind="page", max_bytes=500_000)
+            if body is None:
+                from html import escape as _escape
+                body = "".join(
+                    f'<a href="{_escape(link, quote=True)}">x</a>'
+                    for link in features.links)
+            return (features.status, features.headers,
+                    features.content_type, body)
+
         try:
             rows = simple_crawl(
                 [start, *seeded],
-                lambda url: _fetch(ctx.fetcher, url, kind="page", max_bytes=500_000),
+                _builtin_fetch,
                 gate=ctx.gate,
                 # Streaming BFS, one page in memory at a time: the cap
                 # is a resource bound, and ingest/budget accounting
@@ -1695,7 +1818,13 @@ class _JsPrefetchFetcher:
                 from .checks import source_map_url
 
                 map_url, _declared = source_map_url(url, body)
-                if map_url and map_url != "data:" and not self._stopped \
+                # Declared maps are always probed and prefetched in
+                # parallel. Conventional (undeclared) .map probes
+                # are decided by the stage sequentially, deduplicated
+                # per unique bundle content+filename (v1.17), so the
+                # prefetcher must not fire them ahead of that decision.
+                if _declared and map_url and map_url != "data:" \
+                        and not self._stopped \
                         and map_url not in self._skip_maps:
                     key = ("probe", map_url, 2_000_000, False)
                     if key not in self._futures:
@@ -1900,10 +2029,9 @@ class JsAnalysisStage:
         pages (robots/sitemap/partial crawl). Exact duplicates only
         are dropped; every distinct bundle URL is kept.
         """
-        from .simplecrawl import extract_links
-
         state = ctx.state
         added = 0
+        _cache_hits_before = _html_cache(ctx).hits
         # Collect first, fetch in parallel, apply in the original
         # order. The sequential version refetched seed+seeded pages
         # host by host (and every collected page when katana found
@@ -1943,9 +2071,13 @@ class JsAnalysisStage:
 
         def _harvest_fetch(page_url):
             try:
-                return page_url, _fetch(
-                    ctx.fetcher, page_url, kind="probe",
-                    max_bytes=500_000), None
+                # Shared HTML cache: pages crawl already read (seed/
+                # seeded/homepage/builtin) are not downloaded again;
+                # extracted links are reused. Misses fetch once and
+                # populate the cache for the API stage.
+                features, _body, _resp, _hit = _fetch_html(
+                    ctx, page_url, kind="probe", max_bytes=500_000)
+                return page_url, features, None
             except BaseException as exc:
                 return page_url, None, exc
 
@@ -1978,10 +2110,9 @@ class JsAnalysisStage:
                 continue
             if result is None:
                 continue
-            status, _h, _c, body = result
-            if status >= 400 or not body:
+            if result.status >= 400 or not result.body_bytes:
                 continue
-            for link in extract_links(body, page_url):
+            for link in result.links:
                 if not is_js_url(link) or link in state.js_assets:
                     continue
                 if ctx.gate is not None and not ctx.gate.check(link).allowed:
@@ -1992,6 +2123,11 @@ class JsAnalysisStage:
         if added:
             notes.append(f"js harvest: {added} bundle(s) collected from "
                          "homepages/collected pages (independent of katana)")
+        _cache_hits = _html_cache(ctx).hits - _cache_hits_before
+        if _cache_hits:
+            notes.append(
+                f"html cache: js harvest reused {_cache_hits} page(s) "
+                "already fetched by crawl (no re-download)")
 
     def run(self, ctx: StageContext) -> Artifact:
         state = ctx.state
@@ -2063,6 +2199,11 @@ class JsAnalysisStage:
         _analysis_cache: dict[tuple, dict] = {}
         _cache_hits = 0
         _processed = 0
+        # Conventional .map dedup (v1.17): (bundle sha256, filename)
+        # -> (first bundle url, first map url). Declared maps bypass
+        # this entirely and are always probed.
+        _conventional_maps: dict[tuple, tuple] = {}
+        _map_deduped = 0
         for url, asset in sorted(state.js_assets.items()):
             _canon = state.duplicate_hosts.get(asset.host)
             if _canon and (_canon, urlsplit(url).path) in _canon_paths:
@@ -2163,6 +2304,7 @@ class JsAnalysisStage:
                 from .checks import (
                     check_admin_dictionary,
                     record_js_auth_otp_signals,
+                    record_source_map_deduped,
                     record_source_map_result,
                     source_map_url,
                 )
@@ -2183,9 +2325,32 @@ class JsAnalysisStage:
                         state, ctx.store, host=asset.host,
                         bundle_url=url, map_url=map_url, declared=True,
                         status=200, body="")
+                elif not declared and (
+                        asset.sha256,
+                        url.rsplit("/", 1)[-1].split("?", 1)[0],
+                    ) in _conventional_maps:
+                    # Identical bundle content+filename already got
+                    # its conventional .map probe: no second request,
+                    # and this copy is recorded not_checked, never
+                    # inferred absent/exposed.
+                    _first_bundle, _first_map = _conventional_maps[(
+                        asset.sha256,
+                        url.rsplit("/", 1)[-1].split("?", 1)[0])]
+                    if _first_map != map_url:
+                        _map_deduped += 1
+                        record_source_map_deduped(
+                            state, ctx.store, host=asset.host,
+                            bundle_url=url, map_url=map_url,
+                            first_bundle_url=_first_bundle,
+                            first_map_url=_first_map)
                 elif not already and (
                         ctx.gate is None
                         or ctx.gate.check(map_url).allowed):
+                    if not declared:
+                        _conventional_maps[(
+                            asset.sha256,
+                            url.rsplit("/", 1)[-1].split("?", 1)[0],
+                        )] = (url, map_url)
                     try:
                         (m_status, m_headers, _m_ctype, m_body), m_resp = \
                             _fetch_noauth(ctx.fetcher, map_url,
@@ -2297,6 +2462,12 @@ class JsAnalysisStage:
             notes.append(
                 f"js duplicate filter: {_dup_bundles} bundle(s) on "
                 "duplicate hosts merged with canonical host, analysed once")
+        if _map_deduped:
+            notes.append(
+                f"source maps: {_map_deduped} conventional .map "
+                "probe(s) deduplicated per identical bundle "
+                "content+filename (recorded not_checked; declared "
+                "sourceMappingURL maps always probed)")
         if skipped_assets:
             notes.append(f"js input validation: {skipped_assets} bundle(s) "
                          "skipped (host not proven alive or out of scope)")
@@ -2314,17 +2485,9 @@ class JsAnalysisStage:
             )
         if state.js_weaknesses:
             notes.append(f"{len(state.js_weaknesses)} JS weakness pattern(s) recorded with evidence")
-        # The old per-host bundle cap is gone — every bundle is read — but
-        # the setting still exists so an old profile loads, and the run says
-        # when a host had more bundles than the old cap would have allowed.
-        over_cap = {h: n for h, n in per_host.items() if n > state.profile.max_js_per_host}
-        if over_cap:
-            notes.append(
-                "bundle cap retired: " + ", ".join(
-                    f"{h} read {n} bundles (old cap {state.profile.max_js_per_host})"
-                    for h, n in sorted(over_cap.items())
-                )
-            )
+        # No per-host bundle cap (the deprecated max_js_per_host
+        # setting is ignored with a load-time warning): every
+        # collected bundle above was read.
         if state.js_review_candidates:
             notes.append(
                 f"{len(state.js_review_candidates)} JS logic review "
@@ -2507,9 +2670,16 @@ class ApiDiscoveryStage:
             if observed:
                 collected.append(observed)
 
-        # 2. HTML forms on crawled pages, a bounded number per host.
-        #    The bodies are kept for the parameter inventory below.
-        html_docs: list[tuple[str, str, str]] = []
+        # 2. HTML forms on crawled pages. Every collected page is
+        #    read (max_form_pages_per_host=0 default; an explicit
+        #    positive cap is the operator's choice, recorded by the
+        #    selection itself) - the saving is reuse, not a cap:
+        #    pages crawl/JS already fetched come from the shared
+        #    HTML cache as extracted forms/links/config signals,
+        #    with no re-download and no page-budget charge.
+        html_forms: list[tuple[list, str, str]] = []
+        html_spec_hosts: set[str] = set()
+        discovered_spec_urls: dict[str, list[str]] = {}
         if ctx.fetcher is not None:
             per_host: dict[str, int] = {}
             form_pages = []
@@ -2523,48 +2693,66 @@ class ApiDiscoveryStage:
                     continue
                 per_host[page.host] = per_host.get(page.host, 0) + 1
                 form_pages.append(page)
-            # Parallel fetch, sequential apply in page order: every
-            # collected page is still read (no cap losing forms),
-            # but a few hundred pages no longer serialise behind
-            # one request at a time.
+            # Parallel fetch, sequential apply in page order.
             from concurrent.futures import ThreadPoolExecutor
+
+            _cache_hits_before = _html_cache(ctx).hits
 
             def _form_fetch(page):
                 try:
-                    status, _h, _c, body = _fetch(
-                        ctx.fetcher, page.url, kind="page", max_bytes=500_000)
-                    return page, status, body, ""
+                    features, _body, _resp, _hit = _fetch_html(
+                        ctx, page.url, kind="page", max_bytes=500_000)
+                    return page, features, ""
                 except BudgetExhausted:
-                    return page, 0, "", "budget"
+                    return page, None, "budget"
                 except Exception:
-                    return page, 0, "", "error"
+                    return page, None, "error"
 
             fetched: dict[str, tuple] = {}
             if form_pages:
                 with ThreadPoolExecutor(
                         max_workers=min(10, len(form_pages))) as pool:
-                    for page, status, body, error in pool.map(
+                    for page, features, error in pool.map(
                             _form_fetch, form_pages):
-                        fetched[page.url] = (status, body, error)
+                        fetched[page.url] = (features, error)
             budget_hit = False
             for page in form_pages:
-                status, body, error = fetched.get(page.url, (0, "", "error"))
+                features, error = fetched.get(page.url, (None, "error"))
                 if error == "budget":
                     budget_hit = True
                     continue
-                if error or status >= 400 or not body:
+                if error or features is None or features.status >= 400 \
+                        or not features.body_bytes:
                     continue
-                # Links/API paths in the HTML count even with no form:
-                # when katana died this is the API discovery path.
-                if "<form" in body.lower():
-                    html_docs.append((body, page.host, page.url))
-                collected.extend(from_html(body, host=page.host, page_url=page.url))
+                if features.has_form:
+                    html_forms.append((features.forms, page.host, page.url))
+                if features.spec_signal:
+                    html_spec_hosts.add(page.host.split(":")[0].lower())
+                for spec_url in features.spec_urls:
+                    host_key = (urlsplit(spec_url).hostname or "").lower()
+                    if host_key:
+                        discovered_spec_urls.setdefault(
+                            host_key, [])
+                        if spec_url not in discovered_spec_urls[host_key]:
+                            discovered_spec_urls[host_key].append(spec_url)
+                collected.extend(from_forms(
+                    features.forms, host=page.host, page_url=page.url))
             if budget_hit:
                 notes.append("page budget reached while looking for forms")
+            _cache_hits = _html_cache(ctx).hits - _cache_hits_before
+            if _cache_hits:
+                notes.append(
+                    f"html cache: api form read reused {_cache_hits} "
+                    "page(s) already fetched by crawl/js (no "
+                    "re-download); every collected form page still read")
 
-        # 3. each API host's own spec document: in-scope hosts and the external
-        #    API hosts the run found, because an API on another domain is still
-        #    in the job. A few GETs each, never a crawl of that site.
+        # 3. Each API host's own spec document. Separate spec budget
+        #    (v1.17): spec attempts are charged to max_spec_probes,
+        #    never to the endpoint-probe budget, so discovering no
+        #    spec anywhere cannot starve probing of endpoints that
+        #    were actually discovered. Order: discovered spec URLs
+        #    + the 3 common paths for every host first; the remaining
+        #    paths only for hosts with an HTML/JS spec signal.
         spec_found: dict[str, str] = {}
         spec_docs: list[tuple[dict, str, str]] = []
         if ctx.fetcher is not None:
@@ -2586,10 +2774,7 @@ class ApiDiscoveryStage:
             # Uniform API scope classification (phase-1 audit, point 4):
             # external/unknown API hosts are documented from what was
             # already collected, never actively probed - in every mode,
-            # not only scope-only.  (The governed client's gate would
-            # refuse them anyway; this makes the policy explicit, keeps
-            # Kiterunner - which bypasses the HTTP gate - honest too, and
-            # records the decision instead of a silent fetch failure.)
+            # not only scope-only.
             documented_only = [h for h in api_hosts
                                if _api_scope_class(h, state) != "in_scope"]
             if documented_only:
@@ -2603,45 +2788,146 @@ class ApiDiscoveryStage:
             cap = state.budgets.max_api_hosts
             if len(api_hosts) > cap:
                 notes.append(
-                    f"spec discovery capped at {cap} hosts: {len(api_hosts) - cap} host(s) not asked for a spec"
-                )
+                    f"spec discovery capped at {cap} hosts: "
+                    f"{len(api_hosts) - cap} host(s) deferred, not asked "
+                    "for a spec (discovered endpoints on them are kept)")
                 api_hosts = api_hosts[:cap]
-            for host in api_hosts:
-                for spec_url in spec_probe_urls(
-                    f"{_scheme_for(state, host)}://{host}",
-                    limit=state.profile.max_spec_probes_per_host,
-                ):
-                    try:
-                        (status, _headers, ctype, body), _resp = _fetch_meta(
-                            ctx.fetcher, spec_url, kind="api", max_bytes=1_000_000
-                        )
-                    except BudgetExhausted:
-                        notes.append("probe budget reached during spec discovery")
-                        break
-                    except Exception:
-                        continue
-                    trunc_note = _truncation_note(spec_url, _resp, body, 1_000_000)
+
+            # HTML/JS spec signal per host: cached HTML config
+            # signals, form-page signals, discovered spec links,
+            # crawled page URLs, endpoint URLs/refs from JS, and JS
+            # backend bases naming a spec.
+            from .htmlcache import has_spec_signal
+            signal_hosts: set[str] = set(html_spec_hosts)
+            signal_hosts |= _html_cache(ctx).spec_signal_hosts()
+            signal_hosts |= set(discovered_spec_urls)
+            for page in state.pages.values():
+                if has_spec_signal(page.url):
+                    signal_hosts.add(page.host.split(":")[0].lower())
+            for endpoint in collected:
+                refs = list(endpoint.raw_urls) + list(endpoint.source_refs)
+                if any(has_spec_signal(ref) for ref in refs):
+                    signal_hosts.add(endpoint.host.split(":")[0].lower())
+            for asset in state.js_assets.values():
+                if any(has_spec_signal(base)
+                       for base in (asset.api_bases or [])):
+                    signal_hosts.add(asset.host.split(":")[0].lower())
+
+            per_host_limit = max(0, state.profile.max_spec_probes_per_host)
+            spec_cap = max(0, int(state.budgets.max_spec_probes))
+            attempts: dict[str, int] = {}
+            tried: dict[str, set[str]] = {}
+            spec_attempts = 0
+            deferred: list[str] = []
+
+            def _try_spec(host: str, spec_url: str) -> bool:
+                """One spec attempt; True when a spec was found."""
+                nonlocal spec_attempts
+                if host in spec_found:
+                    return True
+                if spec_url in tried.setdefault(host, set()):
+                    return False
+                if attempts.get(host, 0) >= per_host_limit:
+                    return False
+                # Separate budget, enforced locally as well as in
+                # the governed client, so test doubles that do not
+                # charge still cannot exceed the spec cap.
+                budget_left = spec_cap - spec_attempts
+                try:
+                    budget_left = min(
+                        budget_left, ctx.budget.spec_probes_remaining())
+                except Exception:
+                    pass
+                if budget_left <= 0:
+                    deferred.append(f"{host} {spec_url}")
+                    return False
+                tried[host].add(spec_url)
+                attempts[host] = attempts.get(host, 0) + 1
+                spec_attempts += 1
+                try:
+                    (status, _headers, ctype, body), _resp = _fetch_meta(
+                        ctx.fetcher, spec_url, kind="spec",
+                        max_bytes=1_000_000)
+                except BudgetExhausted:
+                    deferred.append(f"{host} {spec_url}")
+                    return False
+                except Exception:
+                    return False
+                trunc_note = _truncation_note(spec_url, _resp, body, 1_000_000)
+                if trunc_note:
+                    notes.append(trunc_note + " (spec document partial)")
+                if status >= 400 or "json" not in ctype.lower():
+                    return False
+                try:
+                    doc = json.loads(body[:1_000_000])
+                except ValueError:
                     if trunc_note:
-                        notes.append(trunc_note + " (spec document partial)")
-                    if status >= 400 or "json" not in ctype.lower():
-                        continue
-                    try:
-                        doc = json.loads(body[:1_000_000])
-                    except ValueError:
-                        if trunc_note:
-                            notes.append(
-                                f"{spec_url}: spec did not parse - the "
-                                "truncated read is the likely cause, recorded")
-                        continue
-                    if not isinstance(doc, dict) or "paths" not in doc:
-                        continue
-                    spec_endpoints = from_openapi(doc, host=host, spec_url=spec_url)
-                    spec_docs.append((doc, host, spec_url))
-                    if spec_endpoints:
-                        collected.extend(spec_endpoints)
-                        spec_found[host] = spec_url
-                        notes.append(f"{host}: spec at {spec_url} with {len(spec_endpoints)} operations")
-                        break
+                        notes.append(
+                            f"{spec_url}: spec did not parse - the "
+                            "truncated read is the likely cause, recorded")
+                    return False
+                if not isinstance(doc, dict) or "paths" not in doc:
+                    return False
+                spec_endpoints = from_openapi(doc, host=host, spec_url=spec_url)
+                spec_docs.append((doc, host, spec_url))
+                if spec_endpoints:
+                    collected.extend(spec_endpoints)
+                    spec_found[host] = spec_url
+                    notes.append(
+                        f"{host}: spec at {spec_url} with "
+                        f"{len(spec_endpoints)} operations")
+                    return True
+                return False
+
+            if per_host_limit > 0 and api_hosts:
+                # Pass 1: discovered spec URLs, then 3 common paths.
+                for host in api_hosts:
+                    base = f"{_scheme_for(state, host)}://{host}"
+                    # At most 3 discovered spec URLs before the
+                    # common paths, so a page full of spec links
+                    # cannot crowd out the common locations; the
+                    # rest are tried in the signal pass below.
+                    candidates = list(discovered_spec_urls.get(
+                        host.split(":")[0].lower(), []))[:3]
+                    for url in spec_probe_urls(
+                            base, limit=len(COMMON_SPEC_PATHS),
+                            paths=COMMON_SPEC_PATHS):
+                        if url not in candidates:
+                            candidates.append(url)
+                    for spec_url in candidates:
+                        if _try_spec(host, spec_url):
+                            break
+                # Pass 2: remaining paths, signalled hosts only.
+                signalled = [
+                    h for h in api_hosts
+                    if h not in spec_found
+                    and h.split(":")[0].lower() in signal_hosts]
+                for host in signalled:
+                    base = f"{_scheme_for(state, host)}://{host}"
+                    extra = list(discovered_spec_urls.get(
+                        host.split(":")[0].lower(), []))[3:]
+                    extra += spec_probe_urls(
+                        base, limit=len(SIGNAL_SPEC_PATHS),
+                        paths=SIGNAL_SPEC_PATHS)
+                    for spec_url in extra:
+                        if _try_spec(host, spec_url):
+                            break
+                notes.append(
+                    f"spec discovery: {spec_attempts} spec attempt(s) "
+                    f"on the separate spec budget (cap {spec_cap}); "
+                    f"{len(signalled)} host(s) had an HTML/JS spec "
+                    "signal for the non-common paths; endpoint-probe "
+                    f"budget untouched by spec discovery "
+                    f"({state.budgets.max_api_probes} probes reserved "
+                    "for discovered endpoints)")
+                if deferred:
+                    notes.append(
+                        "spec discovery deferred by spec budget: "
+                        f"{len(deferred)} attempt(s) not made "
+                        f"({', '.join(deferred[:8])}"
+                        + (", ..." if len(deferred) > 8 else "")
+                        + "); discovered endpoints are kept and keep "
+                          "their full endpoint-probe budget")
 
         # 3b. Kiterunner: for each distinct API base the crawl found, scan
         #     it and extract endpoints. This is the katana -> API path ->
@@ -2908,7 +3194,7 @@ class ApiDiscoveryStage:
         #    leave stale rows behind.
         state.parameters = collect_parameters(
             endpoints=list(state.endpoints.values()),
-            html_docs=html_docs,
+            html_forms=html_forms,
             specs=spec_docs,
             urls=[p.url for p in state.pages.values()],
         )

@@ -282,7 +282,20 @@ def dictionary_is_disclosure(signals: dict) -> bool:
 def check_admin_dictionary(state, store, *, host: str, source: str,
                            text: str, auth_sent: bool = False) -> bool:
     """Record a confirmed dictionary disclosure, if the evidence is there."""
-    signals = admin_dictionary_signals(text)
+    return record_admin_dictionary_signals(
+        state, store, host=host, source=source,
+        signals=admin_dictionary_signals(text), auth_sent=auth_sent)
+
+
+def record_admin_dictionary_signals(state, store, *, host: str,
+                                    source: str, signals: dict,
+                                    auth_sent: bool = False) -> bool:
+    """Same check from pre-extracted signals (HTML cache reuse)."""
+    signals = {
+        "labels": list((signals or {}).get("labels", [])),
+        "routes": list((signals or {}).get("routes", [])),
+        "permissions": list((signals or {}).get("permissions", [])),
+    }
     if not dictionary_is_disclosure(signals):
         return False
     count = (len(signals["labels"]) + len(signals["routes"])
@@ -333,11 +346,26 @@ def check_admin_page(state, store, *, host: str, url: str, status: int,
     auth required (positive control). Dictionary signals in the body
     are a separate confirmed disclosure check.
     """
+    check_admin_page_features(
+        state, store, host=host, url=url, status=status,
+        title=page_title(body),
+        login_form=bool(_PASSWORD_INPUT_RE.search(body or "")),
+        admin_signals=admin_dictionary_signals(body or ""),
+        final_url=final_url, redirect_chain=redirect_chain,
+        auth_sent=auth_sent)
+
+
+def check_admin_page_features(state, store, *, host: str, url: str,
+                              status: int, title: str = "",
+                              login_form: bool = False,
+                              admin_signals: dict | None = None,
+                              final_url: str = "",
+                              redirect_chain=(),
+                              auth_sent: bool = False) -> None:
+    """check_admin_page from cached HTML features (no body retained)."""
     path = urlsplit(url).path
     if not ADMIN_PATH_RE.search(path):
         return
-    title = page_title(body)
-    login_form = bool(_PASSWORD_INPUT_RE.search(body or ""))
     hops = [str((hop or {}).get("to") or "") for hop in (redirect_chain or ())]
     redirect_to_login = any(
         re.search(r"/(?:login|signin|sign-in|auth)(?:/|$|\?)",
@@ -369,8 +397,9 @@ def check_admin_page(state, store, *, host: str, url: str, status: int,
             host, "admin_login_public", url, "verify", "low",
             "Admin-shaped page answered without a visible login form",
             evidence))
-    check_admin_dictionary(state, store, host=host, source=url,
-                           text=body, auth_sent=auth_sent)
+    record_admin_dictionary_signals(
+        state, store, host=host, source=url,
+        signals=admin_signals or {}, auth_sent=auth_sent)
 
 
 # --------------------------------------------------------------------------- #
@@ -790,6 +819,31 @@ def record_source_map_result(state, store, *, host: str, bundle_url: str,
             "Source map check inconclusive",
             [f"GET {map_url} -> {status}", f"bundle: {bundle_url}"],
             checked=False))
+
+
+def record_source_map_deduped(state, store, *, host: str,
+                              bundle_url: str, map_url: str,
+                              first_bundle_url: str,
+                              first_map_url: str) -> None:
+    """Conventional .map probe deduplicated (v1.17), recorded honestly.
+
+    An undeclared bundle whose content (sha256) and filename are
+    identical to an already-probed bundle does not get a second
+    conventional .map request. This host's map was therefore NOT
+    checked - recorded as not_checked with the first probe named,
+    never claimed absent or exposed by inference. Declared maps
+    (sourceMappingURL) are always probed and never land here.
+    """
+    record_check(state, store, _check(
+        host, "source_map_not_checked", map_url, "not_checked", "info",
+        "Conventional source-map probe deduplicated (identical bundle)",
+        [f"bundle: {bundle_url}",
+         "no sourceMappingURL declared; conventional .map path "
+         "not probed for this copy",
+         f"identical bundle content+filename already probed: "
+         f"{first_bundle_url} -> {first_map_url}",
+         "this host's conventional map is unchecked, not absent"],
+        checked=False))
 
 
 # --------------------------------------------------------------------------- #

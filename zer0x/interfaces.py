@@ -458,12 +458,52 @@ class Budget:
         self.ai_calls = 0
         self.ai_tokens = 0
         self._api_probes = 0
+        self._spec_probes = 0
         self._kiterunner = 0
+        self._wall_warned: set[str] = set()
         self._lock = threading.Lock()
 
-    def check(self) -> None:
-        if self._clock() - self._started > self.limits.max_wall_clock_s:
-            raise BudgetExhausted("wall clock limit reached")
+    def elapsed_s(self) -> float:
+        return max(0.0, self._clock() - self._started)
+
+    def wall_clock_exceeded(self) -> bool:
+        limit = self.limits.max_wall_clock_s
+        return bool(limit and limit > 0 and self.elapsed_s() > limit)
+
+    def wall_clock_warning(self, context: str = "") -> str:
+        """Advisory wall-clock warning, once per context (v1.17).
+
+        The 1h budget is a reporting threshold, never a truncator
+        (operator boundary): crossing it does not stop nmap/crawl,
+        does not shorten any timeout, and does not skip remaining
+        targets. Callers surface the returned line in stage notes /
+        the report and keep going with partials preserved. Returns
+        "" when not exceeded or already warned for this context.
+        """
+        if not self.wall_clock_exceeded():
+            return ""
+        key = context or "run"
+        if key in self._wall_warned:
+            return ""
+        self._wall_warned.add(key)
+        where = f" during {context}" if context else ""
+        return (
+            f"wall-clock advisory: run exceeded "
+            f"{self.limits.max_wall_clock_s}s budget{where} "
+            f"({self.elapsed_s():.0f}s elapsed) - continuing without "
+            "truncation; no remaining target is skipped or deferred "
+            "by the clock, partial results are preserved")
+
+    def check(self) -> str:
+        """Advisory only: returns the warning line or "".
+
+        Historically this raised BudgetExhausted, which let the clock
+        silently cut a stage (and, via take_page/take_host, a crawl).
+        That traded coverage for a clock, which the operator forbids.
+        Hard caps (hosts/pages/probes/AI) still raise in their own
+        take_* methods; the wall clock never does.
+        """
+        return self.wall_clock_warning()
 
     @_locked
     def take_host(self) -> None:
@@ -498,9 +538,39 @@ class Budget:
 
     @_locked
     def take_api_probe(self) -> None:
+        """One discovered-endpoint probe. Spec attempts never land here."""
         if self._api_probes >= self.limits.max_api_probes:
             raise BudgetExhausted(f"api probes exhausted at {self.limits.max_api_probes}")
         self._api_probes += 1
+
+    @property
+    def api_probes_used(self) -> int:
+        return self._api_probes
+
+    def api_probes_remaining(self) -> int:
+        return max(0, self.limits.max_api_probes - self._api_probes)
+
+    @_locked
+    def take_spec_probe(self) -> None:
+        """One OpenAPI spec attempt, on its own budget (v1.17).
+
+        Separate from take_api_probe so 50 hosts x spec paths can
+        never consume the endpoint-probe budget: discovered
+        endpoints keep their full max_api_probes allowance even
+        when no spec exists anywhere.
+        """
+        cap = self.limits.max_spec_probes
+        if self._spec_probes >= cap:
+            raise BudgetExhausted(f"spec probes exhausted at {cap}")
+        self._spec_probes += 1
+
+    @property
+    def spec_probes_used(self) -> int:
+        return self._spec_probes
+
+    def spec_probes_remaining(self) -> int:
+        cap = self.limits.max_spec_probes
+        return max(0, cap - self._spec_probes)
 
     @_locked
     def take_kiterunner(self, requests: int = 1) -> None:
@@ -779,6 +849,15 @@ class StageContext:
     tool_invocations: list = field(default_factory=list)
     #: logical tool -> verified version string, for the manifest.
     tool_versions: dict = field(default_factory=dict)
+    #: Shared HTML response feature cache for this run (v1.17):
+    #: crawl seed/homepage, JS harvest and API form reads of the
+    #: same exact URL reuse one fetch's extracted links/forms/
+    #: config signals instead of re-downloading the page per stage.
+    #: In-memory only, bounded LRU; a miss/eviction refetches, so
+    #: coverage never depends on the cache. See zer0x/htmlcache.py.
+    html_cache: object = field(
+        default_factory=lambda: __import__(
+            "zer0x.htmlcache", fromlist=["HtmlCache"]).HtmlCache())
 
     def kiterunner_wordlist(self) -> str:
         """The configured Kiterunner wordlist path, or "" when there is none."""
@@ -917,7 +996,22 @@ class PipelineRunner:
                     word = "skipped by operator" if last_status is StageStatus.SKIPPED else "done"
                     console.line(f"[{stage.name.value}] {word} (resumed, not re-run)")
                 continue
-            self.ctx.budget.check()
+            _wall = ""
+            try:
+                _wall = self.ctx.budget.wall_clock_warning(
+                    f"before {stage.name.value}")
+            except Exception:
+                _wall = ""
+            if _wall:
+                # Advisory: warn + record, then run the stage anyway.
+                # Remaining stages/targets are never skipped by clock.
+                if console is not None:
+                    console.warn(_wall)
+                try:
+                    self.store.append_event(
+                        "wall_clock_advisory", reason=_wall)
+                except Exception:
+                    pass
             if stage.touches_target:
                 # The checkpoint is BEFORE the stage touches the target:
                 # y runs it, s skips only this stage (the rest still
@@ -1004,7 +1098,17 @@ class PipelineRunner:
                 raise ArtifactMismatch(f"{stage.name.value} returned {artifact.kind.value}")
             run.status = StageStatus.DONE
             run.count = artifact.count
-            run.notes = list(artifact.notes)[:24]
+            _notes = list(artifact.notes)
+            try:
+                _wall_after = self.ctx.budget.wall_clock_warning(
+                    stage.name.value)
+            except Exception:
+                _wall_after = ""
+            if _wall_after:
+                _notes.insert(0, _wall_after)
+                if console is not None:
+                    console.warn(_wall_after)
+            run.notes = _notes[:24]
             run.artifact_digest = artifact.digest
             run.finished_at = utcnow()
             self._fill_manifest(run, counts_in=counts_in,
