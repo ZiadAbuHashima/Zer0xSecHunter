@@ -109,7 +109,7 @@ def make_state() -> RunState:
             indicator_classes=[IndicatorClass.HTTP],
             evidence=["GET /api/v1/users -> 200"],
             note="answered without authentication",
-            explanation="الـendpoint ده بيرجّع بيانات من غير توكن.",
+            explanation="This endpoint returns data without a token.",
             explanation_source="ai",
         )
     )
@@ -165,7 +165,7 @@ def test_the_model_section_is_separate_and_says_it_is_not_evidence():
     assert "fnd_aaaaaaaaaaaa" in section
     # and the prose sits only there, never inside a finding's evidence block
     findings_section = markdown.split("## 4.")[1].split("## 5.")[0]
-    assert "بيرجّع بيانات" not in findings_section
+    assert "returns data" not in findings_section
 
 
 def test_a_finding_without_an_explanation_says_so_instead_of_vanishing():

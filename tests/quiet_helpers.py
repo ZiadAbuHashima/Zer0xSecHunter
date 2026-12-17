@@ -80,9 +80,9 @@ def main() -> int:
         # the sections a client reads first
         keep = False
         for line in markdown.splitlines():
-            if line.startswith("## ١."):
+            if line.startswith("## 1."):
                 keep = True
-            if line.startswith("## ٥."):
+            if line.startswith("## 5."):
                 keep = False
             if keep:
                 print(line)

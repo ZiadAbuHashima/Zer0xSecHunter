@@ -17,7 +17,7 @@ class RecordingAi:
     """Answers every item with a fixed answer and remembers what it was asked."""
 
     def __init__(self, answer: dict | None = None) -> None:
-        self.answer = answer or {"action": "explain", "text": "سطر من الموديل"}
+        self.answer = answer or {"action": "explain", "text": "a line from the model"}
         self.requests = []
 
     def price(self, request):

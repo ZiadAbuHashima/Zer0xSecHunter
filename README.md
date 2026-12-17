@@ -1,1151 +1,482 @@
-# Zer0xSecHunter — أداة Recon بمساعدة AI (v1.17.0)
+# Zer0xSecHunter — AI-assisted recon for authorised targets (v1.17.0)
 
-أداة سطر أوامر لفحص الاستطلاع (recon) على هدف **مصرّح به**، من أول
-التفويض لحد التقرير. بتشتغل على Kali Linux، وبتستخدم Gemini عشان تفرز
-النتائج الغامضة بس — أما الحقائق (البورتات، والروابط، والأسرار،
-والإصدارات، والـ CVEs) فبتتجمع بقواعد حتمية وأدوات معروفة، مش بسؤال
-الموديل.
+A command-line reconnaissance tool for **authorised** penetration testing
+and bug bounty work. It runs on Kali Linux and uses Google Gemini only to
+triage ambiguous results. Facts — ports, URLs, secrets, versions, CVEs —
+are collected by deterministic rules and well-known external tools, never
+by asking the model.
 
-الأداة معمولة لباحث أمني (bug bounty / pentest) بيشتغل على هدف مصرح
-به، وعايز أول مرحلة من الشغل — التعداد والزحف واكتشاف الـ API وفرز
-الأسرار — تتعمل بسرعة وبتكلفة AI قليلة، وبعدين يراجع النتائج بنفسه.
+The tool automates the first phase of an engagement — enumeration,
+crawling, API discovery, and secret triage — quickly and with very low AI
+cost, so you can spend your time reviewing real results instead of gluing
+tool output together.
 
-## الأداة بتعمل إيه، ومبتعملش إيه
+> Scan only targets you are authorised to test. Every run prints this
+> reminder before it touches anything.
 
-**بتعمل:**
-- تعداد الـ subdomains (subfinder + crt.sh) أو فحص دومين واحد بس.
-- فحص حياة الهوستات والبورتات (httpx + nmap أساسي؛ naabu اختياري).
-- زحف الموقع (katana أو زاحف مدمج)، وتحليل كل ملفات الـ JS.
-- اكتشاف الـ API بنفسها من مخرجات الزحف، وفحصه بـ Kiterunner.
-- فحص الاستيلاء على الـ subdomain (Subzy أو فحص DNS حتمي) على **كل**
-  subdomain مكتشف.
-- جرد كامل: ملفات وendpoints وبارامترات، كل واحد لوحده.
-- مطابقة الإصدارات بجدول استشارات محلي أو بـ searchsploit، وحساب
-  خطورة لكل هوست.
-- تقرير Markdown + JSON من الحالة المحفوظة، مع سجل كامل لكل نداء AI.
+## What it does
 
-**مبتعملش، بالنص:**
-- مفيش استغلال (exploitation)، ولا fuzzing، ولا تجاوز مصادقة، ولا
-  solver كابتشا، ولا بروكسي دوّار.
-- مفيش أي وعد بتجاوز Cloudflare أو WAF؛ الهوست المتحدَّى بيتصنّف
-  وبيتسجل، مش بيتكسر.
-- الموديل مبيقدرش يرفع ثقة نتيجة لـ `confirmed`، ولا يغيّر النطاق،
-  ولا يخترع CVE أو إصدار.
-- مفيش فحص من غير تفويض: افحص بس الأهداف اللي انت مصرح لك
-  بفحصها. كل تشغيلة بتطبع في الأول سطر واحد: "Scan only targets
-  you are authorised to test."
+- Enumerates subdomains (subfinder + crt.sh), or scans a single domain.
+- Checks which hosts are truly alive and scans their ports
+  (httpx + nmap by default; naabu optional).
+- Crawls live sites (katana, or a built-in crawler) and analyses every
+  JavaScript bundle it finds.
+- Discovers APIs on its own from crawl output and probes them
+  (Kiterunner, when configured).
+- Checks **every** discovered subdomain for takeover risk
+  (Subzy, or a deterministic DNS check).
+- Builds a full inventory: files, endpoints, and parameters, each kept
+  separate, split into site and API surfaces.
+- Matches detected versions against a bundled advisory table or
+  searchsploit, and scores risk per host.
+- Writes a Markdown + JSON report from saved state, with a complete log
+  of every AI call.
 
-## المراحل — 11 مرحلة بالترتيب
+## What it does not do
 
-| # | المرحلة | بتعمل إيه | بتلمس الهدف؟ |
+- No exploitation, fuzzing, authentication bypass, CAPTCHA solving, or
+  rotating proxies.
+- No promise of bypassing Cloudflare or any WAF. A challenged host is
+  classified and recorded, not broken through.
+- The model can never raise a finding to `confirmed`, change the scope,
+  or invent a CVE or a version.
+- No scanning without authorisation.
+
+## Pipeline — 11 stages, in order
+
+| # | Stage | What it does | Touches target? |
 | --- | --- | --- | --- |
-| ١ | `scope` | تتحقق من التفويض والنطاق قبل أي طلب | لأ |
-| ٢ | `enumerate` | subfinder + crt.sh + الـapex | لأ |
-| ٣ | `wildcard` | خط الأساس الإجباري: الاسم اللي مستحيل يوجد بيرجع إيه | لأ |
-| ٤ | `resolve` | العناوين، والتجميع على نفس الـ/24، وفحص الـ CNAME المتدلي | لأ |
-| ٥ | `liveness` | httpx أو GET محكوم: `alive` (الوجهة النهائية بعد الريدايركت 2xx ومميزة عن خط أساس الـ wildcard) / `http_error` (4xx/5xx) / `challenged` / `filtered` / `wildcard_suspect` + تشغيل Subzy، وسطر نتيجة بالأعداد (`2 alive, 7 wildcard_suspect of 9 checked`) | أيوه |
-| ٦ | `portscan` | **nmap الأساسي**: اكتشاف + إصدارات خدمات (`--top-ports 1000` من غير `-Pn`، CDN: ‏80,443 بس)؛ naabu اختياري من الـconfig؛ المدمج لو nmap مش موجود بس | أيوه |
-| ٧ | `crawl` | katana (دايمًا `-jc`، `-fs rdn` زي katana العادي للهوست المثبت حي) أو زاحف مدمج محدود + Wayback + robots/sitemap؛ الهوستات غير المثبتة مستبعدة بالاسم، وفشل katana على هوست بيعدّيه من غير إعادة محاولة | أيوه |
-| ٨ | `js_analysis` | الأسرار، الإصدارات، معلومات الـ backend، أنماط ضعف قابلة لإعادة التشغيل | أيوه |
-| ٩ | `api_discovery` | التوثيق + الـendpoints + فحص قراءة واحد + Kiterunner على الـ API المكتشف | أيوه |
-| ١٠ | `correlate` | تجميع حتمي، مطابقة استشارات، خطورة، النتائج | لأ |
-| ١١ | `report` | التقرير من الحالة وبس | لأ |
+| 1 | `scope` | Validates authorisation and scope before any request | No |
+| 2 | `enumerate` | subfinder + crt.sh + the apex domain | No |
+| 3 | `wildcard` | Mandatory baseline: what does a name that cannot exist return? | No |
+| 4 | `resolve` | Addresses, /24 grouping, dangling-CNAME checks | No |
+| 5 | `liveness` | httpx or a governed GET. `alive` means the **final** destination after redirects returns real 2xx content distinct from the wildcard baseline. Other outcomes: `http_error` (4xx/5xx), `challenged`, `filtered`, `wildcard_suspect`. Also runs Subzy. | Yes |
+| 6 | `portscan` | **nmap by default**: discovery + service versions, `--top-ports 1000`, no `-Pn` (CDN hosts: 80,443 only). naabu is opt-in via config; a built-in scanner is the last resort. | Yes |
+| 7 | `crawl` | katana (always `-jc`; `-fs rdn` with subdomains, `-fs fqdn` for a single domain) or a bounded built-in crawler, plus Wayback and robots/sitemap. Only proven-live hosts are crawled. | Yes |
+| 8 | `js_analysis` | Secrets, versions, backend hints, replayable weakness patterns in every JS bundle | Yes |
+| 9 | `api_discovery` | OpenAPI specs, endpoints, one read-only probe per endpoint, Kiterunner on discovered APIs | Yes |
+| 10 | `correlate` | Deterministic grouping, advisory matching, risk scoring, findings | No |
+| 11 | `report` | Report built from saved state only | No |
 
-قبل كل مرحلة بتلمس الهدف: **checkpoint بشري** بثلاث اختيارات:
-`[liveness] 9 items ready — run this stage? [y]es / [s]kip stage / [n]o stop`
-— `y` يشغّل المرحلة، `s` يتخطى المرحلة دي بس ويكمل الباقي (بيتسجل
-في التقرير كـ skipped by operator، والمراحل اللي بعدها بتكمل من غير
-بياناتها من غير ما تخترع نتايج)، و`n` (أو Enter) يوقف التشغيلة كلها.
-`--yes` بيحوّله لقرار مسجّل (تشغيل الكل)، مش بيلغيه. والزحف العميق بيشتغل على الهوستات
-مرتبة حسب الخطورة (الأخطر الأول)، فلو الميزانية خلصت، تكون اتصرفت
-على الأهم.
+Before every stage that touches the target there is a **human
+checkpoint**:
 
-## سير العمل: نطاق واحد، API، جرد، JS — من غير ما يضيع حاجة
-
-الدخل نوعين بس، مفيش غيرهم:
-
-- **(أ) دومين واحد** (`-d` / `--domain-only`): بيتفحص الدومين ده
-  بس، من غير تعداد subdomains. الـ `ScopeGate` بيسمح بالـ apex
-  بس، وkatana بتتنده بـ `-fs fqdn` بدل `-fs rdn`.
-- **(ب) دومين + subdomains** (`-s` / `--with-subdomains`):
-  التعداد بيشتغل (subfinder + crt.sh) وكل subdomain مكتشف
-  بيتفحص.
-
-```bash
-python -m zer0x run -d example.com
-python -m zer0x run -s example.com
+```
+[liveness] 9 items ready — run this stage? [y]es / [s]kip stage / [n]o stop
 ```
 
-واحد من الاتنين إجباري — من غير `-d` أو `-s` الأمر بيرفض بسطر
-استخدام قصير. `--apex` لسه شغال كاسم قديم لنفس معنى `-d`.
+`y` runs the stage, `s` skips only that stage and continues (recorded in
+the report; later stages never invent its data), and `n` (or Enter) stops
+the run. `--yes` records the decision in advance instead of removing it.
+Deep crawling visits hosts in risk order, so if a budget runs out it was
+spent on what mattered most.
 
-الـ API **مش دخل أبدًا**: مفيش فلاج ولا وضع بيستقبل API من المستخدم.
-الأداة بتكتشف الـ API بنفسها من مخرجات الزحف، سواء كان على الدومين
-الرئيسي أو على subdomain. أول ما مسار API يظهر في مخرجات katana،
-الأداة بتجمعه لـ base واحد (`https://host/api/v1` — مش لكل endpoint)
-وبتفحصه بـ **Kiterunner** (`kr scan <base> -w <wordlist> -o json`).
-Kiterunner مطفي افتراضيًا (`max_kiterunner_requests = 0`) وبيشتغل بس
-لما يتظبط في `config.json` (`kiterunner.enabled` + الـ wordlist)،
-والتقدير قبل التشغيل = سطور الـ wordlist × عدد الـ methods، ولازم
-يبقى جوّا السقف.
+## Input: one domain, or a domain with subdomains
 
-**البورت سكان الأساسي هو nmap** (من v1.13 فعليًا في الكود، مش
-الوصف بس): اكتشاف البورتات وإصدارات الخدمات في تمريرة واحدة
-محدودة وبالتسلسل لكل IP فريد (كل عناوين A/AAAA)، وهوستات CDN على
-80,443 بس (بورتات الـedge مش بتاعة الهدف):
+There are exactly two modes:
+
+```bash
+python3 -m zer0x run -d example.com   # this domain only, no enumeration
+python3 -m zer0x run -s example.com   # domain + enumerated subdomains
+```
+
+One of `-d` / `-s` is required. (`--apex` remains as a legacy alias
+for `-d`.)
+
+An API is **never an input**. The tool discovers APIs itself from crawl
+output, whether they live on the apex or a subdomain, groups them by base
+(`https://host/api/v1`), and probes them with Kiterunner
+(`kr scan <base> -w <wordlist> -o json`). Kiterunner is off by default and
+runs only when enabled in `config.json` with a wordlist; the pre-run
+estimate (wordlist lines × methods) must fit the request cap.
+
+### Port scanning (nmap first)
+
+nmap does discovery and service fingerprinting in one bounded, sequential
+pass per unique IP (all A/AAAA addresses). CDN hosts are scanned on
+80,443 only — edge ports are not the target's.
 
 ```bash
 nmap --open -sV --version-light -T3 --max-retries 2 \
   --host-timeout 300s --max-parallelism 10 --top-ports 1000 -oX <file> <ip>
 ```
 
-من v1.13.1 الافتراضي هو سلوك `nmap <ip>` العادي (قرار المشغّل):
-أشهر **1000 بورت** ومن غير `-Pn`، يعني اكتشاف الهوست شغال زي
-nmap الطبيعي. `--host-timeout` للاكتشاف **300s** لأن 60s مكانتش
-تكفي 1000 بورت على هوست مفلتر بـ`-T3` وretries وparallelism 10،
-وانتهاؤها كان هيقطع التغطية بصمت — ده سقف مش هدف، وnmap بيخلص
-أول ما يخلص فعليًا. بصمة البورتات المفتوحة المعروفة (وCDN على
-80,443) بتفضل `--host-timeout 60s`. تقدر تغيّر عدد البورتات من
-`config.json` (`nmap.top_ports`، مثلًا 100 لو عايز أسرع)، و`-Pn`
-لسه متاحة صراحة في `extra_args` لو احتجتها. **naabu اختياري ومقفول
-افتراضيًا**: بيشتغل بس لو كتبت `{"portscan": {"scanner": "naabu"}}`
-في الـconfig، وساعتها nmap بيعمل بصمة `-sV` على البورتات المفتوحة
-بس. والسكان المدمج (15 بورت) بيشتغل بس لو nmap مش موجود أو فشل
-على كل الأهداف — وسبب الفشل (exit code) بيظهر في سطر التحذير، مش
-"did not run" وخلاص. تغطية البورتات مكتوبة صراحة في أول ملاحظة
-لمرحلة portscan وفي التقرير — أي بورت برّه المجموعة المفحوصة
-**مش متفحص**، وده حد تغطية معلن مش نتيجة سلبية ساكتة.
+The default mirrors plain `nmap <ip>`: the **top 1000 ports**, **without
+`-Pn`**, so host discovery behaves like stock nmap. `--host-timeout 300s`
+is a ceiling, not a target — 60s was not enough for 1000 ports on a
+filtered host, and hitting it would silently cut coverage. You can change
+the port count in `config.json` (`nmap.top_ports`, e.g. `100` for speed);
+`-Pn` is available explicitly via `extra_args`. **naabu is optional and
+off by default** (`{"portscan": {"scanner": "naabu"}}` in config), in
+which case nmap only fingerprints the open ports. The built-in scanner
+(15 ports) runs only when nmap is missing or fails everywhere, and the
+failure reason is shown. Port coverage is stated explicitly in the stage
+notes and the report: a port outside the scanned set is **not scanned** —
+a declared coverage limit, never a silent negative.
 
-**فحص الحياة والرفض:** لو httpx خد 401/403/406/429/503 من هوست،
-ده مش حكم نهائي: الأداة بتعيد الفحص بالمسار المدمج بهيدرز متصفح
-(UA/Accept) على https وhttp، لأن مواقع شغالة في المتصفح بترفض
-بروب الأداة. ‏2xx/3xx في إعادة الفحص = alive؛ الرفض المستمر =
-`http_error` وكود الرد مكتوب في سطر النتيجة في الترمينال. تعريف
-alive نفسه متغيرش، والزحف لسه على الهوستات المثبتة بس.
-
-**إعدادات nmap من `config.json`** (قسم `nmap`، اختياري — غيابه يعني
-الافتراضي فوق بالحرف، مفيش أي تغيير):
+Optional `nmap` section in `config.json`:
 
 ```json
 {"nmap": {"profile": "service", "extra_args": ["-T4", "--max-retries", "1"]}}
 ```
 
-- `profile`: ‏`safe` (الافتراضي: `-sV --version-light` مع الاكتشاف) | `service` (كشف إصدارات أعمق:
-  `--version-intensity 7`، و`-O --osscan-limit` لو الصلاحيات تسمح
-  بـ raw sockets) | `vuln_opt_in` (بيضيف `--script vuln` — دي
-  probes فعلية مش بصمة بس، فمقفولة إلا لو طلبتها بالاسم).
-  الاسمين `nmap_profile` / `nmap_extra_args` مقبولين كبديل.
-- `extra_args`: **قايمة مسموحات (allowlist)** لضبط التوقيت/السرعة/
-  العمق بس (`-T0..-T5`، `--max-retries`، `--host-timeout`،
-  `--max-parallelism`، `--min-rate`/`--max-rate`،
-  `--version-intensity`، `-n`، `-6`، `-O`، `-v`...). أي حاجة تانية
-  بتترفض وقت تحميل الـconfig برسالة واضحة قبل ما أي هدف يتلمس:
-  تحويل المخرجات (`-oN`/`-oX`)، السكربتات (`--script` بمسار أو
-  غيره — الـ`vuln` من الـprofile بس)، قراءة أهداف من ملف (`-iL`)،
-  توسيع البورتات (`-p`/`--top-ports` — مجموعة البورتات بتتحدد
-  من الأداة: `nmap.top_ports` أو 80,443 للـCDN)، أهداف مكتوبة صراحة، spoofing/decoy/proxy. الأمر بيتنفذ
-  كـargv من غير shell، والـallowlist فوق ده.
-- الإعدادات الفعلية والأمر الفعلي لكل هوست بيتسجلوا في ملاحظات
-  مرحلة portscan وفي الـmanifest (الأوامر المنفذة)، والـprofile
-  والـextra_args في التقرير (`coverage.nmap`).
+- `profile`: `safe` (default) | `service` (deeper version detection, OS
+  detection when raw sockets are permitted) | `vuln_opt_in` (adds
+  `--script vuln` — active probes, off unless requested by name).
+- `extra_args`: an **allowlist** for timing/speed/depth flags only.
+  Output redirection, scripts, target files, port expansion, explicit
+  targets, and spoofing/decoy/proxy options are rejected at config load,
+  before any target is touched. Commands run as argv, never via a shell.
+- The effective settings and the exact command per host are recorded in
+  the stage notes, the manifest, and the report (`coverage.nmap`).
 
-**الدقة والتحذيرات:** أي مرحلة ترجع لمسار أضعف أو تخلص جزئيًا
-(subfinder/dnsx/naabu/httpx/katana/nmap مش موجود أو علّق، أو AI
-مطفي عشان config.yaml مش موجود) بتطبع سطر تحذير واضح وقتها، وسطر
-نتيجتها بيقول `INCOMPLETE` — مرحلة سريعة ناقصة عمرها ما تبان
-مرحلة سريعة كاملة. مخرجات الأدوات الجزئية عند التعليق بتتحفظ
-وبتتفسّر، واللي متفحصش بيُعاد بالمسار المدمج أو بيتسجل.
+### Liveness you can trust
 
-**حدود موارد الـ crawl (مش حدود وقت):** مفيش سقف مدة للزحف
-ومفيش سقف بايتات أو صفوف لkatana — موقع كبير بياخد وقته
-ونتائجه كاملة. مخرجات katana بتتستريم لملف على الديسك،
-الصفوف بتتفلطح سطر سطر والـ bodies الخام بتترمي، والـ ingest
-دفعات SQLite مرتبة بالأولوية فالذاكرة مبتكبرش مع حجم الزحف،
-وكل URL محسوب (kept/duplicate/out-of-scope بعدد صريح).
+A host counts as alive only when its **final destination** serves real
+content. A 400/4xx/5xx is never alive, a redirect to a dead, error, or
+external destination is not alive, and an empty 200/204 is not alive.
+Redirects are traced hop by hop inside the scope gate, and the final URL
+is recorded.
 
-**حدود الموارد (v1.17) — من غير تقليل تغطية:** معدل katana بقى
-إجمالي (`--crawl-total-rate`، الافتراضي 50/ثانية) بيتقسم على
-العمال المتوازيين الفعليين وبسقف لكل هوست (`--crawl-rate`،
-الافتراضي 20): هوست واحد `-rl 20` زي ما هو بالحرف، و4 عمال
-`-rl 12` لكل واحد (إجمالي 48، مش 80)، والمعدل الإجمالي مكتوب
-في ملاحظات الزحف والتقرير (`coverage.resource_limits`) — وnmap
-والأدوات الخارجية ليها حدودها الخاصة برّه السقف ده. استكشاف
-مواصفات OpenAPI بقى بميزانية لوحده (`max_spec_probes` الافتراضي
-200) منفصلة عن ميزانية فحص الـendpoints المكتشفة (500) فمستحيل
-ياكلها: 3 مسارات شائعة لكل هوست الأول، وباقي المسارات بس لو
-فيه إشارة من HTML/JS (swagger/openapi/api-docs)، واللي يتأجل
-بسبب السقف بيتسمى صراحة والـendpoints المكتشفة بتفضل كاملة.
-صفحات HTML بتتجاب مرة واحدة وبتتشارك بين الزحف وJS وAPI
-(كاش في الذاكرة بمفتاح URL بالظبط بيخزن الروابط والفورمات
-وإشارات الـconfig المستخرجة، مش جسم الصفحة؛ وكل صفحات الفورمات
-لسه بتتقرا — مفيش سقف بيضيع فورمات). ميزانية الساعة
-(`max_wall_clock_s` الافتراضي 3600) بقت تنبيه بس: بتعديها
-التشغيلة بتكمل وبتسجل تحذير، من غير ما تقطع nmap/الزحف ولا
-تقصر أي timeout ولا تتخطى أهداف باقية بصمت. الافتراضي بتاع
-nmap زي ما هو: `--top-ports 1000` من غير `-Pn` (الأسرع
-`nmap.top_ports=100` اختيار صريح في الـconfig بس).
+If httpx gets 401/403/406/429/503, that is not the final word: the tool
+rechecks with browser-like headers over https and http, because real
+sites often reject tool probes while working fine in a browser. A 2xx/3xx
+on recheck means alive; a persistent refusal is `http_error` with the
+status code shown in the terminal. Crawling still runs on proven-live
+hosts only.
 
-**الاستيلاء على الـ subdomain** بيتفحص على كل subdomain مكتشف، مش
-عينة: Subzy لو موجود (`subzy run --targets <subdomains>
---hide_fails`)، ولو مش موجود فحص DNS حتمي في مرحلة الـ resolve —
-الـ CNAME اللي رايح لخدمة معروفة إنها قابلة للاستيلاء والـ target
-بتاعه مش بيتحل (NXDOMAIN) بيبقى suspect. الـ NXDOMAIN لوحده من غير
-CNAME مش suspect، والـ CNAME اللي هدفه لسه بيتحل محتاج بصمة Subzy.
-الشبهات بتتسجل finding `subdomain_takeover` بثقة `inferred` —
-استيلاء فعلي متجرّبش، والـ finding بيقول "راجع ده بإيدك".
+### Accuracy and loud failures
 
-**الجرد** بيتقسم 3 حاجات لوحدها: **ملفات** (أي URL بامتداد ملف)،
-**endpoints** (مسارات الـ API من كل المصادر)، **بارامترات** (query
-string، وفورمات، وOpenAPI، و`${template}` في الـ JS)، ومتقسمة
-`site` و`api`، وكل مجموعة بتتحلل لوحدها.
+Any stage that falls back to a weaker path or finishes partially (a tool
+missing or stalled, AI off because `config.yaml` is absent) prints a clear
+warning at the time, and its result line says `INCOMPLETE`. A fast,
+partial stage never looks like a fast, complete one. Partial tool output
+is kept and parsed; anything not checked is retried via the built-in path
+or recorded.
 
-**الـ JS** بيتقرا كله من غير سقف: أسرار، وإصدارات (بتدخل
-`host.versions` وبتتطابق مع جدول الاستشارات)، ومعلومات backend
-(الـ API bases والـ websockets)، وأنماط ضعف (`eval` / `innerHTML` /
-توكن في `localStorage` / مفتاح تشفير hardcoded / endpoint debug).
-كل نمط بيتسجل بدليله وبيطلع finding `js_weakness_<kind>` بثقة
-`inferred`.
+### Coverage-preserving resource limits
 
-**مفيش نتيجة حقيقية بتضيع (no-drop):** الفلترة بتخفّض الثقة، مش
-بتمسح السطر. سر اتخفض بيطلع finding `secret_possible_placeholder`
-بثقة `unknown` ودليله، للمراجعة البشرية.
+- **No crawl time limit, no byte/row cap on katana.** A large site takes
+  as long as it takes and returns complete results. Katana output streams
+  to disk, rows are parsed line by line, raw bodies are discarded, and
+  ingest runs in priority-ordered SQLite batches, so memory does not grow
+  with crawl size. Every URL is accounted for (kept / duplicate /
+  out-of-scope, with explicit counts). Deduplication removes only
+  exactly identical URLs — similar-looking URLs may be different
+  endpoints and are never merged.
+- **Aggregate crawl rate** (`--crawl-total-rate`, default 50/s) is divided
+  among the active parallel workers with a per-host ceiling
+  (`--crawl-rate`, default 20): one host runs at `-rl 20` exactly as
+  before; four workers run at `-rl 12` each (48 total, not 80). The
+  aggregate is recorded in the crawl notes and the report. nmap and other
+  external tools keep their own limits.
+- **OpenAPI discovery has its own budget** (`max_spec_probes`, default
+  200), separate from the discovered-endpoint probe budget (500), so spec
+  guessing can never starve real endpoints. Three common spec paths are
+  tried per host first; the rest only on an HTML/JS signal
+  (swagger/openapi/api-docs). Anything deferred by the cap is named, and
+  discovered endpoints are never lost.
+- **HTML is fetched once** and shared between crawl, JS harvesting, and
+  API form reading via an exact-URL in-memory cache of extracted links,
+  forms, and config signals (not page bodies). All form pages are still
+  read — there is no cap that drops forms.
+- **The one-hour wall clock is advisory.** Passing it records a warning
+  and the run continues with all remaining targets and partial results
+  preserved. It never cuts nmap/crawl, shortens a timeout, or silently
+  skips targets.
 
-## التثبيت على Kali
+### Subdomain takeover
+
+Checked on **every** discovered subdomain, not a sample: Subzy when
+available (`subzy run --targets <subdomains> --hide_fails`), otherwise a
+deterministic DNS check during `resolve` — a CNAME pointing at a known
+takeover-prone service whose target no longer resolves (NXDOMAIN) is a
+suspect. NXDOMAIN alone is not a suspect, and a CNAME whose target still
+resolves needs a Subzy fingerprint. Suspects become
+`subdomain_takeover` findings with `inferred` confidence: no takeover was
+attempted, and the finding says "verify this manually".
+
+### Inventory and JavaScript analysis
+
+The inventory is three separate collections — **files** (URLs with a file
+extension), **endpoints** (API paths from every source), and
+**parameters** (query strings, forms, OpenAPI, `${template}` expressions
+in JS) — each split into `site` and `api` surfaces and analysed
+separately.
+
+All JS is read, with no cap: secrets, versions (matched against the
+advisory table), backend hints (API bases, websockets), and weakness
+patterns (`eval`, `innerHTML`, tokens in `localStorage`, hardcoded
+encryption keys, debug endpoints). Each pattern is recorded with its
+evidence as a `js_weakness_<kind>` finding at `inferred` confidence.
+
+**Nothing real is dropped.** Filtering demotes confidence; it never
+deletes the row. A demoted secret still appears as a
+`secret_possible_placeholder` finding at `unknown` confidence, with its
+evidence, for human review. Secret values are shown **in full** in the
+report so you can judge immediately whether each one is real — which is
+why the report carries a do-not-share warning. (`--mask-secrets` exists if
+you need a shareable copy.) Secrets are never sent to the AI unredacted.
+
+**Classification matters:** a visible admin panel, routes, and API
+references are surface/recon, not a vulnerability, until unauthorised
+data access, broken authorisation, or a real usable secret is proven.
+Findings are labelled confirmed vs. needs-verification accordingly.
+
+## Install (Kali)
 
 ```bash
 git clone https://github.com/ZiadAbuHashima/Zer0xSecHunter.git
 cd Zer0xSecHunter
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt   # pydantic + PyYAML + tiktoken + pytest
-cp config.yaml.example config.yaml          # واملأ المفتاح
+.venv/bin/pip install -r requirements.txt
+cp config.yaml.example config.yaml   # then fill in your key
 ```
 
-`config.yaml` فيه المفتاح والموديل وبس. **مترفعوش على GitHub أبدًا**
-— موجود في `.gitignore`، ومعاه `config.json` و`*.db` و`ai-cache.json`
-و`run-*.json` و`report-*`.
+`config.yaml` holds only the API key and model names. **Never commit it**
+— it is in `.gitignore`, along with `config.json`, `*.db`,
+`ai-cache.json`, `run-*.json`, and `report-*`.
 
 ```yaml
-api_key: "…"
+api_key: "your-gemini-key"
 model: "gemini-3.5-flash-lite"
 synthesis_model: "gemini-3.8-flash"
 ```
 
-المفتاح بيتجاب من https://aistudio.google.com/apikey. أو استخدم
-`zer0x config-init` عشان يكتب القالبين (`config.json` و`config.yaml`)
-لوحده.
+Get a key from https://aistudio.google.com/apikey, or run
+`zer0x config-init` to write both config templates for you.
 
-### التحديث — من غير تنزيل وحذف كل مرة
+### Updating in place
 
-مرة واحدة بس: لو نسختك جاية من ZIP (مجلد `Zer0xSecHunter-main`
-من غير `.git`)، شغّل أمر التحديث من جوه المجلد — هيحوّل نفس
-المجلد لنسخة قابلة للتحديث في مكانها، و`config.yaml` و`config.json`
-ومجلدات التشغيل (`zer0x-run/` و`run.db` و`ai-cache.json`) مش
-هيتلمسوا أبدًا:
+No download-and-delete cycle:
 
 ```bash
-cd Zer0xSecHunter-main
-python3 -m zer0x update        # أو: python3 update.py
+python3 -m zer0x update        # or: python3 update.py
 ```
 
-الريبو private، فأول مرة git هيحتاج تسجيل دخولك مرة واحدة
-(`gh auth login` أو SSH key أو credential helper) — الأداة نفسها
-مش بتطلب ولا بتخزن أي token. بعد كده كل تحديث هو نفس الأمر
-بس، وبيعرض النسخة قبل وبعد وإيه اللي اتغير. لو عدّلت ملفات
-الأداة بنفسك، التحديث بيقف ويسمّيها؛ `--force` بيحفظ نسخة منها
-تحت `.zer0x/` ويكمل، و`--rollback` بيرجع لما قبل آخر تحديث،
-و`--check` بيقول فيه تحديث ولا لأ من غير ما يغيّر حاجة. مفيش
-فحص تحديث تلقائي مع كل تشغيلة — مفيش اتصال بالشبكة من وراك.
+This updates the folder in place from GitHub and never touches
+`config.yaml`, `config.json`, or run folders (`zer0x-run/`, `run.db`,
+`ai-cache.json`). A ZIP download (`Zer0xSecHunter-main`, no `.git`) is
+converted in place on first update. If you edited tool files yourself,
+the update stops and names them; `--force` backs them up under `.zer0x/`
+first, `--rollback` returns to before the last update, and `--check`
+only reports whether an update exists. There is no automatic update
+check on every run — no network traffic behind your back.
 
-**التحقق من مصدر التحديث:** لو فيه `origin` موجود أصلًا، التحديث
-بيتحقق **قبل أي fetch** إنه بيروح لـ
-`github.com/ZiadAbuHashima/Zer0xSecHunter` (صيغ https وssh، بـ`.git`
-أو من غيرها، كلها مقبولة ومتكافئة) وإن الفرع المحلي `main`. لو
-المصدر أو الفرع غلط، التحديث بيقف بسطر واحد واضح و**مفيش حاجة
-بتتلمس** (لا config ولا تشغيلات ولا refs). وكمان الـHEAD الجديد
-لازم يكون fast-forward من الحالي (مش تاريخ متفرع)، والـcommit قبل
-وبعد بيتسجلوا في `.zer0x/last-update.json` وبيتطبعوا. بصراحة:
-**مفيش توقيعات** — مفيش commits/tags موقعة منشورة، فمفيش تحقق
-توقيع بيتعمل ولا بيتخترع؛ الثقة على مصادقة git للنقل لـgithub.com
-+ فحص الـorigin ده، واللي يقدر يغيّر الريبو أو الـgit config
-المحلي يقدر يعدّيه.
+Before fetching, the updater verifies that `origin` really points at
+`github.com/ZiadAbuHashima/Zer0xSecHunter` (https/ssh, with or without
+`.git`) and that the local branch is `main`; a wrong origin or branch
+stops the update with nothing touched. The new HEAD must be a
+fast-forward, and the before/after commits are recorded in
+`.zer0x/last-update.json`. Honestly stated: there are **no signed
+commits/tags**, so no signature verification is performed or faked. Trust
+rests on git's authenticated transport to github.com plus the origin
+check.
 
-### الأدوات الخارجية
+### External tools
 
-مش في `requirements.txt` لأنها ثنائيات Go/OS، مش حزم بايثون.
-`zer0x doctor` بيقولك إيه الناقص وإزاي تنزّله:
+These are Go/OS binaries, not Python packages, so they are not in
+`requirements.txt`. `zer0x doctor` tells you what is missing and how to
+install it.
 
-| الأداة | بتنعمل إيه لو مش موجودة | التثبيت |
+| Tool | If missing | Install |
 | --- | --- | --- |
-| `httpx` | مفيش بديل مدمج بنفس القوة — لازم قبل تشغيلة حقيقية | `go install github.com/projectdiscovery/httpx/cmd/httpx@latest` |
-| `katana` | بيرجع للزاحف المدمج المحدود | `go install github.com/projectdiscovery/katana/cmd/katana@latest` |
-| `subfinder` / `dnsx` / `naabu` | اختياري: التشغيلة بتكمل بالمسار المدمج | `go install github.com/projectdiscovery/<tool>/v2/cmd/<tool>@latest` |
-| `nmap` | **الأساسي للبورتات**: غيابه يعني سكان TCP المدمج (15 بورت) بس | `sudo apt install nmap` |
-| `subzy` | اختياري: فحص DNS الحتمي هو اللي بيشتغل | `go install github.com/PentestPad/subzy@latest` |
-| `searchsploit` | اختياري: جدول الاستشارات المدمج هو اللي بيشتغل | `sudo apt install exploitdb` |
-| `waybackurls` / `gau` | اختياري: الـ CDX API بيتجرب وبيتسجل لو اترفض | `go install github.com/tomnomnom/waybackurls@latest` |
+| `httpx` | No built-in equivalent — required before a real run | `go install github.com/projectdiscovery/httpx/cmd/httpx@latest` |
+| `katana` | Falls back to the bounded built-in crawler | `go install github.com/projectdiscovery/katana/cmd/katana@latest` |
+| `subfinder` / `dnsx` / `naabu` | Optional; built-in paths continue | `go install github.com/projectdiscovery/<tool>/v2/cmd/<tool>@latest` |
+| `nmap` | **Primary port scanner**; without it only the built-in 15-port TCP scan runs | `sudo apt install nmap` |
+| `subzy` | Optional; deterministic DNS check runs | `go install github.com/PentestPad/subzy@latest` |
+| `searchsploit` | Optional; bundled advisory table runs | `sudo apt install exploitdb` |
+| `waybackurls` / `gau` | Optional; the CDX API is tried and refusals recorded | `go install github.com/tomnomnom/waybackurls@latest` |
 
-**اكتشاف الثنائيات بأسماء بديلة:** أدوات ProjectDiscovery ممكن تكون
-متثبتة باسم تاني (مثلًا `httpz` بدل `httpx`، و`httpx` العادي على
-Kali هو بتاع بايثون). الأداة بتجرب `httpx`/`httpxz`/`httpx-pd`/
-`pd-httpx` (ونفس النمط لـ katana/subfinder/dnsx/naabu) وبتتحقق من
-كل مرشح إن مخرجات `-version` فيها `projectdiscovery` قبل ما
-تستخدمه — الثنائي الغلط عمره ما بيتنادى. وتقدر تثبّت الاسم بنفسك
-في `config.json`: `"tools": {"httpx": "httpxz"}` (اسم أو مسار كامل،
-وبيتتحقق منه بنفس الطريقة). `zer0x doctor` بيقولك لقى أنهي اسم
-وفين: `httpx 1.6.0 (httpxz at /usr/local/bin/httpxz)`.
+**Alternate binary names are handled.** ProjectDiscovery tools are often
+installed under another name (e.g. `httpz` instead of `httpx`, while
+Kali's stock `httpx` is the Python one). The tool tries
+`httpx`/`httpxz`/`httpx-pd`/`pd-httpx` (same pattern for
+katana/subfinder/dnsx/naabu) and verifies each candidate's `-version`
+output mentions `projectdiscovery` before using it — the wrong binary is
+never invoked. You can also pin a name in `config.json`:
+`"tools": {"httpx": "httpxz"}`. `zer0x doctor` reports what it found and
+where.
 
-`zer0x config-check` بيتحقق من مسارات الـ wordlists قبل التشغيلة
-(جذر SecLists الافتراضي `/usr/share/seclists`، ومجلد Kiterunner
+`zer0x config-check` verifies wordlist paths before a run (SecLists root
+default `/usr/share/seclists`, Kiterunner wordlists
 `/usr/share/wordlists`).
 
-## مرجع الأوامر الكامل
+Katana always runs with `-jc` so links inside JavaScript are crawled, in
+every mode. Headless mode (`-hl -no-sandbox`) is used **only** when
+Akamai, Cloudflare, or similar bot protection blocks normal crawling —
+never by default, because headless collects links more slowly.
 
-كل الأوامر بتتشغل بالشكل `python -m zer0x <الأمر> [أعلام]`. أكواد
-الخروج: `0` نجاح، `3` وقف عند checkpoint بشري، `1` حاجة محتاجة
-تتصلح (ملف مش موجود، قاعدة بايظة)، `2` أمر غلط.
-الـ CLI مبيطلعش traceback أبدًا على الحالات المتوقعة — سطر واحد
-وكود خروج مميز.
-
-> **عدد الأعلام الموثقة هنا: 46 فلاج مسمّى + 9 وسائط موضعية = 55
-> عنصر، كلهم متأكدين من `python -m zer0x --help` ومن
-> `zer0x/__main__.py`.** الأعلام اللي نص المساعدة بتاعها كان مختصر
-> مكتوب جنبها «من الكود».
-
-### `zer0x run` — تشغيلة كاملة على هدف واحد
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `-d DOMAIN` / `--domain-only DOMAIN` | دومين واحد بس: مفيش تعداد subdomains، وkatana بـ `-fs fqdn`، ومفيش هوستات API خارجية (إجباري واحد من `-d` أو `-s`) | — |
-| `-s DOMAIN` / `--with-subdomains DOMAIN` | الدومين + تعداد الـ subdomains وفحصهم (إجباري واحد من `-d` أو `-s`) | — |
-| `--apex DOMAIN` | اسم قديم (deprecated) لنفس معنى `-d` — استخدم `-d` | — |
-| `--scan-config SCAN_CONFIG` | ملف إعدادات الفحص (wordlists + Kiterunner) | `config.json` لو موجود |
-| `--domain DOMAIN` | لاحقة مسموحة إضافية؛ يتكرر لو فيه أكتر من واحدة | مفيش |
-| `--out OUT` | مجلد الشغل بتاع التشغيلة | `zer0x-run` |
-| `--config CONFIG` | ملف المفتاح والموديل — المكان الوحيد اللي بيعيشوا فيه | `config.yaml` |
-| `--no-ai` | تشغيلة من غير موديل؛ التقرير بيقول كده صراحة | مطفي |
-| `--offline` | نفس `--no-ai` بالظبط: كل المراحل حتمية، صفر نداءات موديل | مطفي |
-| `--no-ai-cache` | متستخدمش قرارات الموديل المتخزنة؛ اسأل الموديل من جديد على كل عنصر | مطفي |
-| `--ai-single-shot` | أجّل كل قرارات الموديل لآخر التشغيلة في محادثة واحدة (بتتقسم بس لو البرومبت المدمج مينفعش في نداء واحد)؛ مفيش نداءات موديل أثناء المراحل | مطفي |
-| `--max-hosts MAX_HOSTS` | أقصى عدد هوستات في النطاق (من الكود: `TargetScope.max_hosts`) | `200` |
-| `--yes` | جاوب على الـ checkpoints البشرية مقدمًا (بيتحول لقرار مسجّل) | مطفي |
-| `--frugal` | دفعات موديل أكبر ومن غير الشرح: نداءات أقل على نفس الدليل | مطفي |
-| `--explain` | opt-in بس: اصرف نداءات موديل على شرح النتائج بلغة بسيطة (مطفي افتراضيًا؛ التشغيلة الافتراضية بتصرف صفر نداءات على الشرح) | مطفي |
-| `--feed FEED` | مسار تصدير استشارات أكمل (OSV JSON) بيستخدم بدل لقطة الاستشارات المدمجة في مطابقة الـ CVE | مفيش |
-| `--expect-hosts EXPECT_HOSTS` | عدد الهوستات المتوقع، للتقدير قبل التشغيلة | `50` |
-| `--estimate-only` | اطبع تقدير نداءات الموديل المتوقعة ووقف قبل ما تلمس الهدف | مطفي |
-| `--verbose` | جدول تقدير النداءات الكامل وتفاصيل زيادة (الافتراضي سطر واحد) | مطفي |
-| `--no-color` | اقفل ألوان ANSI (بيتقرأ كمان `NO_COLOR`، وبيتقفل لوحده لو الخرج مش TTY) | مطفي |
-
-قبل ما تلمس الهدف، التشغيلة بتطبع تقدير نداءات الموديل في **سطر
-واحد**؛ الجدول الكامل مع `--verbose` أو `--estimate-only` بس. مع
-`--no-ai` مفيش تقدير (هيبقى كذب) — بيطبع إنه offline بدل كده.
-
-### `zer0x export` — تصدير JSON النظيف بتاع التشغيلة
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` | — |
-| `-o OUT` / `--out OUT` | مسار ملف الإخراج | جنب الـ db |
-| `--mask-secrets` | اخفِ قيم الأسرار (اختياري؛ الافتراضي القيم ظاهرة كاملة) | مطفي |
-| `--include-secret-values` | اطبع قيم الأسرار كاملة (الافتراضي؛ موجود للتوافق)؛ الملف 0600 | شغال |
-
-### `zer0x summary` — عدّاد هوستات التشغيلة
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` | — |
-
-مفيش أعلام تانية. بيطبع عدد الهوستات بكل حالة (`alive` /
-`challenged` / `filtered` …).
-
-### `zer0x scan-js` — فحص ملف JS محلي للأسرار
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `file` (موضعي) | ملف الـ JS أو الـ bundle | — |
-| `--host HOST` | الهوست اللي يتسجل على كل نتيجة | فاضي |
-| `--mask` | اطبع القيم مخفية (اختياري؛ الافتراضي ظاهرة كاملة) | مطفي |
-| `--show-values` | اطبع قيم الأسرار كاملة (الافتراضي) | شغال |
-
-### `zer0x crawl-plan` — قرار الزحف لكل هوست
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` | — |
-
-مفيش أعلام تانية. بيطبع لكل هوست: الوضع (shallow/deep)، والطور،
-وسقف الصفحات، والسبب.
-
-### `zer0x config-check` — التحقق من مسارات الـ wordlists
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `--config CONFIG` | مسار `config.json`؛ سيبه فاضي عشان يفحص الافتراضيات | الافتراضيات |
-| `--kiterunner` | اطلب كمان wordlist الـ Kiterunner | مطفي |
-| `--api-config API_CONFIG` | مسار ملف مفتاح الـ API | `config.yaml` |
-
-### `zer0x doctor` — فحص المفتاح والموديل والأدوات والاستهلاك
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `--api-config API_CONFIG` | مسار ملف مفتاح الـ API | `config.yaml` |
-| `--config CONFIG` | مسار ملف إعدادات الفحص | `config.json` |
-| `--offline` | تخطَّى فحص الشبكة بتاع الموديل (مفيش نداء probe) | مطفي |
-
-الـ probe نداء واحد صغير (4 توكنات إخراج) وبيتطبع عدده، ومش محسوب
-في ميزانية الـ AI بتاعة التشغيلة. `doctor` بيحذّر لو الموديل
-المتظبط متقفل (زي `gemini-2.0-flash`)، وبيقول تستخدم إيه بداله.
-
-### `zer0x inventory` — جرد الملفات والـ endpoints والبارامترات
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` | — |
-| `--json` | اطبع الجرد كـ JSON بدل النص | مطفي |
-
-### `zer0x self-test` — التشغيلة الكاملة على fixture محلي
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `--out OUT` | مجلد الإخراج (من الكود) | `zer0x-selftest` |
-| `--quiet` | اخفِ سطور الملاحظات (من الكود) | مطفي |
-| `--ai-single-shot` | شغّل الـ fixture في وضع المحادثة الواحدة | مطفي |
-
-بيشغّل الـ 11 مرحلة على موقع اختبار محلي (loopback) وموديل stub،
-وبيشغّل `--explain` صراحة عشان مسار الشرح يتجرب end-to-end. مفيش
-حاجة هنا بتوصل لطرف تالت.
-
-### `zer0x reask` و`zer0x resume` — اسأل الموديل تاني عن القرارات المعلقة
-
-نفس الأمر باسمين: `resume` هو الاسم الأوضح لنفس شغل `reask` — استئناف
-تشغيلة خلص حد الـ AI بتاعها، بيسأل **القرارات المعلقة بس**، من غير
-ما يعيد الـ recon أو الـ crawl، وبعد التطبيق بيعيد المطابقة
-الاستشارية وبناء النتائج وإعادة التقييم.
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | الـ `run.db` بتاع التشغيلة اللي خلصت | — |
-| `-c CONFIG` / `--config CONFIG` | الـ `config.yaml` اللي فيه المفتاح والموديل | `config.yaml` |
-| `-o OUT` / `--out OUT` | مجلد التقرير المعاد كتابته | جنب الـ db |
-| `--no-ai-cache` | متستخدمش قرارات الموديل المتخزنة للعناصر اللي بتتسأل تاني | مطفي |
-
-### `zer0x report` — إعادة بناء التقرير من `run.db`
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` | — |
-| `-o OUT` / `--out OUT` | مجلد ملفات التقرير | مجلد الـ db |
-| `--include-secret-values` | اطبع قيم الأسرار كاملة (الافتراضي؛ للتوافق) | شغال |
-| `--mask-secrets` | اخفِ قيم الأسرار لنسخة قابلة للمشاركة | مطفي |
-
-أوامر القراءة (`report` / `export` / `summary` / `inventory` /
-`crawl-plan`) بتفتح الـ db للقراءة بس، ومبتخلقش ملف `run.db` فاضي
-لو المسار مش موجود — بترفض برسالة واضحة.
-
-### `zer0x error-journal` — ملخص الأعطال من `run.db` محفوظ
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `db` (موضعي) | مسار `run.db` محفوظ | — |
-| `--limit LIMIT` | أحدث السجلات اللي تتعرض (من 1 لـ 1000) | `100` |
-| `--json` | اكتب تقرير منظم على stdout بدل النص | مطفي |
-
-بيقرا جدول `events` من قاعدة محفوظة من غير ما يعيد أي شغل، وبيعدّ
-فشل المراحل وأخطاء الموديل ونفاد الميزانيات ورفض الـ checkpoints.
-بيفتح الـ db للقراءة بس.
-
-### `zer0x config-init` — كتابة قوالب الإعدادات
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `-o OUT` / `--out OUT` | مسار قالب إعدادات الفحص (من الكود) | `config.json` |
-| `--api-out API_OUT` | مسار قالب مفتاح الـ API (من الكود) | `config.yaml` |
-
-بيكتب قالب `config.json` (wordlists + Kiterunner + auth) وقالب
-`config.yaml` (المفتاح والموديل) عشان تملاهم.
-
-### `zer0x update` — تحديث النسخة في مكانها من GitHub
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `--check` | يقول فيه تحديث ولا لأ بس، من غير تغيير | مقفول |
-| `--rollback` | يرجع للـ commit اللي قبل آخر تحديث | مقفول |
-| `--force` | يحفظ تعديلاتك المحلية تحت `.zer0x/` ويكمل | مقفول |
-| `--self-test` | يشغّل الـ self-test الكامل بعد التحديث | مقفول |
-
-بيحوّل مجلد ZIP لنسخة قابلة للتحديث أول مرة، وبعد كده بيجيب
-الجديد بس. `config.yaml` و`config.json` ومجلدات التشغيل مش
-بيتلمسوا. نفس الأمر موجود بره الأداة: `python3 update.py`.
-
-### `zer0x clean` — حذف كل المخرجات
-
-| الفلاج | الوظيفة | الافتراضي |
-| --- | --- | --- |
-| `--yes` | يحذف من غير سؤال تأكيد | مقفول (بيسأل `[y/N]`) |
-| `--dry-run` | يعرض اللي هيتحذف بس، من غير حذف | مقفول |
-| `--all` | كل مجلدات التشغيل الموجودة هنا، مش `zer0x-run` بس | مقفول |
-| `--out DIR` | مجلد تشغيل من `run --out DIR` يتحذف كمان (يتكرر) | — |
-| `--cache` | يحذف `ai-cache.json` كمان | مقفول (الكاش بيتحفظ) |
-
-بيحذف المخرجات بس: مجلدات التشغيل (`zer0x-run` و`zer0x-selftest`)،
-التقارير، `run.db`، قوائم الروابط، ومخرجات الأدوات الخارجية
-و`__pycache__`. قبل الحذف بيعرض القائمة بالأحجام وبيسأل للتأكيد،
-وبعده بيقول حرّر قد إيه. `config.yaml` و`config.json` وكود الأداة
-**مش بيتحذفوا أبدًا**. وكاش الـ AI (`ai-cache.json`) **بيتحفظ
-افتراضيًا** لأنه فيه إجابات أسئلة اتجاوبت قبل كده وبيوفّر مكالمات
-في التشغيلة الجاية؛ يتحذف بس لو طلبت صراحة بـ `--cache`.
-
-## الـ AI والتوكنز
-
-- **الموديل.** التصنيف والاستخراج على `gemini-3.5-flash-lite`،
-  والشرح (`explain`) بس على `gemini-3.8-flash`. الموديل متسجّل في
-  كل نداء (سطر الـ usage وفي `model-calls.jsonl`)، مش مفترض من
-  الـ config. `gemini-2.0-flash` **اتقفل من جوجل في ١ يونيو ٢٠٢٦**
-  ومينفعش يكون الموديل؛ لو اتكتب في الـ config، `doctor` بيحذّر
-  قبل التشغيلة والـ 404 بيقول تستخدم إيه بداله. حدود الـ free tier
-  (RPM/RPD) بتختلف من مشروع للتاني ومش مكتوبة في الكود — بتتشاف في
-  AI Studio.
-- **العدّ على البرومبت الفعلي.** الميزانية بتتخصم من عدد توكنات
-  البرومبت اللي بيتبعت فعلًا (الهيدر + الـ items)، مش من حجم
-  الباكيت. العداد `tiktoken cl100k_base` — وهو **وكيل** عن توكنايزر
-  Gemini (جوجل مش بتنشر توكنايزرها)، فالرقم قريب من الفاتورة ومش
-  مطابق ليها. من غير `tiktoken` بيقع على تقدير `ceil(chars/4)`
-  والتقرير بيقول كده صراحة. ومرة واحدة في فحص ما قبل التشغيل،
-  `countTokens` بتاع جوجل (مجاني ومش من حصة الاستنتاج) بيقيس نفس
-  نص الفحص وبيتقارن بالعداد المحلي.
-- **نداء واحد لكل مرحلة.** القرارات اللي مرحلة بتسأل عنها في نفس
-  اللحظة بتتدمج في نداء واحد، وبتتقسّم بس لو البرومبت المدمج أكبر
-  من 30,000 حرف أو 20 عنصر. نداء فشلت إجابته بيتعاد مرة واحدة،
-  وبعدين بيتقسّم نصين وكل نص بيتسأل لوحده لحد ما يوصل لعنصر واحد —
-  مفيش قرار بيضيع في صمت.
-- **وضع المحادثة الواحدة** (`--ai-single-shot`): بيأجّل كل قرارات
-  الموديل لآخر التشغيلة بعد الـ correlate، وبيسألها في أقل عدد
-  نداءات ينفع (نداء واحد على الـ fixture: 15 عنصر / 2,996 توكن).
-  المراحل نفسها مبتعملش أي نداء موديل، والقرارات المؤجلة بتتطبق
-  وبعدين الـ correlate بيتعاد حتميًا. لو البرومبت المدمج مينفعش في
-  نداء واحد بيتقسّم، والتقسيم بيتسجّل في التقرير. ملحوظة: قرار
-  الـ deep crawl في الوضع ده بيبقى بالقاعدة الحتمية بس، لأنه لازم
-  يتاخد قبل الزحف مش بعده.
-- **القواعد الحتمية قبل الموديل.** قبل أي سؤال، `plan` بيحسم اللي
-  القواعد حسمته (هوست نوعه متسجّل، سر قاعدة المزوّد أكدته، مرشح
-  مكرر أو موجود أصلًا) وبيسجّل العدد في `ai_deterministic_skipped`
-  في التقرير. مرحلة مفيهاش عناصر غامضة مبتسألش خالص.
-- **كاش للقرارات.** نفس السؤال عن نفس الدليل بيتجاوب مرة واحدة بس:
-  `ai-cache.json` في مجلد التشغيلة بيحفظ إجابات الموديل، والمفتاح
-  `sha256(الموديل + نسخة المخطط + الباكيت)` — فإجابة Flash-Lite
-  مش بتتستخدم مكان إجابة Flash. `--no-ai-cache` بيلغي الكاش.
-  الكاش مفيهوش أسرار: الباكيتات متنضفة قبل ما تتبعت، والإجابات
-  أفعال مقفولة بس، وبيتخزّن فيه بس الإجابات اللي اتطبقت فعلًا.
-- **إدخال مقصوص ومكررش.** الباكيت الواحد سقفه 3,000 حرف، والسطر
-  200 حرف، والدليل 12 عنصر — والجسم الكامل مبيتبعتش أبدًا، بس
-  الحالة + الهيدرز + أول 200 حرف. النسخة الكاملة على القرص وفي
-  التقرير بس.
-- **إخراج صغير.** التصنيف سقفه 256 توكن، والشرح واقتراحات
-  الاستشارات 512، ومراجعة JS ‏192/عنصر، وسطح API ‏160/عنصر،
-  وخطورة الباراميترات 128/عنصر، والسيناريو 512، وسقف النداء
-  الواحد 2,400. نداء تصنيف من عنصر
-  واحد بيستخدم `text/x.enum` (حكم من توكن واحد بدل JSON). على
-  موديلات Gemini 3.x مستوى التفكير `minimal` للتصنيف و`low` للشرح.
-- **سجل استخدام لكل نداء.** كل نداء بيكتب سطر في
-  `model-calls.jsonl`: الموديل، المرحلة، توكنات البرومبت (المحلية
-  وبتاعة جوجل)، توكنات الكاش، توكنات التفكير، الإخراج، والسقف،
-  والزمن بالمللي ثانية. من غير السجل ده مفيش توفير يتقاس.
-- **إجابة بايظة مش بتضيع في صمت.** لو الموديل رجّع JSON مش صالح،
-  أو عدد إجابات أقل من عدد العناصر، العناصر دي بتتسجل
-  `skipped_decisions` بالسبب، و`zer0x reask` بيسأل عنها تاني من
-  غير ما يعيد الفحص.
-
-### الأرقام المقاسة (على الـ fixture)
-
-| الحالة | النداءات | التوكنز |
-| --- | --- | --- |
-| التشغيلة الكاملة (عادي، من غير `--explain` — الافتراضي) | 2 | **2,229** |
-| التشغيلة الكاملة (مع `--explain`، زي الـ self-test) | 3 | **4,362** |
-| المحادثة الواحدة (`--ai-single-shot`) | 1 | **2,996** (15 عنصر) |
-| أسوأ حالة مخططة بالحصص | 48 مخططة (الدمج بيقلل المبعوت) | **46,265** (11.6% من سقف 400,000) |
-| الأدوار الجديدة v1.12 على الـ fixture | **3 مبعوتة** (JS + API/باراميترات مدمج + سيناريو) | مقاسة في QA |
-
-الفرق بين المخطط والمبعوت هو الدمج: الحصص بتحدد عدد القرارات،
-والدمج بيحدد عدد النداءات. السقف الداخلي: 60 نداء و400,000 توكن
-للتشغيلة الواحدة.
-
-### لو الحد بتاع الـ AI خلص في نص التشغيلة — التشغيلة بتكمل
-
-الـ free tier بيحاسب على عدد النداءات مش التوكنز، والحد (429 /
-quota / RPD) ممكن يخلص في نص التشغيلة. الأداة مش بتموت ولا بتضيع
-شغل:
-
-- أول 429 بيقفل باب الموديل: التشغيلة بتكمل بكل المراحل الحتمية
-  (recon، crawl، JS، API، correlate، report) على العميل الـ offline
-  المبني على القواعد، وكل قرار لسه ما اتجاوبش بيتسجل
-  `ai_limit_exhausted` في `run.db` فورًا — مش في آخر التشغيلة.
-  مفيش محاولة تانية ضد الحد: الـ 429 اتعمله retry مرتين أصلًا،
-  والمحاولة التالتة مش هترجع الحصة.
-- لو الحد كان خلص أصلًا قبل ما التشغيلة تبدأ (الـ preflight بيرجع
-  429)، التشغيلة بتبدأ offline من الأول بدل ما تموت. موديل متقاعد
-  (404) أو مفتاح غلط لسه بيرفض التشغيلة — دول مش بيتصلحوا لوحدهم.
-- التقرير بيقول بوضوح إيه القرارات المعلقة وإيه اللي
-  deterministic-only، وبأمر الاستئناف. في آخر التشغيلة الـ CLI
-  بيطبع العدد والأمر، من غير traceback.
+## Commands
 
 ```bash
-# لما الحصة ترجع (الـ RPD بيتجدد ١٢ منتصف الليل بتوقيت المحيط الهادي):
-python -m zer0x reask zer0x-run/run.db     # أو: python -m zer0x resume zer0x-run/run.db
+python3 -m zer0x run -s example.com     # full pipeline (see flags below)
+python3 -m zer0x doctor                 # key, model, tools, spend so far
+python3 -m zer0x self-test              # full pipeline on a local fixture
+python3 -m zer0x inventory              # files / endpoints / parameters
+python3 -m zer0x summary                # host counts for a run
+python3 -m zer0x export                 # clean end-of-run JSON
+python3 -m zer0x report                 # rebuild report from run.db
+python3 -m zer0x error-journal          # recorded failures from run.db
+python3 -m zer0x crawl-plan             # crawl decision for every host
+python3 -m zer0x scan-js <file>         # scan a local JS file for secrets
+python3 -m zer0x config-check           # verify wordlist paths
+python3 -m zer0x config-init            # write config templates
+python3 -m zer0x reask                  # re-ask pending AI decisions
+python3 -m zer0x resume                 # same, after an AI limit ran out
+python3 -m zer0x update                 # update in place from GitHub
+python3 -m zer0x clean                  # delete generated outputs only
 ```
 
-`reask` / `resume` بيسأل **القرارات المعلقة بس** — من غير ما يعيد
-الـ recon أو الـ crawl — وبيستخدم الكاش، وبيحترم اللي اتصرف أصلًا
-من الـ cap، وبعد ما القرارات تتطبق بيعيد المطابقة الاستشارية وبناء
-النتائج وإعادة التقييم. لو الحصة لسه مخلّصة، بيقف برسالة واضحة
-وبيسيب الباقي معلق للمحاولة الجاية.
+Useful `run` flags: `--yes` (answer checkpoints in advance),
+`--estimate-only` (print expected AI calls, touch nothing), `--no-ai` /
+`--offline` (fully deterministic, zero model calls), `--ai-single-shot`
+(one end-of-run AI conversation), `--frugal` (bigger batches, no prose),
+`--explain` (opt-in plain-language explanations; off by default),
+`--max-hosts` (default 200), `--crawl-rate`, `--crawl-total-rate`,
+`--crawl-concurrency`, `--feed <osv.json>` (fuller advisory data),
+`--out <dir>`, `--config`, `--scan-config`, `--verbose`, `--no-color`.
+Run `python3 -m zer0x run --help` for the full list.
+
+`zer0x clean` lists what it will delete with sizes and asks first. It
+removes run outputs only — never config, never code, and it **preserves
+the AI cache by default** (delete it explicitly with `zer0x clean
+--cache`). `--dry-run`, `--yes`, `--all`, and `--out` are supported.
+
+Re-running the same command against an unfinished run resumes it:
+completed stages are kept instead of wiped.
+
+## AI usage: small, bounded, and honest
+
+Deterministic rules run first; the AI only sees ambiguous or high-value
+items: host classification, deep-crawl decisions, result reality checks,
+secret triage, JS logic review, API surface review, parameter risk, and
+scenario correlation. It never touches crawling, never raises confidence
+to `confirmed`, and its output is always labelled as hypothesis or
+needs-verification. Deeper AI roles add at most 3 sent calls per run.
+
+- **Cache first.** Decisions are cached (`ai-cache.json`), so repeat runs
+  do not re-spend quota. `clean` keeps the cache unless you say otherwise.
+- **Estimate before you run.** `--estimate-only` prints expected calls,
+  including payload-size chunking, before the target is touched.
+- **If the AI limit runs out mid-run**, the run saves state, finishes the
+  deterministic stages, and leaves pending decisions for `zer0x resume` /
+  `zer0x reask`. Cached answers are applied even when the call cap is
+  spent — the budget gates fresh calls only.
+- **Every call is logged** (`model-calls.jsonl`): model, stage, prompt
+  tokens (local estimate and provider-reported), cache tokens, thinking
+  tokens, output, cap, and latency. Invalid model JSON is recorded as a
+  skipped decision with its reason, never silently dropped.
+- Measured on the local fixture, a full run costs about **2 model calls /
+  ~2,229 tokens** (3 calls / ~4,362 with `--explain`). The binding
+  free-tier constraint is calls per day, not tokens — check AI Studio for
+  your current quota.
+
+## Output files
+
+Each run writes to its output directory (default `zer0x-run/`):
+
+- `run.db` — full saved state (hosts, URLs, JS assets, APIs, secrets,
+  findings, events). Reports and exports are rebuilt from it.
+- Markdown report (English, terminal-friendly) + JSON payload.
+- `crawl-urls` listing, inventory, manifest of executed commands, and
+  `model-calls.jsonl`.
+
+Output files are written with `0600` permissions. Remember: **secret
+values appear in full in the report** so you can judge them at a glance.
+Treat the report as sensitive and do not share it as-is.
+
+## Quick examples
 
 ```bash
-# من الأول من غير AI خالص: التشغيلة كلها حتمية، صفر نداءات
-python -m zer0x run -s example.com --offline
+# Full proof with no real target (local fixture + model stub)
+python3 -m zer0x self-test
+
+# Check tools and key before a real run
+python3 -m zer0x doctor
+
+# See the AI cost before touching the target
+python3 -m zer0x run -s example.com --estimate-only
+
+# Real run, domain + subdomains, human checkpoints
+python3 -m zer0x run -s example.com
+
+# Single domain only
+python3 -m zer0x run -d example.com
+
+# Frugal: one AI conversation, no prose pass
+python3 -m zer0x run -s example.com --ai-single-shot --frugal
+
+# AI quota ran out mid-run? Finish pending decisions later
+python3 -m zer0x resume
+
+# Fully deterministic, zero model calls
+python3 -m zer0x run -s example.com --offline
 ```
 
-في التشغيلة الـ offline، القرارات اللي العميل الحتمي ما يقدرش
-يجاوبها (زي استنتاج إصدار) بتتسجل معلقة برضه، فممكن تتسأل بعدين
-بـ `reask` لما يكون فيه مفتاح.
+## State is not boolean
 
-## الجديد في v1.7 — أفكار من أدوات recon المعروفة
+Hosts, findings, and secrets carry explicit states and confidence levels
+(`confirmed`, `inferred`, `unknown`, needs-verification), and every
+rejection keeps its reason. An empty section in the report says what was
+checked instead of showing an unexplained blank.
 
-من بحث في BBOT وreconFTW وOsmedeus وpuredns وأدوات ProjectDiscovery،
-اتاخد اللي يناسب المشروع من غير ما يبوّظ سير العمل (نفس الـ 11 مرحلة،
-نفس `-d`/`-s`، نفس checkpoint `y/s/n`، تعريف alive زي ما هو):
+## Limitations
 
-- **Manifest لكل مرحلة** (فكرة reconFTW/Osmedeus): كل مرحلة بتسجل
-  الأدوات اللي شغّلتها فعلًا (الاسم، الإصدار، الأمر بعد إخفاء
-  الـ auth headers والمفاتيح، كود الخروج)، العدد داخل/خارج، وحكم
-  اكتمال: `complete` / `partial` / `truncated` / `skipped` / `failed`
-  مع السبب، وعدّاد «X of Y checked». بيظهر في التقرير (جدول التغطية)
-  وفي سطر نهاية التشغيلة في الترمينال.
-- **Delta loop** (فكرة BBOT): اسم جديد يظهر في نص التشغيلة (من
-  الزحف أو JS backend hosts أو API bases) بيرجع مرة واحدة بس
-  للـ resolution + liveness بعد مرحلة الـ API وقبل الـ correlate —
-  bounded (سقف 50 + ميزانية الهوستات)، scope-checked، من غير
-  recursion. هوستات الـ delta بتتفحص بس، مش بتتزحف في نفس التشغيلة،
-  وده مكتوب في التقرير. لو تخطيت liveness بالـ checkpoint، الـ delta
-  مش بيلمس الهدف هو كمان.
-- **حذف الروابط المكررة بالظبط بس**: الروابط المتطابقة تمامًا هي
-  اللي بتتشال وعددها بيتسجل. الروابط الشبيهة (قيمة باراميتر مختلفة،
-  segment مختلف، query مختلفة، `/a` و`/a/`) كلها بتفضل — ممكن تكون
-  endpoints مختلفة، ومفيش shape/similarity dedup بيوقع رابط.
-- **Checkpoint لكل هوست في الزحف**: الهوست اللي زحفه خلص واتحفظ مش
-  بيتزحف تاني لو التشغيلة وقعت وكملت — من غير أي time limit.
-- **Portscan على IPs مكررة مرة واحدة**: naabu وnmap بيشتغلوا على
-  الـ IP الفريد، والنتيجة بتتنسب لكل هوست بيشارك الـ IP (ومكتوب في
-  الملاحظات). nmap لسه على البورتات المفتوحة بس.
-- **Adaptive rate**: رد 429/503 بيهدّي معدل الهوست للنص، والنجاح
-  بيرجّعه بالتدريج (×1.2 كل مرة) بدل الرجوع الفوري — والأحداث
-  بتتسجل في التقرير. httpx بقى بياخد `-rl` بالمعدل العام.
-- **Rejects قابلة للتدقيق**: كل هوست مش بيرد (wildcard suspect،
-  filtered، NXDOMAIN، out of scope، blocked، لسه مش متفحص) بيظهر في
-  التقرير باسمه وحالته وسببه — مفيش حاجة بتتمسح في صمت.
+- The bundled advisory table is a fixed snapshot; use `--feed` with an
+  OSV export or searchsploit on Kali for wider CVE coverage.
+- Complex authenticated flows (OAuth / 2FA / CAPTCHA) are out of scope;
+  header-based auth from config is supported.
+- Real katana/Kiterunner/Subzy/searchsploit output shapes vary by
+  version; parsers are tolerant by design and unparseable lines are
+  recorded, not fatal.
+- The updater has no signatures (see above).
+- Token estimates undercount Gemini by roughly 8%; provider-reported
+  numbers in the call log are authoritative.
 
-اللي متاخدش قصدًا: shape/simhash dedup (بيوقع روابط مختلفة)،
-أي time limit على الزحف، معمارية BBOT الـ recursive، توليد أسماء
-بالـ AI، وأي فلاج katana/dnsx مش متأكدين منه على نسختك.
-
-## الجديد في v1.6 — واجهة ترمينال وسرعة
-
-- **بانر دخول** قصير في أول كل تشغيلة (الاسم، الإصدار، الهدف،
-  الوضع `-d`/`-s`) زي SQLMap، و**ألوان ANSI** للمراحل والنجاح
-  والتحذير والخطأ — بتتقفل لوحدها لو الخرج مش TTY أو `NO_COLOR`
-  متظبط، أو بـ `--no-color`.
-- **تقدم حي**: كل مرحلة ليها عنوان `[liveness] 5/11 running ...`
-  وسطر نتيجة `[liveness] done: 9 items in 4.2s`، وجوه المرحلة
-  `[liveness] 4/9 hosts checked (api.example.com 1.2s)` بيتحدث في
-  مكانه، وheartbeat لو أداة خارجية ساكتة — دايمًا باين إيه شغال،
-  وصل لفين، وخد وقت قد إيه.
-- **نص أقل**: تقدير نداءات الموديل سطر واحد (الجدول مع
-  `--verbose`/`--estimate-only`)، وكل تحذير سطر واحد.
-- **checkpoint بثلاث اختيارات** قبل كل مرحلة بتلمس الهدف:
-  `y` تشغيل، `s` تخطي المرحلة دي بس والباقي يكمل (بيتسجل في
-  التقرير)، `n` وقف الكل.
-- **السرعة**: سبب بطء الـ liveness كان الفحص المدمج المتسلسل
-  (https وبعدين http لكل هوست، timeout 15 ثانية لكل واحد) لما
-  httpx الحقيقي مش متلقي — 9 هوستات ميتة = لحد 270 ثانية. دلوقتي
-  الفحوصات متوازية، والـ probe timeout بقى 5 ثواني، والـ DNS
-  والـ portscan متوازيين، ومهلات الأدوات الخارجية بقت لكل أداة
-  (180–300 ثانية بدل 900) والأداة اللي بتعلّق مش بتتعاد.
-- **اكتشاف الثنائيات**: أسماء بديلة (`httpxz` إلخ) مع تحقق
-  `-version`، وتجاوز من `config.json` (`tools.httpx`)، و`doctor`
-  بيطبع الاسم والمسار اللي لقاهم.
-
-## الجديد في v1.5 — أمر `run` أبسط
-
-- **اتشالت أعلام التفويض الورقية من `zer0x run`**: `--program`
-  و`--scope-text` و`--authorized-by` و`--issued` و`--expires`
-  مبقوش موجودين — التشغيلة مبقتش بتطلبهم.
-- **الهدف بقى بفلاجين بس**: `-d example.com` (دومين واحد بس) أو
-  `-s example.com` (الدومين + الـ subdomains). واحد من الاتنين
-  إجباري، ومن غيرهم الأمر بيرفض بسطر استخدام قصير.
-- `--apex` لسه شغال كاسم قديم لنفس معنى `-d`، و`--scope-only`
-  اتشال (الـ `-d` بيغطيه).
-- كل تشغيلة بتطبع في الأول: "Scan only targets you are authorised
-  to test." — افحص بس الأهداف اللي انت مصرح لك بفحصها.
-- النموذج الداخلي للتفويض لسه موجود بافتراضيات (عشان التشغيلات
-  المحفوظة القديمة تتحمل)، بس مش مطلوب منك أي ورق على سطر الأوامر.
-
-## الجديد في v1.4 — خمس مزايا، وحاجتين اتشالوا
-
-### اللي اتضاف
-
-1. **Wayback / روابط تاريخية**: `waybackurls` / `gau` لو موجودين،
-   وإلا الـ CDX API. الروابط بتتدخل الجرد كمصدر `wayback`، وبتتغذى
-   لاكتشاف الـ API. ملحوظة: الـ CDX API ممكن الـ ScopeGate يرفضه
-   في تشغيلة حقيقية (زي `crt.sh`) وبيتسجل كـ unavailable، مش
-   بيتعاد — على Kali المسار الأساسي هو ثنائيات `waybackurls` /
-   `gau`. الروابط التاريخية جرد، مش دليل إن المسار حي.
-2. **robots.txt + sitemap.xml**: بيتجابوا ويتفسروا **قبل** الزحف،
-   والروابط اللي فيهم (الممنوعة وروابط الـ sitemap) بتدخل الجرد
-   بمصدر `robots` / `sitemap`. المسار الممنوع بيتسجل، مش بيتزحف
-   كأنه سر.
-3. **فحص هيدرز الأمان**: حتمي، صفر AI — 6 هيدرز ناقصة
-   (`strict-transport-security`، `content-security-policy`،
-   `x-frame-options`، `x-content-type-options`، `referrer-policy`،
-   `permissions-policy`) + فلاجز الكوكيز (`secure` / `httponly` /
-   `samesite`) بتطلع finding `missing_security_header` /
-   `insecure_cookie` بالدليل. القيمة نفسها مش بتتفحص: هيدر موجود
-   بقيمة ضعيفة ده حكم بشري، مش حاجة الأداة بتأكدها.
-4. **الزحف العميق مرتب حسب الخطورة**: الهوستات بتتقيّم حتميًا بعد
-   الـ liveness والـ portscan، والزحف العميق بيبدأ بالأخطر. الترتيب
-   بيتسجل في ملاحظات مرحلة الزحف.
-5. **الزحف بعد المصادقة**: اختياري، من `config.json` بس (قسم
-   `auth`: `authorization` و/أو `cookie`) — بيتبعت على كل طلب زحف
-   (katana بـ `-H`، والزاحف المدمج)، فالمناطق اللي بعد تسجيل
-   الدخول بتتزحف. القيمة الكاملة **مبتتخزنش في `run.db` ومبتتطبعش
-   كاملة** (مخفية في التقارير). سيب الاتنين فاضيين للتشغيلات من
-   غير مصادقة. وده للأهداف المصرح بها بس.
-
-### اللي اتشال (مراجعة senior)
-
-- **لا AI في الـ CVE أبدًا**: قرارات `advisory_lead` و
-  `version_inference` اتقاعدت — مجموعة أفعالها فاضية، و`apply_answer`
-  بيرفض أي إجابة ليهم حتى لو من كاش قديم. الـ CVE بييجي من الجدول
-  المحلي (`zer0x/data/advisories.json` — 120 استشارة osv.dev + 5
-  مكتوبة بالإيد) أو من `--feed` أو من **searchsploit** لما يكون
-  متسطب على Kali. عنوان من غير CVE مبيتألفلوش CVE — بيبقى lead
-  برقم Exploit-DB بس.
-- **لا تخمين إصدارات**: الإصدار بييجي من الاستخراج الحتمي بس
-  (أنماط الـ JS، الهيدرز، البانرات). الإصدار المجهول بيفضل
-  `unknown`، ومفيش `AI_INFERRED` في `host.versions`.
-- **الشرح بقى opt-in** (`--explain`) ومطفي افتراضيًا، عشان
-  مبيضيفش finding وبيستهلك نداءات وإخراج كتير.
-- **التجميع حتمي بس**: هوستين على نفس الـ IP + البانر + التقنيات
-  بيتجمعوا، وهوست واحد مبيتجمعش — من غير أي نداء موديل.
-- **katana دايمًا JS-aware**: `-jc` في كل الأوضاع (عادي/headless/
-  fallback) ومفيش إعداد يقدر يقفله، و`-jsl` متشال (OOM). الهوست
-  المحظور بـWAF بياخد محاولة headless واحدة (`-hl -no-sandbox`)
-  و5 في التشغيلة كلها كحد أقصى.
-
-## ملفات الإخراج وقاعدة الأسرار
-
-مجلد التشغيلة (`--out`، الافتراضي `zer0x-run`) فيه:
-
-| الملف | إيه ده |
-| --- | --- |
-| `run.db` | الحالة الكاملة (SQLite): الهوستات والنتائج والأسرار والأحداث — **مبيتشاركش ومبيترفعش أبدًا** |
-| `report-<run_id>.md` | التقرير المقروء |
-| `report-<run_id>.json` | نفس التقرير كـ JSON (فيه `coverage.ai_limit_pending` و`ai_usage`) |
-| `ai-cache.json` | كاش قرارات الموديل (مفتاحه الموديل + نسخة المخطط + الباكيت) |
-| `run-<run_id>.json` | تصدير الحالة |
-
-وسجل نداءات الموديل العام في `~/.zer0x/model-calls.jsonl` (أو
-المسار اللي في متغير `ZER0X_CALL_LOG`) — سطر لكل نداء فعلي.
-
-**قاعدة الأسرار:** قيم الأسرار **ظاهرة كاملة افتراضيًا** في
-التقرير والـ export والـ `scan-js` — ده قرار المشغّل عشان يقدر
-يحكم فورًا إذا كان السر حقيقي ولا زبالة، والتقرير عليه تحذير
-عدم مشاركة. للإخفاء في نسخة قابلة للمشاركة:
-`--mask-secrets` (أو `--mask` في `scan-js`). ملفات التقرير
-والـ export بتتكتب بصلاحية 0600. و`run.db` و`config.yaml`
-**ميتشاركوش وميترفعوش على GitHub أبدًا**.
-
-## أمثلة سريعة
+## Tests
 
 ```bash
-# إثبات كامل من غير أي هدف حقيقي (fixture محلي + موديل stub)
-python -m zer0x self-test --out zer0x-selftest
-
-# فحص الأدوات والمفتاح قبل أي تشغيلة حقيقية
-python -m zer0x doctor
-python -m zer0x config-check --kiterunner
-
-# شوف التكلفة قبل ما تلمس الهدف
-python -m zer0x run -s example.com --estimate-only
-
-# تشغيلة حقيقية على دومين و subdomains، والـcheckpoints بشرية إلا لو --yes
-python -m zer0x run -s example.com
-
-# دومين واحد بس، من غير تعداد subdomains
-python -m zer0x run -d example.com
-
-# تشغيلة موفرة: محادثة واحدة، من غير شرح
-python -m zer0x run -s example.com --ai-single-shot --frugal
-
-# الحصة خلصت في النص؟ كمّل القرارات المعلقة لما ترجع
-python -m zer0x resume zer0x-run/run.db
-
-# شوف الجرد والتقرير والأعطال من تشغيلة خلصت
-python -m zer0x inventory zer0x-run/run.db --json
-python -m zer0x report zer0x-run/run.db -o out/
-python -m zer0x error-journal zer0x-run/run.db
-python -m zer0x summary zer0x-run/run.db
+.venv/bin/python -m pytest -q
+python3 -m zer0x self-test
 ```
 
-## الحالة مش boolean
+The suite (1000+ tests) covers the pipeline end to end on a local fixture:
+liveness truth, crawl coverage, JS/API discovery, classification,
+budgets, caching, resume, and the updater.
 
-كل هوست ليه `AssetState` و`state_reason` إجباري. `filtered` (مفيش
-رد) مش `nxdomain` ومش `dead`، و`refused` (RST) غير `challenged`
-(WAF). التحولات مسموحة بس في `ALLOWED_TRANSITIONS`، وكل تحول
-بيتكتب في جدول `events` بالسبب والدليل.
+## Changelog (summary)
 
-## المحدوديات وإيه اللي لسه مختبرش
+- **v1.17** — Resource-review fixes: separate OpenAPI spec budget, HTML
+  reuse across stages, aggregate katana rate, source-map probe dedup,
+  advisory wall clock, dead-config deprecation.
+- **v1.16** — External-audit fixes: fixture scope locked to loopback,
+  resume without wiping state, streaming crawl ingest, real HEAD probes,
+  symlink-safe fixture writes, cache-first reask.
+- **v1.15** — No crawl truncation, parallel host crawling, fast parallel
+  JS analysis with live progress.
+- **v1.14** — True liveness by final destination; katana invoked like a
+  manual run; every external tool command audited against its official
+  documentation.
+- **v1.13** — Browser-header liveness recheck; nmap restored as primary
+  scanner with stock top-1000 defaults; headless katana only when bot
+  protection blocks normal crawling.
+- **v1.12** — Deeper but bounded AI: JS logic, API surface, parameter
+  risk, scenario correlation (max 3 extra calls/run).
+- **v1.11** — Deterministic security checks on discovered surfaces,
+  confirmed-vs-verify classification, scope/auth hardening.
+- **v1.9–v1.10** — Live-run critique fixes: seeded high-value pages,
+  secret/sink noise filtering, exact-duplicate-only URL dedup, no double
+  crawl of www/apex.
+- **v1.8** — Katana OOM root-cause fix, partial output kept, JS/API
+  fallback independent of katana, English report.
+- **v1.4–v1.7** — Single-shot AI, workflow inventory, AI-limit resume,
+  simple `-d`/`-s` CLI, terminal UX with live progress, self-update,
+  `clean` command.
 
-- **هدف حقيقي على النت**: ممنوع بالتصميم على جهاز التطوير.
-  الـ fixture المحلي هو أقصى حاجة اتجربت، والتشغيلات الحقيقية
-  محتاجة Kali والمفاتيح والأدوات الحقيقية.
-- **Gemini الحقيقي**: الـ stub بيحاكي شكل الـ REST بالظبط، بس
-  سلوك الموديل الحقيقي والفاتورة لازم يتأكدوا بمفتاح حقيقي.
-- **katana / Kiterunner / Subzy / searchsploit الحقيقيين على
-  Kali**: شكل مخرجات `kr scan -o json` الدقيق لسه مش مثبّت —
-  البارسر متسامح بالتصميم (JSON lines أو array أو pretty-text)،
-  والسطر اللي مش مفهوم بيتتجاهل بدل ما يبوّظ التشغيلة. وقايمة
-  بصمات الـ takeover جزء من القايمة الكاملة، فخدمات برّاها
-  بتتكشف بـ Subzy بس.
-- **تشغيلة بـ 200 هوست و60 ألف URL**: مفيش بنية تحتية ليها هنا؛
-  الأرقام من قياسات صغيرة وحساب واضح.
-- **إعادة كتابة JSON لـ 60 ألف URL**: ~67 ثانية (من القياسات
-  القديمة) — مش في مسار التشغيل العادي، ومتقاستش من جديد.
-- **SPA والمصادقة المعقدة**: المناطق اللي بعد تسجيل الدخول كانت
-  بتطلع فاضية قبل v1.4؛ دلوقتي فيه دعم مصادقة بالهيدر من
-  الـ config، بس التدفقات المعقدة (OAuth / 2FA / CAPTCHA) برّه
-  النطاق.
-- **جدول الاستشارات لقطة ثابتة**: 120 + 5، من غير تحديث وقت
-  التشغيل. تغطية أوسع بتيجي من `--feed` بملف من عندك، أو من
-  searchsploit على Kali.
+## License
 
-
-
-## الجديد في v1.8 — إصلاح التشغيلة الحية
-
-- التقرير بقى **بالإنجليزي** (العربي كان بيبوّظ عرض الترمينال).
-- katana بيشتغل بـ `-ob -or` (من غير bodies في الناتج) عشان ميتمليش
-  الذاكرة ويتقتل OOM على موقع كبير، وأي ناتج جزئي من katana اتقتل
-  بيتحفظ ويتسجل truncated بعدده، مش بيترمي.
-- لو katana فشل من غير ناتج، الزاحف المدمج المحدود بيشتغل على
-  الهوست المثبت حي، وتحليل JS واكتشاف API بيجمعوا من الصفحة
-  الرئيسية والروابط وملفات الـ spec حتى لو الزحف فشل.
-- crt.sh وWayback CDX مسموحين كمصادر passive (مش بيلمسوا الهدف).
-
-
-## الجديد في v1.9 — إصلاح نقد التشغيلة الحية (67 endpoint / 60 secret)
-
-- **katana أخف**: `-jsl` (jsluice، موثّق إنه بياكل ذاكرة) اتشال،
-  `-jc` بس + `-mrs 1048576` + `-retry 0` + `-c 1 -p 1`، و`-kf` مطفي
-  في الخطة (الـpre-crawl بيجيب robots/sitemap بنفسه). لو katana
-  اتقتل/اتقطع/جاب أقل من 10: إعادة أخف (`-d 2 -c 1 -p 1` من غير
-  JS parsing، بذور chunked لحد 50 URL من الصفحات المزروعة والـ
-  sitemap)، وبعدها الزاحف المدمج الـstreaming بيكمّل — مفيش
-  "URL واحد" بيعدّي كزحف كامل في صمت. ذروة RSS بتتسجل في الـnotes.
-- **صفحات مزروعة بالاسم دايمًا** على الهوستات المثبتة حية:
-  `/admin`، `/admin/login`، `/login`، `/auth`، `/auth/login`،
-  `/settings`، `/settings/payment`، `/wallet`، `/account`، `/me`،
-  `/dashboard`، `/profile`، `/register`، `/signup`، `/api-docs`،
-  `/swagger`، `/.well-known/security.txt` + نسخ locale للمسارات
-  الأساسية حسب hreflang/روابط الموقع نفسه (`/ar/...`، `/en/...`).
-  الـbundles بتاعتها بتتجمع (حتى من 401/403) فتظهر endpoints
-  الـauth/wallet/admin اللي bundle الصفحة الرئيسية ميعرفهاش.
-- **عدّ صادق**: الصفحات العادية مش API endpoints؛ العنوان بيفرّق
-  API endpoints عن site pages وعن needs-manual-recheck
-  (`{param}{param}`). أسماء الـparameters حقيقية بس
-  (`encodeURIComponent(e)` بقت `param`)، وbackend hosts حقيقية بس
-  (مفيش `a`/`n` ولا react.dev/w3.org).
-- **الأسرار**: فلاتر minified (property chains، quoted fragments)
-  قبل العدّ، entropy أعلى للـunknown، والعنوان confirmed+likely
-  بس؛ الـunknown candidates في قسم لوحدهم **بقيمهم كاملة** عشان
-  تحكم بنفسك حقيقي ولا garbage. القيم ظاهرة كاملة افتراضيًا في
-  التقرير والـexport مع تحذير "متشاركش الملف" وصلاحية 0600؛
-  `--mask-secrets` اختياري لنسخة قابلة للمشاركة.
-- **dangerous_sink**: chunks الـReact/Next بتتجاهل إلا لو فيه
-  user-input جنب الـsink؛ medium بس مع user-input، غير كده info؛
-  نفس الـbundle على apex/www مبيتكررش.
-- **المصادقة من config بس** (`config.json` → `auth`): مفيش
-  `--cookie` في الـCLI عمدًا — قيم الـCLI بتظهر في process list
-  وshell history. القيم مبتتخزنش في run.db ولا التقرير (masked
-  بس)، والـmanifest بيخفيها من الأوامر المسجلة.
-
-### تدقيق تغطية الزحف (بعد v1.9)
-إعدادات katana الخفيفة اتدققت عشان متضعفش الزحف: روابط الصفحات اللي
-موجودة جوه JS بس بتتسجل (js_route)، خرائط الموقع المتداخلة بتتتبع،
-حد قراءة الرد 4MiB وملفات JS لحد 8MB، ومفيش حد زمني للزحف أبدًا
-(التزامن 1 أبطأ بس، مش أقل تغطية).
-
-### v1.9.1 — سرعة الزحف وعدم تكرار نفس الموقع
-
-- الموقع الواحد لا يُزحف مرتين: `www` وبدون `www` بنفس المحتوى
-  (نفس بصمة الصفحة) يُزحف مرة واحدة ويُسجَّل الثاني كمكرر،
-  ونتائجه المختلفة محفوظة. فلتر بعد الزحف يدمج ملفات JS
-  والـ endpoints والأسرار المكررة فتُحسب مرة واحدة.
-- إصلاح حد زمني مخفي كان يقطع الزحف بعد 300 ثانية رغم إلغائه.
-- سرعة الزحف الافتراضية 20 طلب/ثانية وتزامن 10 (كانت 2 و1)،
-  قابلة للتعديل بـ `--crawl-rate` و`--crawl-concurrency`.
-- كل روابط الزحف محفوظة في `crawl-urls-<host>.txt` داخل مجلد
-  التشغيل، حتى لو حدود التحليل لم تأخذها كلها.
-
-### إصلاح روابط JS المتداخلة (static/chunks)
-
-روابط ملفات Next.js (`static/chunks/...` و`/_next/...`) بتتحل دايمًا
-من جذر الموقع، مش من مسار الصفحة الحالية — قبل كده كانت بتتولد
-روابط فاسدة زي `/ar/ads/static/chunks/static/chunks/x.js` وتضيع
-ميزانية الزحف على 404. أي رابط فاسد موجود أصلًا (من katana أو
-Wayback أو حالة محفوظة) بيتصلّح لجذر الموقع وبيتسجل عدده في
-الملاحظات، ومبيتحسبش كرابط حقيقي. الروابط العادية النسبية للصفحة
-فضلت زي ما هي.
-
-### v1.10 — تدقيق مرحلة 4 (nmap config + مصدر التحديث)
-
-- إعدادات nmap (`config.json` → `nmap.profile`/`extra_args`) بقت
-  بتوصل فعليًا لأمر nmap عن طريق resolver واحد، بـallowlist
-  للـextra args، والافتراضي من غير config زي ما هو بالحرف.
-  الإعدادات والأمر الفعلي في ملاحظات portscan والـmanifest.
-- `zer0x update` بيتحقق من الـorigin والفرع قبل أي fetch،
-  وfast-forward بس، وبيسجل الـcommit قبل وبعد. مفيش توقيعات
-  (موثق بصراحة فوق).
-- تاريخ انتهاء قديم في حالة محفوظة بقى ملاحظة معلوماتية في
-  التقرير والتشغيلة بتكمل — مفيش بوابة ورق تصريح (قرار المشغّل:
-  `-d`/`-s` بس).
-
-### v1.11 — فحوصات أمنية حتمية (checks) على الأسطح المكتشفة
-
-فحوصات قراءة-فقط حتمية (`zer0x/checks.py`) بتشتغل جوه المراحل
-الموجودة (crawl / JS / API) على الأسطح اللي الأداة اكتشفتها أصلًا،
-من غير مرحلة جديدة ومن غير ما تكسر الـcheckpoints (`y/s/n`) أو وضع
-`--offline`/`--no-ai`. كل نتيجة ليها حالة صريحة: **confirmed**
-(الدليل اتشاف فعلًا)، **VERIFY** (سطح/إشارة محتاجة تأكيد من السيرفر
-بتصريح — عمرها ما بتتقال كثغرة مؤكدة)، **positive control** (حماية
-اتشافت فعلًا)، أو **not checked** (متفحصش وبيتقال كده).
-
-- **سطح الأدمن**: صفحة admin/login المزروعة (status + title + login
-  form ولا redirect لصفحة دخول ولا 401/403)، وقاموس/مميزات الأدمن
-  لو ظهرت في payload عام (RSC/JS: labels وroutes وpermission names)
-  كـfinding مؤكد بدليل. صفحة login عامة لوحدها info/سياق، مش ثغرة.
-- **Username enumeration**: endpoints الـauth (login/register/forgot/
-  OTP/check-username) بتتجرد وتتعلّم في الـinventory، ورسائل خطأ
-  مميزة (user exists مقابل wrong password) في الـbundles/spec =
-  VERIFY بس. مفيش تخمين credentials ولا تجربة usernames حقيقية ولا
-  POST auth attempts.
-- **OTP policy**: endpoints الـOTP وإشارات resend/cooldown/attempt
-  limit/الطول (بما فيها fallback لأقل من 6 أرقام) من الـJS/spec؛
-  الغياب = unknown/VERIFY. مفيش أي طلب OTP بيتبعت.
-- **Rate limiting**: من ردود الـAPI probes اللي اتجمعت أصلًا بس
-  (429 / Retry-After / X-RateLimit = positive control)؛ الغياب =
-  "no rate-limit signal observed" كـVERIFY، مش "مفيش rate limiting"
-  كحقيقة. مفيش burst إضافي.
-- **CSP/security headers**: CSP موجود/غايب وdirectives ضعيفة
-  (`unsafe-inline`/`unsafe-eval`/wildcard) بدليل، HSTS،
-  X-Content-Type-Options، حماية frame (X-Frame-Options أو CSP
-  frame-ancestors)، Referrer-Policy، وflags الكوكيز. الموجود
-  القوي بيتسجل positive control.
-- **Source maps**: `sourceMappingURL` في الـbundles + فحص `.map`
-  قراءة-فقط على الـbundles المكتشفة بس (من غير credentials
-  الـconfig)؛ المكشوفة finding بدليل (عدد/أسماء sources)، والـ404
-  positive control. الخرائط المعلنة بتتفحص دايمًا؛ الفحص التقليدي
-  (`.map` من غير إعلان) بيتدقق مرة واحدة لكل bundle فريد
-  (نفس المحتوى + نفس اسم الملف)، والنسخ المكررة بتتسجل
-  `not_checked` صراحة — مش غايبة ولا مكشوفة بالاستنتاج.
-- **ملفات مكشوفة**: GET قراءة-فقط على هوستات مثبتة حية وفي النطاق
-  لقايمة ثابتة صغيرة: `/.env`، `/.env.local`، `/.git/config`،
-  `/backup.zip`، `/backup.sql`، `/package.json`، `/composer.json`،
-  `/web.config`. الـ200 بتوقيع محتوى = finding مؤكد (التوقيع
-  والحالة والحجم بس — جسم الملف عمره ما بيتحفظ)، والـ403/404
-  positive control. تخطي مرحلة crawl في الـcheckpoint بيخطيها.
-- **مفاتيح public-by-design**: بتظهر في جدول أدلة الأسرار مصنّفة
-  public، ومبتتحسبش تسريب ولا finding.
-- **التقرير** (إنجليزي): findings متقسمة confirmed مقابل VERIFY،
-  كل واحدة بـseverity/evidence/impact/recommendation حتمية، وقسم
-  positive controls بالأدلة، وقايمة not checked صريحة، وendpoints
-  الـauth/admin/OTP متعلّمة في الـinventory. قيم الأسرار ظاهرة
-  كاملة زي ما هي (مع تحذير عدم المشاركة).
-
-### v1.12 — AI أعمق: JS وAPI وباراميترات وسيناريوهات (مقيد جدًا)
-
-الـ AI مبقاش فلتر بس. أربع أدوار جديدة جوه نفس ماكينة القرارات
-(حصص/كاش/ميزانية/pending/resume)، و**بحد أقصى 3 نداءات مبعوتة
-جديدة في التشغيلة العادية** مهما كبر الهدف:
-
-- **مراجعة منطق JS** (`js_logic_review`): بعد الاستخراج الحتمي،
-  مقتطفات صغيرة (≤600 حرف، منقّحة من الأسرار قبل التخزين
-  والإرسال) حوالين منطق auth وطلبات API ديناميكية وvalidation
-  على العميل ومعالجة tokens — بحد أقصى 8 عناصر في **نداء واحد**.
-  النتيجة ملاحظات VERIFY بـlabels مقفولة وأدلة، عمرها ما finding
-  مؤكد.
-- **مراجعة سطح API** (`api_surface_review`): بحد أقصى 10 endpoints
-  حساسة/غامضة في نداء واحد، labels مقفولة (admin/auth/wallet/
-  account، likely auth، IDOR candidate، redirect/injection).
-  القواعد الحتمية وأدلة الـprobe/spec بتأكد أو بتنزّل الاقتراح؛
-  الاقتراح لوحده عمره ما بيبقى finding ولا بيفتح probe جديد.
-- **خطورة الباراميترات** (`parameter_risk`): تصنيف حتمي الأول
-  (object_id/IDOR، redirect/url، file/path، role، amount/price،
-  token، injection surface)، والـ AI للغامض بس على أسطح حساسة
-  (بحد أقصى 10) — وبيتدمج مع نداء سطح API في **نفس النداء**.
-  تحليل بس: مفيش حقن ولا fuzzing ولا اختبار قيم.
-- **سيناريوهات correlate** (`scenario_correlation`): نداء واحد
-  بيربط عناصر موجودة فعلًا في الحالة (findings/checks/observations
-  بأدلة) في سيناريو واحد لكل host بحد أقصى 3، متعلم صراحة
-  **hypothesis — not tested**. مرجع مش موجود في الحالة = الإجابة
-  بتترفض/بتتعلّق، ومفيش CVE/endpoint مخترع.
-
-الحتمي الأول دايمًا: اللي القواعد حسمته مبيتسألش، والكاش قبل
-الإرسال، و`--frugal` بيخطي السيناريو ومبيضخّمش الحصص الجديدة،
-و`--offline`/`--no-ai` بيكمل حتمي والعناصر الجديدة بتتعلّق
-لـ`reask`/`resume` بدل ما تتفبرك. أولوية الزحف بالـ AI **مش**
-موجودة (قرار المشغّل: هتعمل noise). التقرير (إنجليزي) فيه قسم
-Parameter risk متجمع بالخطورة، وAI observations بحالتها
-(supported/VERIFY/demoted)، والسيناريوهات كفرضيات؛ و`zer0x
-inventory` والـexport بيظهروا نفس البيانات. قيم الأسرار ظاهرة
-في التقرير زي ما هي، لكنها عمرها ما بتتبعت للموديل من غير تنقيح.
-
-### v1.13 — موقع شغال مبيضيعش + nmap الأساسي فعليًا
-
-- **إعادة فحص رفض البروب:** رد 401/403/406/429/503 من httpx مبيبقاش
-  `http_error` نهائي: إعادة فحص مدمجة بهيدرز متصفح على https وhttp
-  (وكمان https ‏404 + http ‏200 = alive). كود الرد بيظهر في سطر
-  نتيجة liveness في الترمينال.
-- **nmap البورت سكان الأساسي في الكود**: اكتشاف + إصدارات في تمريرة
-  واحدة `--top-ports 100` (CDN: ‏80,443)، بالتسلسل لكل IP. naabu
-  اختياري من `config.json` (`portscan.scanner`)، والمدمج لو nmap
-  مش موجود/فشل بس، مع سبب الفشل ظاهر.
-
-### v1.13.1 — nmap الافتراضي زي `nmap <ip>` العادي
-
-- اكتشاف البورتات بقى `--top-ports 1000` (أشهر 1000 بورت) بدل
-  100، ومن غير `-Pn`. إعداد `nmap.top_ports` في `config.json`
-  لسه بيغيّر العدد، وملاحظات التغطية بتكتب العدد الفعلي المستخدم.
-- `--host-timeout` للاكتشاف 300s (60s مكانتش تكفي 1000 بورت على
-  هوست مفلتر وكانت هتقطع التغطية)؛ بصمة البورتات المفتوحة وCDN
-  (80,443) على 60s. سقف التنفيذ بيتبع الـhost-timeout الفعلي
-  (+30s) فمبيقطعش nmap قبله. CDN لسه 80,443 بس.
-- **حظر Akamai بيتسمى باسمه:** رد 403 مع إشارات Akamai (cdn_name،
-  `AkamaiGHost`، هيدرز `x-akamai*`/`akamai-grn`، كوكيز
-  `ak_bmsc`/`bm_sz`، أو صفحة Access Denied + Reference # /
-  errors.edgesuite.net) بيتصنف `challenged` والسطر في الترمينال
-  والتقرير بيقول **blocked by Akamai/WAF**، مش http_error وخلاص.
-  أدلة إعادة الفحص المدمجة بتتدمج مع بصمة httpx بدل ما تترمي.
-  تعريف alive وبوابة الزحف زي ما هما.
-- **katana headless ضد حظر البوتات — بس عند الحاجة**: الـheadless
-  مش افتراضي ومش وقائي. katana العادي بيشتغل الأول دايمًا، ولو
-  معرفش يزحف بسبب حظر Akamai/Cloudflare/أي bot protection (كل
-  الصفوف حالات حظر 403/429/503، أو صفر صفوف على هوست عليه إشارة
-  WAF) بيتحاول مرة واحدة بـkatana headless (`-hl -no-sandbox -jc`،
-  عمق 3، `-fs fqdn`، concurrency 1). لو العادي نجح، الـheadless
-  مبيشتغلش خالص. الـheadless أبطأ في جمع اللينكات (متصفح حقيقي):
-  مفيش حد وقت بيقتله، التقدم بيظهر لايف بعدد اللينكات المحفوظة،
-  واللينكات بتتحفظ تدريجيًا في `crawl-urls-<host>.txt` أول ما
-  توصل. لو فشل أو مش متاح، الهوست بيبقى متسجل **blocked by
-  Akamai/WAF** (أو المزود الفعلي) بصراحة، من غير fallback مدمج
-  جوه الـWAF. `-jc` شغال في كل أوضاع katana و`-jsl` لسه متشال
-  (OOM).
-
-### v1.14 — الريدايركت بيتصنف بوجهته النهائية + مفيش قطع بميزانية صفحات
-
-- **liveness بيتبع الريدايركت للنهاية**: رد 301/302 من httpx مبقاش
-  alive لوحده. إعادة فحص محكومة بتتبع الهوبات جوه الـscope وبتسجل
-  `final_url`/الحالة النهائية/سلسلة الريدايركت. ريدايركت لوجهة
-  ميتة/خطأ/خارجية = `http_error` ومبيتزحفش، و400 (وكل 4xx/5xx)
-  عمره ما بيبقى alive. alive = وجهة نهائية 2xx مميزة عن الـwildcard.
-- **katana زي اليدوي العادي**: عمق 3 و`-jc` دايمًا و`-fs rdn`
-  (الافتراضي بتاع katana) للهوست الحي، وشيلنا الفلاجز الزيادة
-  (`-mrs`/`-retry 0`/`-xhr-extraction`/`-p 1`) اللي كانت بتخلي
-  زحف الأداة أضعف من katana اليدوي. بذرة الزحف هي الوجهة النهائية.
-- **مفيش قطع بميزانية صفحات**: حدود 25/150 صفحة اتشالت
-  (0 = بلا حد)؛ الصفوف بتتدخل على دفعات وكل الروابط بتتحفظ،
-  فالزحف مبيتقطعش عند كام مية URL.
-- **JS/API مبيطلعوش صفر غلط**: ملفات JS بتتلقط بنوع المحتوى
-  كمان مش بس لاحقة `.js`، ومراحل JS/API بتكتب أعداد حقيقية
-  (bundles اتقرت/secrets/endpoints) بدل "0 items" المضللة.
-- **alive يعني محتوى حقيقي**: رد 200/204 فاضي تمامًا مش alive
-  للزحف (بيتسجل `http_error` بسبب واضح وبيتعمل له portscan)،
-  ولو https فاضي وhttp فيه محتوى حقيقي الهوست alive. مقارنة
-  الـwildcard بقت أقوى (نفس الحجم/السيرفر/النوع زي اسم مستحيل =
-  صفحة عامة) وبتشتغل حتى لو هوست واحد بس اتفحص.
-- **أوامر الأدوات الخارجية اتراجعت على التوثيق الرسمي**:
-  httpx بقى `-location -content-length` (من غير
-  `-follow-redirects` عشان ميتتبعش ريدايركت خارجي قبل بوابة
-  الـscope، ومن غير فلترة حالة `-mc/-fc` عشان أدلة 400/403
-  متختفيش)؛ Kiterunner كان بيتبعت بفلاج `-m` مش موجود أصلًا
-  فكان بيفشل دايمًا — اتصلح: `.kite` = `kr scan` و`.txt` =
-  `kr brute` و`--force-method` بس لطريقة واحدة غير GET؛
-  dnsx شيلنا `-t 100` الافتراضي أصلًا؛ فحص الإصدار بقى
-  `nmap --version` و`subzy version` زي ما كل أداة موثقة.
-
-### v1.15 — مفيش قطع للزحف + هوستات متوازية + JS سريع بتقدم حي
-
-- **الزحف مبيتقطعش عند حد إخراج**: سقف 64MB على stdout بتاع
-  katana كان بيقتل الزحف (اتقطع عند 18,055 URL على jenkins
-  ولسه في أكتر). دلوقتي مفيش سقف بايتات ولا سقف صفوف لkatana:
-  الإخراج بيتدفق لملف على الديسك وبيتقرأ سطر سطر، فالذاكرة
-  محدودة من غير ما التغطية تتقطع.
-- **الهوستات بتتزحف بالتوازي**: لحد 4 هوستات katana في نفس
-  الوقت (كانوا واحد ورا التاني: 20 هوست في 968 ثانية). حدود
-  المعدل لكل هوست زي ما هي، فمفيش هوست بيتحمل أكتر؛ headless
-  لسه تسلسلي، والإدخال للحالة تسلسلي بترتيب الخطة.
-- **JS analysis سريع وبيبين تقدمه**: جلب الـbundles وخرائط
-  المصدر (source maps) وصفحات الحصاد بقى متوازي (10 في نفس
-  الوقت) مع تقدم حي بالأعداد (اتجاب كام/اتحلل كام). نفس الـbundle
-  بنفس المحتوى على هوستات كتير بيتحلل مرة واحدة ونتائجه
-  بتتنسب لكل هوست. قياس اصطناعي (5000 URL، 200 bundle مكرر):
-  16.40 ثانية ← 1.36 ثانية، بنفس النتائج بالظبط.
-
-### v1.16 — إصلاحات تدقيق خارجي
-
-- **fixture mode محصور في loopback فعلًا**: أي `allowed_domains`
-  أو IP خاص برّه loopback بيترفض، مش بس فحص الـapex.
-- **إعادة نفس الأمر بعد فشل مرحلة بتستأنف** التشغيلة غير
-  المكتملة لنفس الهدف بدل مسح `run.db`، والمراحل المنتهية
-  مبتتعادش.
-- **Kiterunner من غير حد زمني**: بيشتغل طول ما هو شغال؛ بس
-  التعليق الكامل (لا إخراج ولا CPU لمدة 10 دقايق) بيوقفه
-  والنتائج الجزئية بتتحفظ.
-- **ذاكرة الزحف متدفقة فعلًا**: صفوف katana في ملف على الديسك،
-  والإدخال دفعات SQLite مرتبة بالأولوية — الذاكرة مبتكبرش مع
-  حجم الزحف (الحالة نفسها لسه بتحمل السجلات المحفوظة).
-- **HEAD بيتبعت HEAD فعلًا** في فحص الـAPI، و`reask` بيستخدم
-  الكاش حتى لو سقف المكالمات خلص، وإجابات الكاش بفهرس غير
-  صفري بتتقبل، وتقدير AI بيحسب تقسيم الحمولة، وهوية `kr`/
-  `subzy` بتتتحقق بالاسم والإصدار، ونسخ التحديث الاحتياطية
-  فريدة، و`write_site` مبيتبعش symlink.
-
-### v1.17 — إصلاحات تدقيق الموارد
-
-- **ميزانية مواصفات منفصلة**: محاولات OpenAPI (`max_spec_probes`
-  الافتراضي 200) مبقتش تخصم من ميزانية فحص الـendpoints (500).
-  3 مسارات شائعة لكل هوست الأول، وباقي المسارات بس بإشارة
-  HTML/JS، والروابط المكتشفة للمواصفات بتتجرب الأول. اللي
-  يتأجل بالسقف بيتسمى، والـendpoints المكتشفة مبتضيعش.
-- **إعادة استخدام HTML**: كاش مشترك في الذاكرة بمفتاح URL
-  بالظبط بين الزحف (seed/homepage/builtin) وحصاد JS وقراءة
-  فورمات API — بيخزن الروابط والفورمات وإشارات الـconfig
-  المستخرجة مش جسم الصفحة، وحدود LRU صريحة (الإخلاء يعني
-  إعادة جلب، مش فقدان نتيجة). مفيش سقف لصفحات الفورمات.
-- **معدل katana إجمالي**: `--crawl-total-rate` (الافتراضي 50)
-  بيتقسم على العمال المتوازيين الفعليين بسقف `--crawl-rate`
-  لكل هوست (20): 4 عمال × `-rl 12` = 48 إجمالي بدل 80،
-  وهوست واحد `-rl 20` من غير أي تغيير. الإجمالي في التقرير.
-- **خرائط مصدر من غير تكرار**: الفحص التقليدي `.map` مرة
-  واحدة لكل bundle فريد (محتوى + اسم ملف)، والنسخ المكررة
-  `not_checked` صراحة. المعلنة بـ`sourceMappingURL` دايمًا.
-- **إعدادات ميتة متقاعدة**: إعدادا سقف JS لكل هوست وإيقاف
-  زحف JS اتشالوا من الـconfig/التوثيق الجديد؛ القيم القديمة
-  في حالة/Config محفوظة بتتحمل بتحذير إهمال وبتتجاهل (كل
-  الـbundles بتتقرا و`-jc` دايمًا شغال).
-- **الساعة تنبيه مش مقص**: تجاوز ميزانية الساعة بيسجل تحذير
-  والتشغيلة بتكمل بكل الأهداف الباقية والنتائج الجزئية
-  محفوظة — مفيش قطع لـnmap/الزحف ولا تقصير timeout.
-  افتراضي nmap ثابت: `--top-ports 1000` من غير `-Pn`.
-
-## الرخصة
-
-المشروع مرخّص برخصة [MIT](LICENSE) © 2026 Ziad Abohashima — تقدر تستخدمه وتعدّل عليه وتوزّعه بشرط الاحتفاظ بإشعار حقوق النشر، ومن غير أي ضمان.
+MIT © 2026 Ziad Abohashima. See [LICENSE](LICENSE). You may use, modify,
+and distribute this software provided the copyright notice is kept; it is
+provided without warranty.
