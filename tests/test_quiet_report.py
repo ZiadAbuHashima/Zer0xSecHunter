@@ -10,11 +10,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qa"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
 
-import quiet  # qa/quiet.py
+import quiet_helpers as quiet
 from zer0x.report import build_payload, render_markdown
 
 
